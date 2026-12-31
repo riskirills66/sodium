@@ -37,7 +37,7 @@ and `src/main.rs` is deleted. The six crates from the brief own exactly these re
 
 | Crate | Owns | May depend on |
 |---|---|---|
-| `crates/termina-ghostty-sys` | pinned libghostty source build/link (`build.rs` + Zig), generated bindings, safe wrapper (`Terminal` feed/resize/snapshot, modes, bracketed-paste flag, Kitty image/placement access), native renderer bindings; no runtime library discovery | no workspace crate; build-time Zig + pinned source |
+| `crates/termina-ghostty-sys` | pinned libghostty source build/link (`build.rs` + Zig), generated bindings, safe wrapper (`Terminal` feed/resize/snapshot, modes, bracketed-paste flag, Kitty image/placement access including PNG decode callback), native renderer bindings; no runtime library discovery | no workspace crate; `png` for the Ghostty PNG decode callback; build-time Zig + pinned source |
 | `crates/termina-proto` | wire message enums, cell/style/color types, length-prefixed frame codec; no Tokio, no OS calls | std only |
 | `crates/termina-core` | config load/validation, shell resolution, session names, PTY via `portable-pty` (Unix pty/ConPTY) + process-group signals via `nix` on Unix, terminal session state, BSP pane layout tree + cell-grid compositor, keymap parsing + client keymap state machine, Kitty image store/placement map with eviction, upload sink with limits, headless control operations + pane text capture, coalescing server + transports | `termina-proto`, `termina-ghostty-sys`, `tokio`, `toml`, `sha2`, `portable-pty`, `nix` (Unix only) |
 | `crates/termina-tui` | raw-mode host-terminal client: ANSI renderer, input decoder, Kitty APC forwarding/query, terminal restore guard | `termina-core`, `termina-proto`, `tokio` |
@@ -67,8 +67,11 @@ JS to the crate.
   terminal engine (R78). The safe wrapper exposes the surface needed by R4, R18, R19 and the GUI:
   create/resize/free terminal, feed VT bytes, snapshot cells/cursor/scrollback, expose terminal
   modes (bracketed paste, application cursor keys), collect Kitty images and placements by absolute
-  line, and hand render state to libghostty's renderer. A failure to build is a build failure; if
-  libghostty initialization fails at runtime, startup fails with `libghostty init failed: <detail>`.
+  line, and hand render state to libghostty's renderer. The wrapper installs libghostty's
+  `ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, ...)` callback using the `png` crate to decode
+  Kitty PNG payloads to RGBA8; without it libghostty rejects PNG Kitty images. A failure to build
+  is a build failure; if libghostty initialization fails at runtime, startup fails with
+  `libghostty init failed: <detail>`.
 - **Zig** (pinned version) is required to build libghostty; CI installs it. **SSH** uses the user's
   `ssh` binary on `PATH`; `termina` never handles credentials itself. **PTY/ConPTY** uses the
   `portable-pty` crate (Unix pty + Windows ConPTY); `nix` on Unix supplies process-group signals.
@@ -180,8 +183,9 @@ Client state machine: normal state forwards a chord unchanged when it matches no
 the leader chord is seen, the next chord is examined: a bound second key performs that action
 (R42); the leader chord again sends one literal leader input and returns to normal (R45); anything
 else is discarded and returns to normal (R46). Actions become protocol `Command` messages
-(`new-tab`, `new-pane`, `select-tab N`, `close-tab`, `next-pane`, `close-pane`, `detach`);
-`new-pane` and `close-pane` act on the focused pane and `next-pane` cycles panes in layout order.
+(`new-tab`, `new-pane`, `select-tab N`, `close-tab`, `next-tab`, `prev-tab`, `next-pane`,
+`close-pane`, `detach`); `new-pane` and `close-pane` act on the focused pane and `next-pane`
+cycles panes in layout order.
 Bracketed-paste content bypasses the keymap
 entirely. Native GUI gets exact chords from platform key events; TUI decodes the byte stream
 (control bytes, `ESC` prefix = alt, common CSI/SS3 keys, F-keys, printable UTF-8, bracketed paste).
@@ -356,7 +360,7 @@ Client → server:
 | `Hello` | `version: u16`, `session: String`, `cols: u16`, `rows: u16`, `cell_w_px: u16`, `cell_h_px: u16`, `tabs_position: u8`, `kitty_graphics: bool` | R1, R2, R12, R35 |
 | `Input` | `bytes: Vec<u8>` (literal PTY input; bypasses keymap) | R4, R44 |
 | `Key` | `mods: u8` (ctrl/alt/shift bits), `key: KeyCode` | native GUI key not consumed by keymap; server encodes to PTY bytes using terminal modes |
-| `Command` | `action: NewTab \| NewPane \| SelectTab(u16) \| CloseTab \| NextPane \| ClosePane \| Detach` | R5–R8, R66, R67, R73 |
+| `Command` | `action: NewTab \| NewPane \| SelectTab(u16) \| CloseTab \| NextTab \| PrevTab \| NextPane \| ClosePane \| Detach` | R5–R8, R43, R66, R67, R73 |
 | `Resize` | `cols: u16`, `rows: u16`, `cell_w_px: u16`, `cell_h_px: u16` | R4 |
 | `Scroll` | `delta_lines: i32` (positive = older); applies to the focused pane; any `Input`/`Key` resets that pane to bottom | R18, R67 |
 | `UploadStart` | `id: u32`, `name: String`, `sha256: [u8; 32]`, `len: u64` | R21, R23 |
@@ -572,7 +576,7 @@ Dependencies are deliberately limited to what the brief's features need:
 | `tokio` | core, TUI, GUI, CLI | async IPC, PTY/IO, signals |
 | `toml` | core | config file parsing (hand validation, no serde) |
 | `sha2` | core | `UploadFile` SHA-256 integrity (R21–R23) |
-| `png` | GUI | encode clipboard bitmaps to a normal image file for upload |
+| `png` | ghostty-sys, GUI | decode Kitty PNG payloads through libghostty's sys callback; encode clipboard bitmaps for upload |
 | `portable-pty` | core | reliable Unix PTY and Windows ConPTY creation/resize/child handling |
 | `nix` | core, Unix target only | process-group signalling for pane/session close (R7, R52, R56) |
 | `gtk4` | GUI, Linux target only (later milestone) | plain native GTK4 window with standard title bar (R15) |
@@ -630,6 +634,8 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | workspace shape | six crates under `crates/` from the brief | single crate with modules | the brief names the layout; one crate per responsibility keeps the proto std-only and libghostty confined |
 | async/runtime | Tokio for IPC/IO/signals; sync `termina-proto` codec | async everywhere | keeps the wire codec testable and dependency-free |
 | libghostty binding | pinned Ghostty source vendored under the sys crate, built/linked with pinned Zig, generated checked-in bindings, safe wrapper; no fallback engine (R78) | runtime loader, hand-written ABI, alternate terminal engine | the user requires libghostty to actually work; building the pinned source removes ABI guesswork and makes the dependency reproducible and testable |
+| Kitty PNG decoding | wrapper installs Ghostty's `GHOSTTY_SYS_OPT_DECODE_PNG` callback using `png`, converting to RGBA8 | raw-only Kitty images; alternate engine or extra image crate | libghostty rejects PNG Kitty images unless the runtime decoder callback is installed; Kitty graphics commonly sends PNG (R18, R19) |
+| tab navigation commands | add `Command::NextTab` and `Command::PrevTab` and map the default `next-tab`/`prev-tab` actions to them | client guessing tab count from the grid; dropping the default bindings | R43 requires `n`/`p` to act; the wire protocol had only direct `SelectTab` |
 | PTY implementation | `portable-pty` for Unix PTY/Windows ConPTY plus `nix` process-group signals on Unix | hand-written fork/ptsname/ioctl/ConPTY FFI | removes the highest-risk unsafe platform code while keeping the dependency list small (R7, R52, R56) |
 | session state | in-memory daemon map, no persistence | SQLite/files | nothing in the brief asks for restart survival; in-memory is simpler and matches detach semantics |
 | clients per session | one attached client | multiple clients | avoids viewport/keymap/scrollback conflicts; second attach gets a clear error (R12) |
