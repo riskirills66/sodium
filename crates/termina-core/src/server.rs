@@ -1,0 +1,2687 @@
+//! Daemon server: transports, attach clients, control connections, pumping and frame coalescing.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use termina_proto::{
+    Cell, Cells, Command, ControlResult, ControlValue, Cursor, Error, Full, GraphicsImage,
+    GraphicsPlace, GraphicsRemove, Hello, HelloOk, MAX_FRAME_LEN, MAX_UPLOAD_CHUNK_LEN, Message,
+    PROTOCOL_VERSION, ProtoError, RowUpdate, UploadResult, decode_frame, encode_frame, error_code,
+    tabs_position,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::sync::{Mutex, Notify};
+
+use crate::compositor::{ComposedCursor, ComposedGrid};
+use crate::config::{Config, TabsPosition, UploadConfig};
+use crate::control::{ControlCore, ControlError};
+use crate::session::{CloseOutcome, PanePump, Session, SessionError, SessionManager};
+use crate::terminal;
+use crate::transport::{Listener, Stream};
+use crate::upload::{self, UploadError, UploadSink};
+
+const MAX_GRID_CELLS: u32 = 500_000;
+const VIEW_FULL_ROW_FALLBACK: usize = 4096;
+
+type SharedWriter = Arc<Mutex<WriteHalf<Stream>>>;
+
+/// The bound daemon server and its shared state.
+pub struct Server {
+    listener: Listener,
+    shared: Shared,
+}
+
+impl Server {
+    /// Bind the local endpoint and prepare the session manager from loaded config.
+    pub fn bind(endpoint: &Path, config: &Config) -> io::Result<Self> {
+        let listener = Listener::bind(endpoint)?;
+        let shared = Shared {
+            sessions: ControlCore::new(SessionManager::new(config.shell.clone())),
+            upload: config.upload.clone(),
+            attached: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            shutdown: Arc::new(Notify::new()),
+            had_session: Arc::new(AtomicBool::new(false)),
+        };
+        Ok(Self { listener, shared })
+    }
+
+    pub fn endpoint(&self) -> &Path {
+        self.listener.endpoint()
+    }
+
+    /// Serve connections and pump PTYs until the last session closes (R77).
+    pub async fn run(self) {
+        let Server { listener, shared } = self;
+        let pump_shared = shared.clone();
+        let pump_task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                pump_shared.pump_all().await;
+            }
+        });
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok(stream) => {
+                            let connection_shared = shared.clone();
+                            tasks.spawn(async move {
+                                let _ = handle_connection(stream, connection_shared).await;
+                            });
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                    }
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                _ = shared.shutdown.notified() => break,
+            }
+        }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        pump_task.abort();
+        let _ = pump_task.await;
+        drop(listener);
+    }
+}
+
+#[derive(Clone)]
+struct Shared {
+    sessions: ControlCore,
+    upload: UploadConfig,
+    attached: Arc<std::sync::Mutex<HashMap<String, Arc<ClientWake>>>>,
+    shutdown: Arc<Notify>,
+    had_session: Arc<AtomicBool>,
+}
+
+impl Shared {
+    fn register_attached(&self, name: String, wake: Arc<ClientWake>) {
+        if let Ok(mut map) = self.attached.lock() {
+            map.insert(name, wake);
+        }
+    }
+
+    fn unregister_attached(&self, name: &str, wake: &Arc<ClientWake>) {
+        if let Ok(mut map) = self.attached.lock()
+            && let Some(existing) = map.get(name)
+            && Arc::ptr_eq(existing, wake)
+        {
+            map.remove(name);
+        }
+    }
+
+    fn notify_session(&self, name: &str) {
+        let wake = self
+            .attached
+            .lock()
+            .ok()
+            .and_then(|map| map.get(name).cloned());
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    async fn disconnect_session(&self, name: &str) {
+        let wake = self
+            .attached
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(name));
+        if let Some(wake) = wake {
+            wake.terminate(Message::Error(Error::new(
+                error_code::SESSION_ENDED,
+                "session ended",
+            )))
+            .await;
+        }
+    }
+
+    async fn maybe_shutdown(&self) -> bool {
+        if !self.had_session.load(Ordering::SeqCst) {
+            return false;
+        }
+        let empty = self.sessions.manager().lock().await.session_count() == 0;
+        if empty {
+            self.shutdown.notify_one();
+        }
+        empty
+    }
+
+    async fn pump_all(&self) {
+        let mut changed_names: Vec<String> = Vec::new();
+        let mut ended_names: Vec<String> = Vec::new();
+        {
+            let mut manager = self.sessions.manager().lock().await;
+            let names: Vec<String> = manager
+                .session_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            for name in names {
+                let mut changed = false;
+                let pane_ids = match manager.session(&name) {
+                    Some(session) => session.pane_ids(),
+                    None => continue,
+                };
+                let mut closed = Vec::new();
+                for pane_id in pane_ids {
+                    let Some(pane) = manager
+                        .session_mut(&name)
+                        .and_then(|session| session.pane_mut(pane_id))
+                    else {
+                        continue;
+                    };
+                    match pane.pump_available() {
+                        PanePump::Idle => {}
+                        PanePump::Output => changed = true,
+                        PanePump::Closed => closed.push(pane_id),
+                    }
+                }
+                for pane_id in closed {
+                    match manager.close_pane(&name, pane_id) {
+                        Ok(CloseOutcome::PaneClosed { .. } | CloseOutcome::TabClosed) => {
+                            changed = true;
+                        }
+                        Ok(CloseOutcome::SessionEnded) => {
+                            ended_names.push(name.clone());
+                            changed = false;
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if manager.session(&name).is_none() {
+                    if !ended_names.contains(&name) {
+                        ended_names.push(name.clone());
+                    }
+                } else if changed {
+                    changed_names.push(name);
+                }
+            }
+        }
+        for name in changed_names {
+            self.notify_session(&name);
+        }
+        for name in &ended_names {
+            self.disconnect_session(name).await;
+        }
+        if !ended_names.is_empty() {
+            self.maybe_shutdown().await;
+        }
+    }
+}
+
+struct ClientWake {
+    dirty: AtomicBool,
+    stopped: AtomicBool,
+    notify: Notify,
+    writer: SharedWriter,
+}
+
+impl ClientWake {
+    fn new(writer: SharedWriter) -> Self {
+        Self {
+            dirty: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            notify: Notify::new(),
+            writer,
+        }
+    }
+
+    fn wake(&self) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        self.dirty.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    async fn write_messages(&self, messages: &[Message]) -> io::Result<bool> {
+        if messages.is_empty() {
+            return Ok(!self.stopped.load(Ordering::SeqCst));
+        }
+        let bytes: Vec<Vec<u8>> = messages.iter().map(encode_frame).collect();
+        let mut writer = self.writer.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        for frame in bytes {
+            writer.write_all(&frame).await?;
+        }
+        writer.flush().await?;
+        Ok(true)
+    }
+
+    async fn terminate(&self, message: Message) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.notify.notify_one();
+        let frame = encode_frame(&message);
+        let mut writer = self.writer.lock().await;
+        let _ = writer.write_all(&frame).await;
+        let _ = writer.flush().await;
+        let _ = writer.shutdown().await;
+    }
+}
+
+struct ClientState {
+    name: String,
+    wake: Arc<ClientWake>,
+    kitty_graphics: bool,
+    last_grid: Option<ComposedGrid>,
+    last_cursor: Option<Cursor>,
+    last_places: Vec<GraphicsPlace>,
+    uploads: UploadSink,
+}
+
+impl ClientState {
+    fn new(
+        name: String,
+        wake: Arc<ClientWake>,
+        kitty_graphics: bool,
+        upload: &UploadConfig,
+    ) -> Self {
+        Self {
+            name,
+            wake,
+            kitty_graphics,
+            last_grid: None,
+            last_cursor: None,
+            last_places: Vec::new(),
+            uploads: UploadSink::new(upload),
+        }
+    }
+
+    fn build_messages(
+        &self,
+        grid: &ComposedGrid,
+        removes: Vec<GraphicsRemove>,
+        images: Vec<GraphicsImage>,
+        places: Vec<GraphicsPlace>,
+    ) -> Vec<Message> {
+        build_view_messages(&ViewUpdate {
+            kitty_graphics: self.kitty_graphics,
+            last_grid: self.last_grid.as_ref(),
+            last_cursor: self.last_cursor.as_ref(),
+            last_places: &self.last_places,
+            grid,
+            removes,
+            images,
+            places,
+        })
+    }
+
+    fn apply_state(&mut self, grid: ComposedGrid, places: Vec<GraphicsPlace>) {
+        self.last_cursor = Some(cursor_message(&grid));
+        self.last_grid = Some(grid);
+        self.last_places = if self.kitty_graphics {
+            places
+        } else {
+            Vec::new()
+        };
+    }
+}
+
+struct ViewUpdate<'a> {
+    kitty_graphics: bool,
+    last_grid: Option<&'a ComposedGrid>,
+    last_cursor: Option<&'a Cursor>,
+    last_places: &'a [GraphicsPlace],
+    grid: &'a ComposedGrid,
+    removes: Vec<GraphicsRemove>,
+    images: Vec<GraphicsImage>,
+    places: Vec<GraphicsPlace>,
+}
+
+fn build_view_messages(update: &ViewUpdate<'_>) -> Vec<Message> {
+    let ViewUpdate {
+        kitty_graphics,
+        last_grid,
+        last_cursor,
+        last_places,
+        grid,
+        removes,
+        images,
+        places,
+    } = update;
+    let mut messages = Vec::new();
+    let cursor = cursor_message(grid);
+    let mut changed_view = false;
+    match plan_view(*last_grid, grid) {
+        ViewPlan::Full => {
+            messages.push(Message::Full(Full {
+                cols: grid.cols,
+                rows: grid.rows,
+                cells: grid.cells.clone(),
+            }));
+            changed_view = true;
+        }
+        ViewPlan::Cells(updates) => {
+            if !updates.is_empty() {
+                messages.push(Message::Cells(Cells { updates }));
+                changed_view = true;
+            }
+        }
+    }
+    if changed_view || *last_cursor != Some(&cursor) {
+        messages.push(Message::Cursor(cursor));
+    }
+    if *kitty_graphics {
+        let old_ids: HashSet<u32> = last_places.iter().map(|p| p.image_id).collect();
+        let new_ids: HashSet<u32> = places.iter().map(|p| p.image_id).collect();
+        let mut changed_ids: BTreeSet<u32> = BTreeSet::new();
+        for id in old_ids.union(&new_ids) {
+            let old: Vec<&GraphicsPlace> =
+                last_places.iter().filter(|p| p.image_id == *id).collect();
+            let new: Vec<&GraphicsPlace> = places.iter().filter(|p| p.image_id == *id).collect();
+            if old != new {
+                changed_ids.insert(*id);
+            }
+        }
+        let mut removed_ids: HashSet<u32> = HashSet::new();
+        for remove in removes.iter().cloned() {
+            removed_ids.insert(remove.image_id);
+            messages.push(Message::GraphicsRemove(remove));
+        }
+        for id in &changed_ids {
+            if old_ids.contains(id) && !removed_ids.contains(id) {
+                messages.push(Message::GraphicsRemove(GraphicsRemove {
+                    image_id: *id,
+                    placement_id: None,
+                }));
+            }
+        }
+        for image in images.iter().cloned() {
+            messages.push(Message::GraphicsImage(image));
+        }
+        for place in places.iter() {
+            if changed_ids.contains(&place.image_id) && !removed_ids.contains(&place.image_id) {
+                messages.push(Message::GraphicsPlace(place.clone()));
+            }
+        }
+    }
+    messages
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ViewPlan {
+    Full,
+    Cells(Vec<RowUpdate>),
+}
+
+fn plan_view(last: Option<&ComposedGrid>, current: &ComposedGrid) -> ViewPlan {
+    let Some(previous) = last else {
+        return ViewPlan::Full;
+    };
+    if previous.cols != current.cols || previous.rows != current.rows {
+        return ViewPlan::Full;
+    }
+    let mut updates = Vec::new();
+    let mut changed_cells = 0usize;
+    let mut changed_rows = 0usize;
+    for row in 0..current.rows {
+        let mut row_changed = false;
+        for col in 0..current.cols {
+            if previous.cell(row, col) != current.cell(row, col) {
+                row_changed = true;
+                changed_cells += 1;
+            }
+        }
+        if row_changed {
+            changed_rows += 1;
+            if changed_rows * 2 > current.rows as usize || changed_cells > VIEW_FULL_ROW_FALLBACK {
+                return ViewPlan::Full;
+            }
+            let cells: Vec<Cell> = (0..current.cols)
+                .map(|col| current.cell(row, col).cloned().unwrap_or_else(blank_cell))
+                .collect();
+            updates.push(RowUpdate { row, col: 0, cells });
+        }
+    }
+    ViewPlan::Cells(updates)
+}
+
+fn blank_cell() -> Cell {
+    Cell::blank(termina_proto::Color::Default, termina_proto::Color::Default)
+}
+
+fn cursor_message(grid: &ComposedGrid) -> Cursor {
+    let (visible, row, col, shape) = match grid.cursor {
+        Some(ComposedCursor { row, col, shape }) => (true, row, col, shape),
+        None => (false, 0, 0, termina_proto::CursorShape::Block),
+    };
+    Cursor {
+        visible,
+        row,
+        col,
+        shape,
+    }
+}
+
+type ComposedForClient = (
+    ComposedGrid,
+    Vec<GraphicsRemove>,
+    Vec<GraphicsImage>,
+    Vec<GraphicsPlace>,
+);
+
+fn compose_for_client(
+    session: &mut Session,
+    kitty_graphics: bool,
+) -> Result<ComposedForClient, SessionError> {
+    let grid = session.compose()?;
+    let removes = session.take_graphics_removes();
+    let images = if kitty_graphics {
+        session.graphics_mut().pending_image_frames()
+    } else {
+        Vec::new()
+    };
+    let places = if kitty_graphics {
+        session.graphics().placement_messages()
+    } else {
+        Vec::new()
+    };
+    Ok((grid, removes, images, places))
+}
+
+fn session_error_to_proto(error: &SessionError) -> (u16, String) {
+    let message = error.to_string();
+    let code = match error {
+        SessionError::Busy(_) => error_code::SESSION_BUSY,
+        SessionError::NoShell => error_code::SHELL_UNAVAILABLE,
+        SessionError::Backend(_) => error_code::DAEMON_IO,
+        SessionError::InvalidName(_)
+        | SessionError::NotFound(_)
+        | SessionError::Duplicate(_)
+        | SessionError::Limit(_)
+        | SessionError::Layout(_)
+        | SessionError::PaneNotFound { .. }
+        | SessionError::TabNotFound { .. } => error_code::INVALID_MESSAGE,
+    };
+    (code, message)
+}
+
+fn control_error_response(id: u32, error: ControlError) -> ControlResult {
+    ControlResult {
+        id,
+        ok: false,
+        value: ControlValue::None,
+        error: Some(error.message()),
+    }
+}
+
+fn control_session_name(action: &termina_proto::ControlAction) -> Option<&str> {
+    use termina_proto::ControlAction as A;
+    match action {
+        A::SessionNew { name } => Some(name),
+        A::SessionKill { name } => Some(name),
+        A::SessionList => None,
+        A::TabList { session }
+        | A::TabNew { session }
+        | A::TabSelect { session, .. }
+        | A::TabClose { session, .. }
+        | A::PaneList { session }
+        | A::PaneNew { session }
+        | A::PaneSelect { session, .. }
+        | A::PaneClose { session, .. }
+        | A::PaneInput { session, .. }
+        | A::PaneKey { session, .. }
+        | A::PaneCapture { session, .. } => Some(session),
+    }
+}
+
+fn control_is_mutation(action: &termina_proto::ControlAction) -> bool {
+    use termina_proto::ControlAction as A;
+    !matches!(
+        action,
+        A::SessionList | A::TabList { .. } | A::PaneList { .. } | A::PaneCapture { .. }
+    )
+}
+
+enum ParseFrame {
+    NeedMore,
+    Message(Message),
+    Bad(ProtoError),
+}
+
+fn parse_frame(buffer: &mut Vec<u8>) -> ParseFrame {
+    if buffer.len() < 4 {
+        return ParseFrame::NeedMore;
+    }
+    let len = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+    if len > MAX_FRAME_LEN {
+        return ParseFrame::Bad(ProtoError::Oversized);
+    }
+    if len == 0 {
+        return ParseFrame::Bad(ProtoError::InvalidPayload("empty frame body".into()));
+    }
+    let total = 4 + len;
+    if buffer.len() < total {
+        return ParseFrame::NeedMore;
+    }
+    let frame: Vec<u8> = buffer[..total].to_vec();
+    buffer.drain(..total);
+    match decode_frame(&frame) {
+        Ok(message) => ParseFrame::Message(message),
+        Err(error) => ParseFrame::Bad(error),
+    }
+}
+
+enum ReadError {
+    Io(io::Error),
+    Proto(ProtoError),
+}
+
+async fn read_message_blocking(
+    read_half: &mut ReadHalf<Stream>,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<Message>, ReadError> {
+    loop {
+        match parse_frame(buffer) {
+            ParseFrame::NeedMore => {}
+            ParseFrame::Message(message) => return Ok(Some(message)),
+            ParseFrame::Bad(error) => return Err(ReadError::Proto(error)),
+        }
+        let mut temp = [0u8; 8192];
+        let count = read_half.read(&mut temp).await.map_err(ReadError::Io)?;
+        if count == 0 {
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+            return Err(ReadError::Proto(ProtoError::Truncated));
+        }
+        buffer.extend_from_slice(&temp[..count]);
+    }
+}
+
+async fn write_message(writer: &mut WriteHalf<Stream>, message: &Message) -> io::Result<()> {
+    writer.write_all(&encode_frame(message)).await?;
+    writer.flush().await
+}
+
+async fn send_error(writer: &mut WriteHalf<Stream>, code: u16, message: &str) {
+    let _ = write_message(writer, &Message::Error(Error::new(code, message))).await;
+}
+
+async fn handle_connection(stream: Stream, shared: Shared) -> io::Result<()> {
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let mut buffer = Vec::new();
+    let first = match read_message_blocking(&mut read_half, &mut buffer).await {
+        Ok(Some(message)) => message,
+        Ok(None) => return Ok(()),
+        Err(ReadError::Proto(error)) => {
+            send_error(
+                &mut write_half,
+                error_code::INVALID_MESSAGE,
+                &error.to_string(),
+            )
+            .await;
+            return Ok(());
+        }
+        Err(ReadError::Io(error)) => return Err(error),
+    };
+    match first {
+        Message::Hello(hello) => handle_attach(read_half, write_half, buffer, hello, shared).await,
+        Message::ControlHello { version } => {
+            handle_control(read_half, write_half, buffer, version, shared).await
+        }
+        _ => {
+            send_error(
+                &mut write_half,
+                error_code::INVALID_MESSAGE,
+                "expected Hello or ControlHello",
+            )
+            .await;
+            Ok(())
+        }
+    }
+}
+
+async fn handle_attach(
+    mut read_half: ReadHalf<Stream>,
+    write_half: WriteHalf<Stream>,
+    mut buffer: Vec<u8>,
+    hello: Hello,
+    shared: Shared,
+) -> io::Result<()> {
+    let writer: SharedWriter = Arc::new(Mutex::new(write_half));
+    if hello.version != PROTOCOL_VERSION {
+        let wake = ClientWake::new(writer);
+        let _ = wake
+            .write_messages(&[Message::Error(Error::new(
+                error_code::BAD_HANDSHAKE,
+                format!("unsupported protocol version {}", hello.version),
+            ))])
+            .await;
+        return Ok(());
+    }
+    let tabs_position = match hello.tabs_position {
+        tabs_position::TOP => TabsPosition::Top,
+        tabs_position::BOTTOM => TabsPosition::Bottom,
+        _ => {
+            let wake = ClientWake::new(writer);
+            let _ = wake
+                .write_messages(&[Message::Error(Error::new(
+                    error_code::INVALID_MESSAGE,
+                    "invalid tabs position",
+                ))])
+                .await;
+            return Ok(());
+        }
+    };
+    if hello.cols == 0 || hello.rows == 0 {
+        let wake = ClientWake::new(writer);
+        let _ = wake
+            .write_messages(&[Message::Error(Error::new(
+                error_code::INVALID_MESSAGE,
+                "terminal dimensions must be non-zero",
+            ))])
+            .await;
+        return Ok(());
+    }
+    if u32::from(hello.cols) * u32::from(hello.rows) > MAX_GRID_CELLS {
+        let wake = ClientWake::new(writer);
+        let _ = wake
+            .write_messages(&[Message::Error(Error::new(
+                error_code::INVALID_MESSAGE,
+                "terminal dimensions are too large",
+            ))])
+            .await;
+        return Ok(());
+    }
+
+    let wake = Arc::new(ClientWake::new(writer));
+    let initial = {
+        let mut manager = shared.sessions.manager().lock().await;
+        let attached = manager.attach(&hello.session, hello.cols, hello.rows);
+        match attached {
+            Ok(info) => {
+                let prepared = {
+                    let session = manager
+                        .session_mut(&hello.session)
+                        .expect("attached session must exist");
+                    session
+                        .resize_px(hello.cols, hello.rows, hello.cell_w_px, hello.cell_h_px)
+                        .and_then(|_| session.set_tabs_position(tabs_position))
+                        .and_then(|_| {
+                            session.graphics_mut().reset_attach();
+                            compose_for_client(session, hello.kitty_graphics)
+                        })
+                };
+                match prepared {
+                    Ok((grid, removes, images, places)) => {
+                        shared.register_attached(hello.session.clone(), wake.clone());
+                        shared.had_session.store(true, Ordering::SeqCst);
+                        Ok((info.created, grid, removes, images, places))
+                    }
+                    Err(error) => {
+                        if info.created {
+                            let _ = manager.close_session(&hello.session);
+                        } else {
+                            let _ = manager.detach(&hello.session);
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
+    };
+    let (created, grid, removes, images, places) = match initial {
+        Ok(value) => value,
+        Err(error) => {
+            let (code, message) = session_error_to_proto(&error);
+            let _ = wake
+                .write_messages(&[Message::Error(Error::new(code, message))])
+                .await;
+            return Ok(());
+        }
+    };
+    let mut state = ClientState::new(
+        hello.session.clone(),
+        wake.clone(),
+        hello.kitty_graphics,
+        &shared.upload,
+    );
+    let mut messages = vec![Message::HelloOk(HelloOk {
+        tab_bar_rows: 1,
+        warning: None,
+    })];
+    messages.extend(state.build_messages(&grid, removes, images, places.clone()));
+    if !wake.write_messages(&messages).await.unwrap_or(false) {
+        cleanup_attached(&state.name, &state.wake, &shared).await;
+        return Ok(());
+    }
+    state.apply_state(grid, places);
+    let _ = created;
+
+    let mut temp = [0u8; 8192];
+    let mut exit = false;
+    while !exit {
+        loop {
+            match parse_frame(&mut buffer) {
+                ParseFrame::NeedMore => break,
+                ParseFrame::Bad(error) => {
+                    let _ = wake
+                        .write_messages(&[Message::Error(Error::new(
+                            error_code::INVALID_MESSAGE,
+                            error.to_string(),
+                        ))])
+                        .await;
+                    exit = true;
+                    break;
+                }
+                ParseFrame::Message(message) => {
+                    match process_attached(&mut state, &shared, message).await {
+                        AttachedAction::Continue => {}
+                        AttachedAction::Error(code, message) => {
+                            let _ = wake
+                                .write_messages(&[Message::Error(Error::new(code, message))])
+                                .await;
+                            exit = true;
+                            break;
+                        }
+                        AttachedAction::Close => {
+                            exit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if exit || wake.stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::select! {
+            read = read_half.read(&mut temp) => {
+                match read {
+                    Ok(0) => break,
+                    Ok(count) => buffer.extend_from_slice(&temp[..count]),
+                    Err(_) => break,
+                }
+            }
+            _ = wake.notify.notified() => {
+                if wake.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                if wake.dirty.swap(false, Ordering::SeqCst)
+                    && !refresh_attached(&mut state, &shared).await
+                {
+                    break;
+                }
+            }
+        }
+    }
+    cleanup_attached(&state.name, &state.wake, &shared).await;
+    if wake.stopped.load(Ordering::SeqCst) {
+        shared.maybe_shutdown().await;
+    }
+    Ok(())
+}
+
+async fn cleanup_attached(name: &str, wake: &Arc<ClientWake>, shared: &Shared) {
+    shared.unregister_attached(name, wake);
+    let mut manager = shared.sessions.manager().lock().await;
+    if manager.session(name).is_some() {
+        let _ = manager.detach(name);
+    }
+}
+
+async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
+    let composed = {
+        let mut manager = shared.sessions.manager().lock().await;
+        let Some(session) = manager.session_mut(&state.name) else {
+            return false;
+        };
+        match compose_for_client(session, state.kitty_graphics) {
+            Ok(value) => value,
+            Err(_) => return false,
+        }
+    };
+    let (grid, removes, images, places) = composed;
+    let messages = state.build_messages(&grid, removes, images, places.clone());
+    match state.wake.write_messages(&messages).await {
+        Ok(true) => {
+            state.apply_state(grid, places);
+            true
+        }
+        Ok(false) | Err(_) => false,
+    }
+}
+
+enum AttachedAction {
+    Continue,
+    Close,
+    Error(u16, String),
+}
+
+async fn process_attached(
+    state: &mut ClientState,
+    shared: &Shared,
+    message: Message,
+) -> AttachedAction {
+    match message {
+        Message::Input { bytes } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&state.name) {
+                    Some(session) => {
+                        session.active_pane_mut().terminal_mut().scroll_to_bottom();
+                        session.write_input(&bytes).await
+                    }
+                    None => {
+                        return AttachedAction::Error(
+                            error_code::SESSION_ENDED,
+                            "session ended".to_string(),
+                        );
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Message::Key { mods, key } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&state.name) {
+                    Some(session) => {
+                        let pane = session.active_pane_mut();
+                        let application = pane.terminal().application_cursor_keys();
+                        pane.terminal_mut().scroll_to_bottom();
+                        let bytes = terminal::encode_key(mods, key, application);
+                        pane.write_input(&bytes).await
+                    }
+                    None => {
+                        return AttachedAction::Error(
+                            error_code::SESSION_ENDED,
+                            "session ended".to_string(),
+                        );
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Message::Command(command) => handle_command(state, shared, command).await,
+        Message::Resize(resize) => {
+            if resize.cols == 0
+                || resize.rows == 0
+                || u32::from(resize.cols) * u32::from(resize.rows) > MAX_GRID_CELLS
+            {
+                return AttachedAction::Error(
+                    error_code::INVALID_MESSAGE,
+                    "invalid terminal dimensions".to_string(),
+                );
+            }
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                manager
+                    .session_mut(&state.name)
+                    .ok_or_else(|| SessionError::NotFound(state.name.clone()))
+                    .and_then(|session| {
+                        session.resize_px(
+                            resize.cols,
+                            resize.rows,
+                            resize.cell_w_px,
+                            resize.cell_h_px,
+                        )
+                    })
+            };
+            match result {
+                Ok(()) => {
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Message::Scroll { delta_lines } => {
+            let mut manager = shared.sessions.manager().lock().await;
+            let Some(session) = manager.session_mut(&state.name) else {
+                return AttachedAction::Error(
+                    error_code::SESSION_ENDED,
+                    "session ended".to_string(),
+                );
+            };
+            session
+                .active_pane_mut()
+                .terminal_mut()
+                .scroll_viewport(delta_lines);
+            drop(manager);
+            state.wake.wake();
+            AttachedAction::Continue
+        }
+        Message::UploadStart(start) => {
+            match state
+                .uploads
+                .start(start.id, &start.name, start.sha256, start.len)
+            {
+                Ok(()) => AttachedAction::Continue,
+                Err(error) => {
+                    let result = Message::UploadResult(UploadResult {
+                        id: start.id,
+                        ok: false,
+                        message: upload_failure_message(error),
+                    });
+                    if matches!(state.wake.write_messages(&[result]).await, Ok(true)) {
+                        AttachedAction::Continue
+                    } else {
+                        AttachedAction::Close
+                    }
+                }
+            }
+        }
+        Message::UploadChunk { id, bytes } => {
+            if bytes.len() > MAX_UPLOAD_CHUNK_LEN {
+                return AttachedAction::Error(
+                    error_code::INVALID_MESSAGE,
+                    "upload chunk too large".to_string(),
+                );
+            }
+            match state.uploads.chunk(id, &bytes) {
+                Ok(()) => AttachedAction::Continue,
+                Err(error) => {
+                    let result = Message::UploadResult(UploadResult {
+                        id,
+                        ok: false,
+                        message: upload_failure_message(error),
+                    });
+                    if matches!(state.wake.write_messages(&[result]).await, Ok(true)) {
+                        AttachedAction::Continue
+                    } else {
+                        AttachedAction::Close
+                    }
+                }
+            }
+        }
+        Message::UploadEnd { id } => {
+            let finished = match state.uploads.finish(id) {
+                Ok(finished) => finished,
+                Err(error) => {
+                    let result = Message::UploadResult(UploadResult {
+                        id,
+                        ok: false,
+                        message: upload_failure_message(error),
+                    });
+                    return if matches!(state.wake.write_messages(&[result]).await, Ok(true)) {
+                        AttachedAction::Continue
+                    } else {
+                        AttachedAction::Close
+                    };
+                }
+            };
+            let inject = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&state.name) {
+                    Some(session) => session.inject_upload(&finished).await,
+                    None => Err(upload::UploadError::Failed("session ended".to_string())),
+                }
+            };
+            let result = match inject {
+                Ok(()) => UploadResult {
+                    id,
+                    ok: true,
+                    message: finished.remote_path.to_string_lossy().to_string(),
+                },
+                Err(error) => UploadResult {
+                    id,
+                    ok: false,
+                    message: upload_failure_message(error),
+                },
+            };
+            if matches!(
+                state
+                    .wake
+                    .write_messages(&[Message::UploadResult(result)])
+                    .await,
+                Ok(true)
+            ) {
+                state.wake.wake();
+                AttachedAction::Continue
+            } else {
+                AttachedAction::Close
+            }
+        }
+        _ => AttachedAction::Error(
+            error_code::INVALID_MESSAGE,
+            "unexpected client message".to_string(),
+        ),
+    }
+}
+
+fn upload_failure_message(error: UploadError) -> String {
+    error.to_string()
+}
+
+async fn handle_command(state: &ClientState, shared: &Shared, command: Command) -> AttachedAction {
+    let name = state.name.clone();
+    match command {
+        Command::Detach => {
+            shared.unregister_attached(&name, &state.wake);
+            let mut manager = shared.sessions.manager().lock().await;
+            if manager.session(&name).is_some() {
+                let _ = manager.detach(&name);
+            }
+            AttachedAction::Close
+        }
+        Command::NewTab => {
+            let result = shared.sessions.manager().lock().await.new_tab(&name);
+            match result {
+                Ok(_) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::NewPane => {
+            let result = shared.sessions.manager().lock().await.new_pane(&name);
+            match result {
+                Ok(_) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::SelectTab(index) => {
+            let result = shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .select_tab(&name, index);
+            match result {
+                Ok(_) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::NextTab | Command::PrevTab => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session(&name) {
+                    Some(session) => {
+                        let count = session.tab_count() as u16;
+                        let active = session.active_tab_index() as u16 + 1;
+                        let target = match command {
+                            Command::NextTab => {
+                                if active >= count {
+                                    1
+                                } else {
+                                    active + 1
+                                }
+                            }
+                            Command::PrevTab => {
+                                if active <= 1 {
+                                    count
+                                } else {
+                                    active - 1
+                                }
+                            }
+                            _ => active,
+                        };
+                        manager.select_tab(&name, target).map(|_| ())
+                    }
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::NextPane => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&name) {
+                    Some(session) => {
+                        session.next_pane();
+                        Ok(())
+                    }
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::CloseTab => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session(&name) {
+                    Some(session) => {
+                        let index = session.active_tab_index() as u16 + 1;
+                        manager.close_tab(&name, index)
+                    }
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
+            finish_close(state, shared, result).await
+        }
+        Command::ClosePane => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session(&name) {
+                    Some(session) => {
+                        let pane_id = session.active_pane_id();
+                        manager.close_pane(&name, pane_id)
+                    }
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
+            finish_close(state, shared, result).await
+        }
+    }
+}
+
+async fn finish_close(
+    state: &ClientState,
+    shared: &Shared,
+    result: Result<CloseOutcome, SessionError>,
+) -> AttachedAction {
+    match result {
+        Ok(CloseOutcome::SessionEnded) => {
+            shared.unregister_attached(&state.name, &state.wake);
+            state
+                .wake
+                .terminate(Message::Error(Error::new(
+                    error_code::SESSION_ENDED,
+                    "session ended",
+                )))
+                .await;
+            AttachedAction::Close
+        }
+        Ok(_) => {
+            shared.notify_session(&state.name);
+            AttachedAction::Continue
+        }
+        Err(error) => {
+            let (code, message) = session_error_to_proto(&error);
+            AttachedAction::Error(code, message)
+        }
+    }
+}
+
+async fn handle_control(
+    mut read_half: ReadHalf<Stream>,
+    mut write_half: WriteHalf<Stream>,
+    mut buffer: Vec<u8>,
+    version: u16,
+    shared: Shared,
+) -> io::Result<()> {
+    if version != PROTOCOL_VERSION {
+        send_error(
+            &mut write_half,
+            error_code::BAD_HANDSHAKE,
+            &format!("unsupported protocol version {version}"),
+        )
+        .await;
+        return Ok(());
+    }
+    write_message(
+        &mut write_half,
+        &Message::ControlOk {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .await?;
+    loop {
+        let message = match read_message_blocking(&mut read_half, &mut buffer).await {
+            Ok(Some(message)) => message,
+            Ok(None) => return Ok(()),
+            Err(ReadError::Proto(error)) => {
+                send_error(
+                    &mut write_half,
+                    error_code::INVALID_MESSAGE,
+                    &error.to_string(),
+                )
+                .await;
+                return Ok(());
+            }
+            Err(ReadError::Io(error)) => return Err(error),
+        };
+        let Message::ControlRequest(request) = message else {
+            send_error(
+                &mut write_half,
+                error_code::INVALID_MESSAGE,
+                "expected ControlRequest",
+            )
+            .await;
+            return Ok(());
+        };
+        let id = request.id;
+        let target = control_session_name(&request.action).map(str::to_string);
+        let mutation = control_is_mutation(&request.action);
+        let action = request.action;
+        let creates_session = matches!(&action, termina_proto::ControlAction::SessionNew { .. });
+        let result = match shared.sessions.execute(action).await {
+            Ok(outcome) => {
+                if creates_session {
+                    shared.had_session.store(true, Ordering::SeqCst);
+                }
+                if let Some(name) = &outcome.ended_session {
+                    shared.disconnect_session(name).await;
+                }
+                if outcome.ended_session.is_none()
+                    && mutation
+                    && let Some(name) = &target
+                {
+                    shared.notify_session(name);
+                }
+                let shutdown = if outcome.ended_session.is_some() {
+                    shared.maybe_shutdown().await
+                } else {
+                    false
+                };
+                (
+                    ControlResult {
+                        id,
+                        ok: true,
+                        value: outcome.value,
+                        error: None,
+                    },
+                    outcome.ended_session.is_some(),
+                    shutdown,
+                )
+            }
+            Err(error) => (control_error_response(id, error), false, false),
+        };
+        let (response, ended, shutdown) = result;
+        if write_message(&mut write_half, &Message::ControlResult(response))
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        if ended && shutdown {
+            return Ok(());
+        }
+    }
+}
+
+/// Send a protocol frame on a stream (used by tests and the CLI client).
+pub async fn write_client_message<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    message: &Message,
+) -> io::Result<()> {
+    stream.write_all(&encode_frame(message)).await?;
+    stream.flush().await
+}
+
+/// Read one protocol frame from a stream (used by tests and the CLI client).
+pub async fn read_client_message<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> io::Result<Option<Message>> {
+    let mut len_buf = [0u8; 4];
+    match stream.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ProtoError::Oversized.to_string(),
+        ));
+    }
+    let mut frame = vec![0u8; 4 + len];
+    frame[..4].copy_from_slice(&len_buf);
+    stream.read_exact(&mut frame[4..]).await?;
+    decode_frame(&frame)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport;
+    use sha2::{Digest, Sha256};
+    use termina_proto::{ControlAction, KeyCode, Mods};
+    use tokio::io::AsyncWriteExt;
+
+    fn unique_endpoint(tag: &str) -> std::path::PathBuf {
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "termina-server-{tag}-{}-{}",
+                std::process::id(),
+                next_id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            dir.join("daemon.sock")
+        }
+        #[cfg(windows)]
+        {
+            std::path::PathBuf::from(format!(
+                r"\\.\pipe\termina-server-{tag}-{}-{}",
+                std::process::id(),
+                next_id()
+            ))
+        }
+    }
+
+    fn next_id() -> u128 {
+        use std::sync::atomic::AtomicU64;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let count = COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+            + u128::from(count)
+    }
+
+    fn default_config() -> Config {
+        Config::default()
+    }
+
+    async fn start_server(
+        endpoint: &Path,
+        config: Config,
+    ) -> (tokio::task::JoinHandle<()>, Shared) {
+        let server = Server::bind(endpoint, &config).expect("bind server");
+        let shared = server.shared.clone();
+        let handle = tokio::spawn(server.run());
+        (handle, shared)
+    }
+
+    async fn connect(endpoint: &Path) -> Stream {
+        transport::connect_wait(endpoint, Duration::from_secs(5))
+            .await
+            .expect("connect")
+    }
+
+    async fn send(stream: &mut Stream, message: Message) {
+        write_client_message(stream, &message)
+            .await
+            .expect("send frame");
+    }
+
+    async fn recv(stream: &mut Stream) -> Option<Message> {
+        tokio::time::timeout(Duration::from_secs(15), read_client_message(stream))
+            .await
+            .expect("recv timeout")
+            .expect("recv frame")
+    }
+
+    async fn recv_until<F: Fn(&Message) -> bool>(stream: &mut Stream, predicate: F) -> Message {
+        loop {
+            let message = recv(stream).await.expect("connection closed");
+            if predicate(&message) {
+                return message;
+            }
+        }
+    }
+
+    async fn attach(
+        stream: &mut Stream,
+        session: &str,
+        cols: u16,
+        rows: u16,
+        kitty_graphics: bool,
+    ) {
+        send(
+            stream,
+            Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                session: session.to_string(),
+                cols,
+                rows,
+                cell_w_px: 0,
+                cell_h_px: 0,
+                tabs_position: tabs_position::TOP,
+                kitty_graphics,
+            }),
+        )
+        .await;
+        let reply = recv(stream).await.expect("hello reply");
+        match reply {
+            Message::HelloOk(_) => {}
+            Message::Error(error) => panic!("attach failed: {error:?}"),
+            other => panic!("unexpected hello reply: {other:?}"),
+        }
+        let full = recv_until(stream, |m| matches!(m, Message::Full(_))).await;
+        assert!(matches!(full, Message::Full(_)));
+    }
+
+    async fn open_control(endpoint: &Path) -> Stream {
+        let mut stream = connect(endpoint).await;
+        send(
+            &mut stream,
+            Message::ControlHello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        match recv(&mut stream).await.expect("control ok") {
+            Message::ControlOk { version } => assert_eq!(version, PROTOCOL_VERSION),
+            other => panic!("unexpected control reply: {other:?}"),
+        }
+        stream
+    }
+
+    async fn control(stream: &mut Stream, id: u32, action: ControlAction) -> ControlResult {
+        send(
+            stream,
+            Message::ControlRequest(termina_proto::ControlRequest { id, action }),
+        )
+        .await;
+        match recv(stream).await.expect("control result") {
+            Message::ControlResult(result) => result,
+            other => panic!("expected ControlResult, got {other:?}"),
+        }
+    }
+
+    async fn control_ok(stream: &mut Stream, id: u32, action: ControlAction) -> ControlValue {
+        let result = control(stream, id, action).await;
+        assert!(result.ok, "control failed: {:?}", result.error);
+        result.value
+    }
+
+    fn pane_text(session: &mut Session, pane_id: u32) -> String {
+        let snapshot = session
+            .pane_mut(pane_id)
+            .expect("pane")
+            .terminal_mut()
+            .snapshot()
+            .expect("snapshot");
+        let mut text = String::new();
+        for row in 0..snapshot.rows {
+            for col in 0..snapshot.cols {
+                if let Some(cell) = snapshot.cell(row, col)
+                    && cell.width != 0
+                {
+                    text.push_str(&cell.text);
+                }
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    async fn wait_session_attached(endpoint: &Path, name: &str, expected: bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut control_stream = open_control(endpoint).await;
+            let result = control(&mut control_stream, 1, ControlAction::SessionList).await;
+            if result.ok
+                && let ControlValue::Sessions(infos) = result.value
+            {
+                let state = infos
+                    .iter()
+                    .find(|info| info.name == name)
+                    .map(|info| info.attached);
+                if state == Some(expected) {
+                    return;
+                }
+                if state.is_none() && !expected {
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for session '{name}' attached={expected}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_tabs_state(
+        stream: &mut Stream,
+        session: &str,
+        check: impl Fn(&[termina_proto::TabInfo]) -> bool,
+    ) -> Vec<termina_proto::TabInfo> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let ControlValue::Tabs(tabs) = control_ok(
+                stream,
+                900,
+                ControlAction::TabList {
+                    session: session.to_string(),
+                },
+            )
+            .await
+                && check(&tabs)
+            {
+                return tabs;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for tab state in session '{session}'");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_panes_state(
+        stream: &mut Stream,
+        session: &str,
+        check: impl Fn(&[termina_proto::PaneInfo]) -> bool,
+    ) -> Vec<termina_proto::PaneInfo> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let ControlValue::Panes(panes) = control_ok(
+                stream,
+                901,
+                ControlAction::PaneList {
+                    session: session.to_string(),
+                },
+            )
+            .await
+                && check(&panes)
+            {
+                return panes;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for pane state in session '{session}'");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_capture_change(stream: &mut Stream, session: &str, before: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let ControlValue::Text(text) = control_ok(
+                stream,
+                902,
+                ControlAction::PaneCapture {
+                    session: session.to_string(),
+                    pane: None,
+                    lines: None,
+                },
+            )
+            .await
+                && text != before
+            {
+                return text;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for capture change in session '{session}'");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_text(shared: &Shared, session: &str, pane: Option<u32>, needle: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let session = manager.session_mut(session).expect("session");
+                let pane_id = pane.unwrap_or_else(|| session.active_pane_id());
+                pane_text(session, pane_id)
+            };
+            if text.contains(needle) {
+                return text;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for '{needle}' in pane output:\n{text}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn server_attach_default_named_resume_busy_and_detach() {
+        let endpoint = unique_endpoint("attach");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+
+        let mut first = connect(&endpoint).await;
+        attach(&mut first, "default", 60, 12, false).await;
+        // HelloOk + Full were consumed; cursor was emitted after Full but may still be queued.
+        send(
+            &mut first,
+            Message::Input {
+                bytes: b"echo server-resume-marker\r".to_vec(),
+            },
+        )
+        .await;
+        wait_text(&shared, "default", None, "server-resume-marker").await;
+        send(&mut first, Message::Command(Command::Detach)).await;
+        drop(first);
+        wait_session_attached(&endpoint, "default", false).await;
+
+        // Busy: a second attach while a client is attached is rejected with code 2.
+        let mut busy = connect(&endpoint).await;
+        attach(&mut busy, "default", 60, 12, false).await;
+        let mut second = connect(&endpoint).await;
+        send(
+            &mut second,
+            Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                session: "default".to_string(),
+                cols: 60,
+                rows: 12,
+                cell_w_px: 0,
+                cell_h_px: 0,
+                tabs_position: tabs_position::TOP,
+                kitty_graphics: false,
+            }),
+        )
+        .await;
+        match recv(&mut second).await.expect("busy error") {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::SESSION_BUSY);
+                assert_eq!(error.message, "session 'default' is already attached");
+            }
+            other => panic!("expected busy error, got {other:?}"),
+        }
+        drop(busy);
+        drop(second);
+        wait_session_attached(&endpoint, "default", false).await;
+
+        // Detach leaves the session running; reattach resumes its output unchanged (R3).
+        let mut resumed = connect(&endpoint).await;
+        attach(&mut resumed, "default", 80, 20, false).await;
+        let control_stream = open_control(&endpoint).await;
+        let mut control_stream = control_stream;
+        let sessions = control_ok(&mut control_stream, 1, ControlAction::SessionList).await;
+        match sessions {
+            ControlValue::Sessions(infos) => {
+                assert_eq!(infos.len(), 1);
+                assert_eq!(infos[0].name, "default");
+                assert!(infos[0].attached);
+            }
+            other => panic!("unexpected sessions: {other:?}"),
+        }
+        wait_text(&shared, "default", None, "server-resume-marker").await;
+        send(&mut resumed, Message::Command(Command::Detach)).await;
+        drop(resumed);
+        drop(control_stream);
+
+        // A named session creates separately (R2).
+        let mut named = connect(&endpoint).await;
+        attach(&mut named, "work", 60, 12, false).await;
+        let mut c = open_control(&endpoint).await;
+        control_ok(
+            &mut c,
+            2,
+            ControlAction::SessionKill {
+                name: "default".to_string(),
+            },
+        )
+        .await;
+        control_ok(
+            &mut c,
+            3,
+            ControlAction::SessionKill {
+                name: "work".to_string(),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+        #[cfg(unix)]
+        assert!(!endpoint.exists(), "daemon removes its socket");
+    }
+
+    #[tokio::test]
+    async fn server_handshake_version_and_errors() {
+        let endpoint = unique_endpoint("handshake");
+        let (handle, _shared) = start_server(&endpoint, default_config()).await;
+
+        let mut stream = connect(&endpoint).await;
+        send(
+            &mut stream,
+            Message::Hello(Hello {
+                version: 99,
+                session: "default".to_string(),
+                cols: 80,
+                rows: 24,
+                cell_w_px: 0,
+                cell_h_px: 0,
+                tabs_position: tabs_position::TOP,
+                kitty_graphics: false,
+            }),
+        )
+        .await;
+        match recv(&mut stream).await.expect("version error") {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::BAD_HANDSHAKE);
+                assert_eq!(error.message, "unsupported protocol version 99");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+        drop(stream);
+
+        let mut control_hello = connect(&endpoint).await;
+        send(&mut control_hello, Message::ControlHello { version: 42 }).await;
+        match recv(&mut control_hello)
+            .await
+            .expect("control version error")
+        {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::BAD_HANDSHAKE);
+                assert_eq!(error.message, "unsupported protocol version 42");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+        drop(control_hello);
+
+        let mut garbage = connect(&endpoint).await;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(MAX_FRAME_LEN as u32 + 1).to_be_bytes());
+        let _ = garbage.write_all(&frame).await;
+        match recv(&mut garbage).await.expect("oversized error") {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::INVALID_MESSAGE);
+                assert_eq!(error.message, "oversized frame");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+        drop(garbage);
+
+        let mut control_stream = open_control(&endpoint).await;
+        let result = control(
+            &mut control_stream,
+            1,
+            ControlAction::PaneList {
+                session: "missing".to_string(),
+            },
+        )
+        .await;
+        assert!(!result.ok);
+        assert_eq!(result.error.as_deref(), Some("session 'missing' not found"));
+        let result = control(
+            &mut control_stream,
+            2,
+            ControlAction::SessionNew {
+                name: "bad name".to_string(),
+            },
+        )
+        .await;
+        assert!(!result.ok);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("session name 'bad name' is invalid")
+        );
+
+        // Daemon with no session stays alive until one is created and then closed.
+        let mut c = open_control(&endpoint).await;
+        control_ok(
+            &mut c,
+            3,
+            ControlAction::SessionNew {
+                name: "solo".to_string(),
+            },
+        )
+        .await;
+        control_ok(
+            &mut c,
+            4,
+            ControlAction::SessionKill {
+                name: "solo".to_string(),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits after last session")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_control_actions_and_control_while_attached() {
+        let endpoint = unique_endpoint("control");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut control_stream = open_control(&endpoint).await;
+        assert_eq!(
+            control_ok(
+                &mut control_stream,
+                1,
+                ControlAction::SessionNew {
+                    name: "work".to_string(),
+                }
+            )
+            .await,
+            ControlValue::None
+        );
+        let list = control_ok(&mut control_stream, 2, ControlAction::SessionList).await;
+        assert_eq!(
+            list,
+            ControlValue::Sessions(vec![termina_proto::SessionInfo {
+                name: "work".to_string(),
+                panes: 1,
+                attached: false,
+            }])
+        );
+        let pane1 = match control_ok(
+            &mut control_stream,
+            3,
+            ControlAction::PaneList {
+                session: "work".to_string(),
+            },
+        )
+        .await
+        {
+            ControlValue::Panes(panes) => panes[0].id,
+            other => panic!("expected panes, got {other:?}"),
+        };
+        let tab_new = control_ok(
+            &mut control_stream,
+            4,
+            ControlAction::TabNew {
+                session: "work".to_string(),
+            },
+        )
+        .await;
+        let ControlValue::TabPane {
+            tab: 2,
+            pane: pane2,
+        } = tab_new
+        else {
+            panic!("unexpected tab new: {tab_new:?}");
+        };
+        let tabs = control_ok(
+            &mut control_stream,
+            5,
+            ControlAction::TabList {
+                session: "work".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            tabs,
+            ControlValue::Tabs(vec![
+                termina_proto::TabInfo {
+                    index: 1,
+                    active: false,
+                    panes: 1
+                },
+                termina_proto::TabInfo {
+                    index: 2,
+                    active: true,
+                    panes: 1
+                },
+            ])
+        );
+        let pane_new = control_ok(
+            &mut control_stream,
+            6,
+            ControlAction::PaneNew {
+                session: "work".to_string(),
+            },
+        )
+        .await;
+        let ControlValue::Pane(pane3) = pane_new else {
+            panic!("expected pane, got {pane_new:?}");
+        };
+        assert!(pane3 > pane2);
+
+        // Control while an attached client exists; control does not consume the slot.
+        let mut attached = connect(&endpoint).await;
+        attach(&mut attached, "work", 60, 12, false).await;
+        let list = control_ok(&mut control_stream, 7, ControlAction::SessionList).await;
+        match list {
+            ControlValue::Sessions(infos) => assert!(infos[0].attached),
+            other => panic!("unexpected list: {other:?}"),
+        }
+        assert_eq!(
+            control_ok(
+                &mut control_stream,
+                8,
+                ControlAction::PaneSelect {
+                    session: "work".to_string(),
+                    pane: pane1,
+                },
+            )
+            .await,
+            ControlValue::None
+        );
+        // Control select wakes the attached client with updated frames.
+        let _ = recv_until(&mut attached, |m| {
+            matches!(m, Message::Full(_) | Message::Cells(_))
+        })
+        .await;
+        // Another attach is still busy because the slot is held by `attached`.
+        let mut busy = connect(&endpoint).await;
+        send(
+            &mut busy,
+            Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                session: "work".to_string(),
+                cols: 60,
+                rows: 12,
+                cell_w_px: 0,
+                cell_h_px: 0,
+                tabs_position: tabs_position::TOP,
+                kitty_graphics: false,
+            }),
+        )
+        .await;
+        match recv(&mut busy).await.expect("busy") {
+            Message::Error(error) => assert_eq!(error.code, error_code::SESSION_BUSY),
+            other => panic!("expected busy error, got {other:?}"),
+        }
+        drop(busy);
+
+        // Pane input run and key through control.
+        let run = crate::control::run_input("echo server-control-run");
+        assert_eq!(
+            control_ok(
+                &mut control_stream,
+                9,
+                ControlAction::PaneInput {
+                    session: "work".to_string(),
+                    pane: Some(pane1),
+                    bytes: run,
+                },
+            )
+            .await,
+            ControlValue::None
+        );
+        wait_text(&shared, "work", Some(pane1), "server-control-run").await;
+        control_ok(
+            &mut control_stream,
+            10,
+            ControlAction::PaneInput {
+                session: "work".to_string(),
+                pane: Some(pane1),
+                bytes: b"echo server-control-key".to_vec(),
+            },
+        )
+        .await;
+        control_ok(
+            &mut control_stream,
+            11,
+            ControlAction::PaneKey {
+                session: "work".to_string(),
+                pane: Some(pane1),
+                mods: Mods::default(),
+                key: KeyCode::Enter,
+            },
+        )
+        .await;
+        wait_text(&shared, "work", Some(pane1), "server-control-key").await;
+
+        let result = control(
+            &mut control_stream,
+            12,
+            ControlAction::PaneCapture {
+                session: "work".to_string(),
+                pane: Some(pane1),
+                lines: Some(5),
+            },
+        )
+        .await;
+        assert!(result.ok);
+        match result.value {
+            ControlValue::Text(text) => assert!(text.contains("server-control-key"), "{text}"),
+            other => panic!("expected capture text, got {other:?}"),
+        }
+        let result = control(
+            &mut control_stream,
+            13,
+            ControlAction::PaneCapture {
+                session: "work".to_string(),
+                pane: Some(pane1),
+                lines: Some(0),
+            },
+        )
+        .await;
+        assert!(!result.ok);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("capture lines must be between 1 and 10000")
+        );
+
+        // Killing the session disconnects the attached client with code 7.
+        assert_eq!(
+            control_ok(
+                &mut control_stream,
+                14,
+                ControlAction::SessionKill {
+                    name: "work".to_string(),
+                },
+            )
+            .await,
+            ControlValue::None
+        );
+        match recv_until(&mut attached, |m| matches!(m, Message::Error(_))).await {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::SESSION_ENDED);
+                assert_eq!(error.message, "session ended");
+            }
+            other => panic!("expected session ended error, got {other:?}"),
+        }
+        let _ = attached;
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits after last session")
+            .expect("server task");
+        #[cfg(unix)]
+        assert!(!endpoint.exists());
+    }
+
+    #[test]
+    fn server_view_plan_coalesces_dirty_rows_and_falls_back_to_full() {
+        let grid = |cells: Vec<&str>| ComposedGrid {
+            cols: cells.len() as u16,
+            rows: 1,
+            cells: cells
+                .into_iter()
+                .enumerate()
+                .map(|(col, text)| Cell {
+                    text: text.to_string(),
+                    width: 1,
+                    fg: termina_proto::Color::Default,
+                    bg: termina_proto::Color::Default,
+                    attrs: col as u16,
+                })
+                .collect(),
+            cursor: None,
+        };
+        let previous = grid(vec!["a", "b"]);
+        let same = grid(vec!["a", "b"]);
+        assert_eq!(
+            plan_view(Some(&previous), &same),
+            ViewPlan::Cells(Vec::new())
+        );
+        let changed = grid(vec!["a", "c"]);
+        assert_eq!(plan_view(Some(&previous), &changed), ViewPlan::Full);
+        assert_eq!(plan_view(None, &changed), ViewPlan::Full);
+
+        let make_grid = |rows: usize, changed_row: Option<usize>| ComposedGrid {
+            cols: 1,
+            rows: rows as u16,
+            cells: (0..rows)
+                .map(|row| Cell {
+                    text: if Some(row) == changed_row {
+                        "x".to_string()
+                    } else {
+                        ".".to_string()
+                    },
+                    width: 1,
+                    fg: termina_proto::Color::Default,
+                    bg: termina_proto::Color::Default,
+                    attrs: 0,
+                })
+                .collect(),
+            cursor: None,
+        };
+        let previous_rows = make_grid(4, None);
+        let changed_rows = make_grid(4, Some(1));
+        assert_eq!(
+            plan_view(Some(&previous_rows), &changed_rows),
+            ViewPlan::Cells(vec![RowUpdate {
+                row: 1,
+                col: 0,
+                cells: changed_rows.cells[1..2].to_vec(),
+            }])
+        );
+        let tall = make_grid(6, None);
+        assert!(matches!(
+            plan_view(Some(&tall), &make_grid(6, Some(0))),
+            ViewPlan::Cells(_)
+        ));
+        // More than half the rows changed -> Full fallback.
+        let mut mutated = tall.clone();
+        for row in 0..4 {
+            mutated.cells[row].text = "x".to_string();
+        }
+        assert_eq!(plan_view(Some(&tall), &mutated), ViewPlan::Full);
+        // Dimension change -> Full fallback.
+        assert_eq!(plan_view(Some(&tall), &make_grid(5, None)), ViewPlan::Full);
+    }
+
+    #[test]
+    fn server_graphics_place_diff_emits_remove_and_replaces() {
+        let grid = ComposedGrid {
+            cols: 1,
+            rows: 1,
+            cells: vec![blank_cell()],
+            cursor: None,
+        };
+        let old = vec![GraphicsPlace {
+            image_id: 7,
+            placement_id: 1,
+            row: 1,
+            col: 0,
+            cols: 2,
+            rows: 2,
+            off_x_px: 0,
+            off_y_px: 0,
+            z: 0,
+        }];
+        let moved = vec![GraphicsPlace {
+            image_id: 7,
+            placement_id: 1,
+            row: 2,
+            col: 0,
+            cols: 2,
+            rows: 2,
+            off_x_px: 0,
+            off_y_px: 0,
+            z: 0,
+        }];
+        let messages = build_view_messages(&ViewUpdate {
+            kitty_graphics: true,
+            last_grid: None,
+            last_cursor: None,
+            last_places: &old,
+            grid: &grid,
+            removes: Vec::new(),
+            images: Vec::new(),
+            places: moved,
+        });
+        assert!(matches!(messages[0], Message::Full(_)));
+        assert!(messages.iter().any(|m| matches!(
+            m,
+            Message::GraphicsRemove(GraphicsRemove {
+                image_id: 7,
+                placement_id: None
+            })
+        )));
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::GraphicsPlace(p) if p.row == 2))
+        );
+        let no_graphics = build_view_messages(&ViewUpdate {
+            kitty_graphics: false,
+            last_grid: None,
+            last_cursor: None,
+            last_places: &old,
+            grid: &grid,
+            removes: Vec::new(),
+            images: Vec::new(),
+            places: Vec::new(),
+        });
+        assert!(
+            no_graphics
+                .iter()
+                .all(|m| !matches!(m, Message::GraphicsPlace(_) | Message::GraphicsRemove(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn server_upload_result_path_and_cap() {
+        let endpoint = unique_endpoint("upload");
+        let dir = std::env::temp_dir().join(format!("termina-upload-{}", next_id()));
+        std::fs::create_dir_all(&dir).expect("upload dir");
+        let mut config = Config::default();
+        config.upload.remote_dir = dir.to_string_lossy().to_string();
+        config.upload.max_mb = 1;
+        let (handle, _shared) = start_server(&endpoint, config).await;
+        let mut stream = connect(&endpoint).await;
+        attach(&mut stream, "up", 60, 12, false).await;
+
+        let data = b"hello-upload";
+        let digest: [u8; 32] = Sha256::digest(data).into();
+        send(
+            &mut stream,
+            Message::UploadStart(termina_proto::UploadStart {
+                id: 1,
+                name: "notes.txt".to_string(),
+                sha256: digest,
+                len: data.len() as u64,
+            }),
+        )
+        .await;
+        send(
+            &mut stream,
+            Message::UploadChunk {
+                id: 1,
+                bytes: data.to_vec(),
+            },
+        )
+        .await;
+        send(&mut stream, Message::UploadEnd { id: 1 }).await;
+        let message = recv_until(&mut stream, |m| matches!(m, Message::UploadResult(_))).await;
+        let Message::UploadResult(result) = message else {
+            unreachable!();
+        };
+        assert!(result.ok, "upload failed: {}", result.message);
+        let path = std::path::PathBuf::from(&result.message);
+        assert_eq!(std::fs::read(&path).expect("uploaded file"), data);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "temp file must be gone");
+
+        send(
+            &mut stream,
+            Message::UploadStart(termina_proto::UploadStart {
+                id: 2,
+                name: "too-big.bin".to_string(),
+                sha256: [0u8; 32],
+                len: 2 * 1024 * 1024,
+            }),
+        )
+        .await;
+        let message = recv_until(&mut stream, |m| matches!(m, Message::UploadResult(_))).await;
+        match message {
+            Message::UploadResult(result) => {
+                assert!(!result.ok);
+                assert_eq!(result.message, "upload too large");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "up".to_string(),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn server_resize_scroll_and_commands() {
+        let endpoint = unique_endpoint("commands");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut stream = connect(&endpoint).await;
+        attach(&mut stream, "cmd", 40, 10, false).await;
+
+        send(
+            &mut stream,
+            Message::Resize(termina_proto::Resize {
+                cols: 50,
+                rows: 12,
+                cell_w_px: 0,
+                cell_h_px: 0,
+            }),
+        )
+        .await;
+        let frame = recv_until(
+            &mut stream,
+            |m| matches!(m, Message::Full(f) if f.cols == 50 && f.rows == 12),
+        )
+        .await;
+        assert!(matches!(frame, Message::Full(_)));
+
+        let mut control_stream = open_control(&endpoint).await;
+        send(&mut stream, Message::Command(Command::NewTab)).await;
+        let tabs = wait_tabs_state(&mut control_stream, "cmd", |tabs| {
+            tabs.len() == 2 && tabs[1].active
+        })
+        .await;
+        assert_eq!(tabs.len(), 2);
+        send(&mut stream, Message::Command(Command::NewPane)).await;
+        let panes = wait_panes_state(&mut control_stream, "cmd", |panes| {
+            panes.len() == 3 && panes.iter().filter(|pane| pane.tab_index == 2).count() == 2
+        })
+        .await;
+        let focused_before = panes
+            .iter()
+            .find(|pane| pane.tab_index == 2 && pane.focused)
+            .unwrap()
+            .id;
+        send(&mut stream, Message::Command(Command::NextPane)).await;
+        let panes = wait_panes_state(&mut control_stream, "cmd", |panes| {
+            panes
+                .iter()
+                .find(|pane| pane.tab_index == 2 && pane.focused)
+                .is_some_and(|pane| pane.id != focused_before)
+        })
+        .await;
+        assert!(panes.iter().any(|pane| pane.tab_index == 2));
+        send(&mut stream, Message::Command(Command::PrevTab)).await;
+        wait_tabs_state(&mut control_stream, "cmd", |tabs| {
+            tabs.len() == 2 && tabs[0].active
+        })
+        .await;
+        send(&mut stream, Message::Command(Command::NextTab)).await;
+        wait_tabs_state(&mut control_stream, "cmd", |tabs| {
+            tabs.len() == 2 && tabs[1].active
+        })
+        .await;
+        send(&mut stream, Message::Command(Command::SelectTab(1))).await;
+        wait_tabs_state(&mut control_stream, "cmd", |tabs| {
+            tabs.len() == 2 && tabs[0].active
+        })
+        .await;
+        // Close the single pane of tab 1; tab 2 remains with its two panes.
+        send(&mut stream, Message::Command(Command::ClosePane)).await;
+        let tabs = wait_tabs_state(&mut control_stream, "cmd", |tabs| {
+            tabs.len() == 1 && tabs[0].panes == 2
+        })
+        .await;
+        assert_eq!(tabs[0].panes, 2);
+
+        // Generate scrollback with shell output, scroll the viewport and observe a view update.
+        let active_pane = {
+            let manager = shared.sessions.manager().lock().await;
+            manager.session("cmd").unwrap().active_pane_id()
+        };
+        for index in 1..=10 {
+            control_ok(
+                &mut control_stream,
+                10 + index,
+                ControlAction::PaneInput {
+                    session: "cmd".to_string(),
+                    pane: Some(active_pane),
+                    bytes: crate::control::run_input(&format!("echo scroll-{index}")),
+                },
+            )
+            .await;
+        }
+        wait_text(&shared, "cmd", Some(active_pane), "scroll-10").await;
+        let before = control_ok(
+            &mut control_stream,
+            30,
+            ControlAction::PaneCapture {
+                session: "cmd".to_string(),
+                pane: Some(active_pane),
+                lines: None,
+            },
+        )
+        .await;
+        let before = match before {
+            ControlValue::Text(text) => text,
+            other => panic!("unexpected capture: {other:?}"),
+        };
+        send(&mut stream, Message::Scroll { delta_lines: 3 }).await;
+        let after = wait_capture_change(&mut control_stream, "cmd", &before).await;
+        assert_ne!(before, after, "scroll must move the viewed rows");
+        let frame = tokio::time::timeout(
+            Duration::from_secs(5),
+            recv_until(&mut stream, |m| {
+                matches!(m, Message::Cells(_) | Message::Full(_))
+            }),
+        )
+        .await
+        .expect("scroll view update");
+        assert!(matches!(frame, Message::Cells(_) | Message::Full(_)));
+
+        // Closing the last tab ends the session and sends code 7.
+        send(&mut stream, Message::Command(Command::CloseTab)).await;
+        match recv_until(&mut stream, |m| matches!(m, Message::Error(_))).await {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::SESSION_ENDED);
+                assert_eq!(error.message, "session ended");
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_slow_client_does_not_block_pty_or_control() {
+        let endpoint = unique_endpoint("slow");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut slow = connect(&endpoint).await;
+        attach(&mut slow, "slow", 60, 20, false).await;
+        // Keep the attached client from reading while generating many changes and a final marker.
+        for round in 0..200usize {
+            {
+                let mut manager = shared.sessions.manager().lock().await;
+                let session = manager.session_mut("slow").expect("session");
+                let pane = session.active_pane_id();
+                let terminal = session.pane_mut(pane).unwrap().terminal_mut();
+                terminal.feed(format!("\r\nround-{round}-{}", "x".repeat(200)).as_bytes());
+            }
+            shared.notify_session("slow");
+            if round % 10 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("slow").expect("session");
+            let pane = session.active_pane_id();
+            session
+                .pane_mut(pane)
+                .unwrap()
+                .terminal_mut()
+                .feed(b"\r\nslow-final-marker");
+        }
+        shared.notify_session("slow");
+
+        let mut control_stream = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut control_stream = open_control(&endpoint).await;
+            // PTY pumping must still work while the slow client is blocked writing.
+            control_ok(
+                &mut control_stream,
+                1,
+                ControlAction::PaneInput {
+                    session: "slow".to_string(),
+                    pane: None,
+                    bytes: crate::control::run_input("echo slow-pty-marker"),
+                },
+            )
+            .await;
+            control_stream
+        })
+        .await
+        .expect("control responsive while slow client is blocked");
+        wait_text(&shared, "slow", None, "slow-pty-marker").await;
+        let capture = control_ok(
+            &mut control_stream,
+            2,
+            ControlAction::PaneCapture {
+                session: "slow".to_string(),
+                pane: None,
+                lines: Some(50),
+            },
+        )
+        .await;
+        match capture {
+            ControlValue::Text(text) => assert!(text.contains("slow-pty-marker"), "{text:?}"),
+            other => panic!("unexpected capture: {other:?}"),
+        }
+        drop(slow);
+        control_ok(
+            &mut control_stream,
+            3,
+            ControlAction::SessionKill {
+                name: "slow".to_string(),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_shell_exit_ends_session_and_fresh_daemon_restores_nothing() {
+        let endpoint = unique_endpoint("exit");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut stream = connect(&endpoint).await;
+        attach(&mut stream, "resume", 40, 10, false).await;
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("resume").expect("session");
+            let pane = session.active_pane_id();
+            session
+                .pane_mut(pane)
+                .unwrap()
+                .terminal_mut()
+                .feed(b"old-daemon-marker");
+        }
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::PaneInput {
+                session: "resume".to_string(),
+                pane: None,
+                bytes: crate::control::run_input("exit"),
+            },
+        )
+        .await;
+        match recv_until(&mut stream, |m| matches!(m, Message::Error(_))).await {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::SESSION_ENDED);
+                assert_eq!(error.message, "session ended");
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        drop(stream);
+        drop(control_stream);
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("daemon exits after shell exit")
+            .expect("server task");
+
+        // A fresh daemon restores nothing: attaching the same name creates a new session (R47).
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut reattached = connect(&endpoint).await;
+        attach(&mut reattached, "resume", 40, 10, false).await;
+        let mut control_stream = open_control(&endpoint).await;
+        let text = control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::PaneCapture {
+                session: "resume".to_string(),
+                pane: None,
+                lines: Some(100),
+            },
+        )
+        .await;
+        match text {
+            ControlValue::Text(text) => assert!(!text.contains("old-daemon-marker")),
+            other => panic!("unexpected capture: {other:?}"),
+        }
+        let _ = &shared;
+        control_ok(
+            &mut control_stream,
+            2,
+            ControlAction::SessionKill {
+                name: "resume".to_string(),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_bridge_stream_carries_control_protocol() {
+        let endpoint = unique_endpoint("bridge-control");
+        let (handle, _shared) = start_server(&endpoint, default_config()).await;
+        let (mut client, bridge_side) = tokio::io::duplex(8192);
+        let bridge_endpoint = endpoint.clone();
+        tokio::spawn(async move {
+            let _ = transport::bridge_stream(bridge_side, &bridge_endpoint).await;
+        });
+        write_client_message(
+            &mut client,
+            &Message::ControlHello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .expect("bridge hello");
+        match read_client_message(&mut client)
+            .await
+            .expect("bridge reply")
+        {
+            Some(Message::ControlOk { version }) => assert_eq!(version, PROTOCOL_VERSION),
+            other => panic!("unexpected bridge reply: {other:?}"),
+        }
+        write_client_message(
+            &mut client,
+            &Message::ControlRequest(termina_proto::ControlRequest {
+                id: 1,
+                action: ControlAction::SessionNew {
+                    name: "remote".to_string(),
+                },
+            }),
+        )
+        .await
+        .expect("bridge request");
+        match read_client_message(&mut client)
+            .await
+            .expect("bridge result")
+        {
+            Some(Message::ControlResult(result)) => {
+                assert!(result.ok, "{:?}", result.error);
+                assert_eq!(result.value, ControlValue::None);
+            }
+            other => panic!("unexpected bridge result: {other:?}"),
+        }
+        write_client_message(
+            &mut client,
+            &Message::ControlRequest(termina_proto::ControlRequest {
+                id: 2,
+                action: ControlAction::SessionKill {
+                    name: "remote".to_string(),
+                },
+            }),
+        )
+        .await
+        .expect("bridge kill");
+        match read_client_message(&mut client)
+            .await
+            .expect("bridge kill result")
+        {
+            Some(Message::ControlResult(result)) => assert!(result.ok),
+            other => panic!("unexpected bridge result: {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+}

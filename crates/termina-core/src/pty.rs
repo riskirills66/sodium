@@ -7,6 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
+
+/// Non-blocking result of polling a pane's PTY output reader.
+pub enum PtyPoll {
+    Data(Vec<u8>),
+    Empty,
+    Closed,
+}
 
 /// A PTY operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +41,10 @@ impl std::error::Error for PtyError {}
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
 /// A spawned shell process attached to a Unix PTY or Windows ConPTY.
+// SAFETY: every `&self` method only accesses the shared writer mutex or read-only master
+// metadata; all mutation is serialized by the session mutex in the daemon.
+unsafe impl Sync for PtyProcess {}
+
 pub struct PtyProcess {
     master: Option<Box<dyn MasterPty + Send>>,
     writer: SharedWriter,
@@ -117,6 +129,18 @@ impl PtyProcess {
 
     pub fn process_id(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// Poll for already-buffered PTY output without blocking.
+    pub fn try_read(&mut self) -> PtyPoll {
+        match self.reader_rx.as_mut() {
+            None => PtyPoll::Closed,
+            Some(rx) => match rx.try_recv() {
+                Ok(bytes) => PtyPoll::Data(bytes),
+                Err(TryRecvError::Empty) => PtyPoll::Empty,
+                Err(TryRecvError::Disconnected) => PtyPoll::Closed,
+            },
+        }
     }
 
     /// Read the next chunk of PTY output, or `None` when the PTY closes.

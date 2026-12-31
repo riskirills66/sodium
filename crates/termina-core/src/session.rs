@@ -11,7 +11,7 @@ use crate::compositor::{self, ComposeParams, ComposedGrid, PaneSnapshot, content
 use crate::config::TabsPosition;
 use crate::graphics::GraphicsStore;
 use crate::layout::{LayoutError, Rect, placeholder_pane_id};
-use crate::pty::{PtyError, PtyProcess};
+use crate::pty::{PtyError, PtyPoll, PtyProcess};
 use crate::shell::{self, ResolvedShell, ShellError};
 use crate::tabs::{Tab, check_pane_limit, check_tab_limit};
 use crate::terminal::{Snapshot, TerminalState};
@@ -165,6 +165,48 @@ impl Pane {
         self.pty.write_blocking(bytes)?;
         Ok(())
     }
+
+    /// Drain already-buffered PTY output into the terminal without awaiting.
+    pub fn pump_available(&mut self) -> PanePump {
+        let mut changed = false;
+        loop {
+            match self.pty.try_read() {
+                PtyPoll::Data(bytes) => {
+                    self.terminal.feed(&bytes);
+                    changed = true;
+                }
+                PtyPoll::Empty => {
+                    let responses = self.terminal.take_responses();
+                    if !responses.is_empty() {
+                        let _ = self.pty.write_blocking(&responses);
+                    }
+                    if !self.pty.is_running() {
+                        return PanePump::Closed;
+                    }
+                    return if changed {
+                        PanePump::Output
+                    } else {
+                        PanePump::Idle
+                    };
+                }
+                PtyPoll::Closed => {
+                    let responses = self.terminal.take_responses();
+                    if !responses.is_empty() {
+                        let _ = self.pty.write_blocking(&responses);
+                    }
+                    return PanePump::Closed;
+                }
+            }
+        }
+    }
+}
+
+/// Non-blocking pane output pump result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanePump {
+    Idle,
+    Output,
+    Closed,
 }
 
 /// Outcome of closing a pane or tab.
@@ -275,6 +317,7 @@ pub struct Session {
     tabs_position: TabsPosition,
     factory: PaneFactory,
     graphics: GraphicsStore,
+    graphics_removes: Vec<termina_proto::GraphicsRemove>,
 }
 
 impl Session {
@@ -321,6 +364,17 @@ impl Session {
 
     pub fn graphics_mut(&mut self) -> &mut GraphicsStore {
         &mut self.graphics
+    }
+
+    /// Drain graphics removal events produced by compose, pane closes and tab closes.
+    pub fn take_graphics_removes(&mut self) -> Vec<termina_proto::GraphicsRemove> {
+        std::mem::take(&mut self.graphics_removes)
+    }
+
+    pub fn pane_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.panes.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub fn pane(&self, pane_id: u32) -> Option<&Pane> {
@@ -460,9 +514,10 @@ impl Session {
         self.graphics.set_visible_panes(&visible);
         for pane_rect in &geometry.panes {
             if let Some((_, snapshot)) = snapshots.iter().find(|(id, _)| *id == pane_rect.pane_id) {
-                let _ = self
+                let removes = self
                     .graphics
                     .sync_pane(pane_rect.pane_id, pane_rect.rect, snapshot);
+                self.graphics_removes.extend(removes);
             }
         }
         let refs: Vec<PaneSnapshot<'_>> = snapshots
@@ -567,7 +622,8 @@ impl Session {
         let tab = self.tabs.remove(index0);
         for pane_id in tab.pane_ids() {
             self.panes.remove(&pane_id);
-            let _ = self.graphics.remove_pane(pane_id);
+            let removes = self.graphics.remove_pane(pane_id);
+            self.graphics_removes.extend(removes);
         }
         if self.tabs.is_empty() {
             self.active_tab = 0;
@@ -603,7 +659,8 @@ impl Session {
             .close_pane(pane_id)
             .map_err(SessionError::Layout)?;
         self.panes.remove(&pane_id);
-        let _ = self.graphics.remove_pane(pane_id);
+        let removes = self.graphics.remove_pane(pane_id);
+        self.graphics_removes.extend(removes);
         match remaining {
             Some(focused_pane) => {
                 if tab_index == self.active_tab {
@@ -779,6 +836,7 @@ impl SessionManager {
             tabs_position: TabsPosition::Top,
             factory: self.factory.clone(),
             graphics: GraphicsStore::default(),
+            graphics_removes: Vec::new(),
         };
         self.sessions.insert(name.to_string(), session);
         Ok(pane_id)
@@ -1363,6 +1421,7 @@ mod tests {
             tabs_position: TabsPosition::Top,
             factory,
             graphics: GraphicsStore::default(),
+            graphics_removes: Vec::new(),
         };
         let error = session.new_tab().unwrap_err();
         assert_eq!(error, SessionError::Limit(MAX_TABS));
