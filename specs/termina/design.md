@@ -37,16 +37,16 @@ and `src/main.rs` is deleted. The six crates from the brief own exactly these re
 
 | Crate | Owns | May depend on |
 |---|---|---|
-| `crates/termina-ghostty-sys` | pinned libghostty source build/link (`build.rs` + Zig), generated bindings, safe wrapper (`Terminal` feed/resize/snapshot, modes, bracketed-paste flag, Kitty image/placement access including PNG decode callback), native renderer bindings; no runtime library discovery | no workspace crate; `png` for the Ghostty PNG decode callback; build-time Zig + pinned source |
+| `crates/termina-ghostty-sys` | pinned libghostty source build/link (`build.rs` + Zig), generated bindings, safe wrapper (`Terminal` feed/resize/snapshot, modes, bracketed-paste flag, Kitty image/placement access including PNG decode callback), render-state snapshots for clients; no runtime library discovery | no workspace crate; `png` for the Ghostty PNG decode callback; build-time Zig + pinned source |
 | `crates/termina-proto` | wire message enums, cell/style/color types, length-prefixed frame codec; no Tokio, no OS calls | std only |
 | `crates/termina-core` | config load/validation, shell resolution, session names, PTY via `portable-pty` (Unix pty/ConPTY) + process-group signals via `nix` on Unix, terminal session state, BSP pane layout tree + cell-grid compositor, keymap parsing + client keymap state machine, Kitty image store/placement map with eviction, upload sink with limits, headless control operations + pane text capture, coalescing server + transports | `termina-proto`, `termina-ghostty-sys`, `tokio`, `toml`, `sha2`, `portable-pty`, `nix` (Unix only) |
 | `crates/termina-tui` | raw-mode host-terminal client: ANSI renderer, input decoder, Kitty APC forwarding/query, terminal restore guard | `termina-core`, `termina-proto`, `tokio` |
-| `crates/termina-gui` | platform window/chrome backends, GPU surface + libghostty renderer use, native selection, drop/clipboard upload capture | `termina-core`, `termina-proto`, `termina-ghostty-sys`, `tokio`, `png`, target-only GUI crates |
+| `crates/termina-gui` | platform window/chrome backends, Windows GDI renderer for the composed grid and RGBA images, native selection, drop/clipboard upload capture | `termina-core`, `termina-proto`, `termina-ghostty-sys`, `tokio`, `png`, target-only GUI crates |
 | `crates/termina-cli` | bins `termina` and `terminad`; argument parsing, config load, singleton daemon auto-start + stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, headless `session`/`tab`/`pane` control commands and their plain output, error exit paths | all of the above |
 
 `termina-proto` stays dependency-free so TUI/GUI/daemon agree on one codec. `termina-core` never
-imports a GUI toolkit. The only place that calls libghostty is `termina-ghostty-sys`; both the
-daemon and the native renderer go through its safe wrapper.
+imports a GUI toolkit. The only place that calls libghostty is `termina-ghostty-sys`; the daemon
+emulates terminals through its safe wrapper and sends composed frames to clients.
 
 ### Existing patterns to copy
 
@@ -67,7 +67,7 @@ JS to the crate.
   terminal engine (R78). The safe wrapper exposes the surface needed by R4, R18, R19 and the GUI:
   create/resize/free terminal, feed VT bytes, snapshot cells/cursor/scrollback, expose terminal
   modes (bracketed paste, application cursor keys), collect Kitty images and placements by absolute
-  line, and hand render state to libghostty's renderer. The wrapper installs libghostty's
+  line, and expose render-state snapshots to clients. The wrapper installs libghostty's
   `ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, ...)` callback using the `png` crate to decode
   Kitty PNG payloads to RGBA8; without it libghostty rejects PNG Kitty images. A failure to build
   is a build failure; if libghostty initialization fails at runtime, startup fails with
@@ -465,8 +465,11 @@ border and controls. Linux (`chrome/linux.rs`, plain GTK4 window, no libadwaita)
 in later milestones. Chrome enabled uses the OS decorations and system light/dark appearance; no
 glassmorphism, neon borders or custom title bar (R15, R16). `background.opacity` is applied at the
 window/compositor level (layered-window alpha on Win32, GTK widget opacity, NSWindow `alphaValue`),
-with 0.0 fully transparent and 1.0 opaque (R17, R33). The renderer draws the composed cell grid
-with the configured font family/size and fallback glyphs (R31), foreground/background/palette/
+with 0.0 fully transparent and 1.0 opaque (R17, R33). The v0.1 Windows renderer draws the composed
+cell grid with Win32 GDI (`TextOutW`/`StretchDIBits`) from daemon frames because libghostty-vt
+exposes render-state snapshots, not a GPU renderer C API; the terminal engine remains pinned
+libghostty (R78). It uses the configured font family/size and fallback glyphs (R31),
+foreground/background/palette/
 cursor colours (R32), and composites RGBA images at `GraphicsPlace` coordinates including
 scrollback, clipped to each pane rect, hiding placements outside the viewport (R18, R66, R68).
 Native drag selection spans visible terminal cells inside one pane (not tab bar or dividers) and
@@ -634,6 +637,7 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | workspace shape | six crates under `crates/` from the brief | single crate with modules | the brief names the layout; one crate per responsibility keeps the proto std-only and libghostty confined |
 | async/runtime | Tokio for IPC/IO/signals; sync `termina-proto` codec | async everywhere | keeps the wire codec testable and dependency-free |
 | libghostty binding | pinned Ghostty source vendored under the sys crate, built/linked with pinned Zig, generated checked-in bindings, safe wrapper; no fallback engine (R78) | runtime loader, hand-written ABI, alternate terminal engine | the user requires libghostty to actually work; building the pinned source removes ABI guesswork and makes the dependency reproducible and testable |
+| native rendering | v0.1 Windows draws the composed cell grid and RGBA Kitty images with Win32 GDI from libghostty-derived daemon frames | GPU renderer bindings not exposed by libghostty-vt; alternate terminal engine | satisfies R15–R18/R31–R33 with the required libghostty engine and no GPU dependency; TUI draws the same composed grid with ANSI |
 | Kitty PNG decoding | wrapper installs Ghostty's `GHOSTTY_SYS_OPT_DECODE_PNG` callback using `png`, converting to RGBA8 | raw-only Kitty images; alternate engine or extra image crate | libghostty rejects PNG Kitty images unless the runtime decoder callback is installed; Kitty graphics commonly sends PNG (R18, R19) |
 | tab navigation commands | add `Command::NextTab` and `Command::PrevTab` and map the default `next-tab`/`prev-tab` actions to them | client guessing tab count from the grid; dropping the default bindings | R43 requires `n`/`p` to act; the wire protocol had only direct `SelectTab` |
 | PTY implementation | `portable-pty` for Unix PTY/Windows ConPTY plus `nix` process-group signals on Unix | hand-written fork/ptsname/ioctl/ConPTY FFI | removes the highest-risk unsafe platform code while keeping the dependency list small (R7, R52, R56) |
@@ -689,9 +693,9 @@ local upload, shell-prompt-independent non-blocking `pane run`).
   The default 20 MiB cap is enforced on declared and received bytes; raising `upload.max_mb` is
   validated and documented, with the temp file still streamed rather than buffered.
 - **Kitty v0.1 feasibility.** TUI forwarding must crop placements to pane rectangles via Kitty
-  source-crop parameters; tests cover offsets, clipping and scrollback. Native Windows
-  compositing uses the pinned libghostty renderer; if renderer state is unavailable, the build
-  blocks rather than substituting another engine (R78).
+  source-crop parameters; tests cover offsets, clipping and scrollback. Native Windows compositing
+  draws RGBA Kitty images with GDI from composed daemon frames; libghostty remains the only
+  terminal engine and a libghostty build/init failure blocks startup (R78).
 - **Keybinding surprises.** A malformed or conflicting config fails startup instead of silently
   rebinding; plain-letter single-strokes are rejected; a TUI host that intercepts a chord simply
   never matches it. Leader `ctrl+b` remains tmux-compatible.
