@@ -5,3 +5,10 @@ edition = "2024"
 
 [dependencies]
 toml = { workspace = true }
+termina-proto = { path = "../termina-proto" }
+termina-ghostty-sys = { path = "../termina-ghostty-sys" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
+portable-pty = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["signal", "process"] }
