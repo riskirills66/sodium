@@ -8,3 +8,4 @@ pub mod session;
 pub mod shell;
 pub mod tabs;
 pub mod terminal;
+pub mod upload;

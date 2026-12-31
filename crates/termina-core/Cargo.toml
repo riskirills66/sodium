@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 toml = { workspace = true }
+sha2 = { workspace = true }
 termina-proto = { path = "../termina-proto" }
 termina-ghostty-sys = { path = "../termina-ghostty-sys" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }

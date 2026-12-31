@@ -15,6 +15,7 @@ use crate::pty::{PtyError, PtyProcess};
 use crate::shell::{self, ResolvedShell, ShellError};
 use crate::tabs::{Tab, check_pane_limit, check_tab_limit};
 use crate::terminal::{Snapshot, TerminalState};
+use crate::upload::{self, FinishedUpload, ShellFamily, UploadError};
 
 pub use crate::tabs::{MAX_PANES_PER_SESSION, MAX_TABS};
 
@@ -110,6 +111,7 @@ pub struct Pane {
     id: u32,
     terminal: TerminalState,
     pty: PtyProcess,
+    shell_family: ShellFamily,
 }
 
 impl Pane {
@@ -135,6 +137,10 @@ impl Pane {
 
     pub fn pty(&self) -> &PtyProcess {
         &self.pty
+    }
+
+    pub fn shell_family(&self) -> ShellFamily {
+        self.shell_family
     }
 
     /// Feed one PTY output chunk into the terminal and answer terminal queries.
@@ -246,7 +252,12 @@ impl PaneFactory {
         let mut terminal = TerminalState::new(cols, rows)?;
         terminal.resize(cols, rows, cell_w_px, cell_h_px)?;
         let pty = PtyProcess::spawn_shell(&resolved.path, cols, rows)?;
-        Ok(Pane { id, terminal, pty })
+        Ok(Pane {
+            id,
+            terminal,
+            pty,
+            shell_family: upload::shell_family_for(&resolved.path),
+        })
     }
 }
 
@@ -406,6 +417,30 @@ impl Session {
 
     pub fn snapshot_active(&mut self) -> Result<Snapshot, SessionError> {
         Ok(self.active_pane_mut().terminal.snapshot()?)
+    }
+
+    /// Inject the completed upload path into the focused pane's PTY (R22).
+    pub async fn inject_upload(&mut self, finished: &FinishedUpload) -> Result<(), UploadError> {
+        let pane_id = self.active_pane_id();
+        self.inject_upload_to(pane_id, finished).await
+    }
+
+    /// Inject the completed upload path into a specific pane, failing if it closed meanwhile.
+    pub async fn inject_upload_to(
+        &mut self,
+        pane_id: u32,
+        finished: &FinishedUpload,
+    ) -> Result<(), UploadError> {
+        let Some(pane) = self.panes.get_mut(&pane_id) else {
+            return Err(UploadError::Failed(format!("pane {pane_id} not found")));
+        };
+        let bracketed = pane.terminal().bracketed_paste();
+        let bytes = upload::injection_bytes(pane.shell_family(), &finished.remote_path, bracketed);
+        pane.pty()
+            .write(&bytes)
+            .await
+            .map_err(|error| UploadError::Failed(error.to_string()))?;
+        Ok(())
     }
 
     /// Compose the active tab into a cell grid (R9, R35, R66, R67).
