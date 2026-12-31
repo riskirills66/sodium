@@ -477,29 +477,21 @@ mod tests {
     use super::*;
 
     fn unique_endpoint(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         #[cfg(unix)]
         {
-            let dir = std::env::temp_dir().join(format!(
-                "termina-{tag}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_nanos())
-                    .unwrap_or(0)
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("termina-{tag}-{}-{seq}", std::process::id()));
             let _ = std::fs::create_dir_all(&dir);
             dir.join("daemon.sock")
         }
         #[cfg(windows)]
         {
-            let _ = tag;
             PathBuf::from(format!(
-                r"\\.\pipe\termina-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_nanos())
-                    .unwrap_or(0)
+                r"\\.\pipe\termina-test-{tag}-{}-{seq}",
+                std::process::id()
             ))
         }
     }

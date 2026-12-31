@@ -6,7 +6,7 @@ use std::process::ExitCode;
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
-        eprintln!("usage error: termind takes no arguments");
+        eprintln!("usage error: terminad takes no arguments");
         return ExitCode::from(2);
     }
     let config = match termina_core::config::Config::load() {
