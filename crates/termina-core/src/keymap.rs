@@ -97,17 +97,18 @@ impl Action {
         }
     }
 
-    /// Protocol command for this action. Next/previous tab have no wire command.
-    pub fn to_command(self) -> Option<Command> {
+    /// Protocol command for this action.
+    pub fn to_command(self) -> Command {
         match self {
-            Action::NewTab => Some(Command::NewTab),
-            Action::NewPane => Some(Command::NewPane),
-            Action::NextTab | Action::PrevTab => None,
-            Action::SelectTab(index) => Some(Command::SelectTab(u16::from(index))),
-            Action::CloseTab => Some(Command::CloseTab),
-            Action::NextPane => Some(Command::NextPane),
-            Action::ClosePane => Some(Command::ClosePane),
-            Action::Detach => Some(Command::Detach),
+            Action::NewTab => Command::NewTab,
+            Action::NewPane => Command::NewPane,
+            Action::NextTab => Command::NextTab,
+            Action::PrevTab => Command::PrevTab,
+            Action::SelectTab(index) => Command::SelectTab(u16::from(index)),
+            Action::CloseTab => Command::CloseTab,
+            Action::NextPane => Command::NextPane,
+            Action::ClosePane => Command::ClosePane,
+            Action::Detach => Command::Detach,
         }
     }
 }
@@ -384,10 +385,8 @@ pub enum MapperState {
 /// Result of feeding one chord to the client keymap state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyOutcome {
-    /// An action with a protocol command.
+    /// A bound action mapped to its protocol command.
     Command(Command),
-    /// An action without a protocol command (next/previous tab).
-    Action(Action),
     /// Literal input forwarded to the terminal, including a doubled leader.
     Literal(KeyChord),
     /// Input consumed with no effect.
@@ -424,7 +423,7 @@ impl KeyMapper {
                     self.state = MapperState::Leader;
                     KeyOutcome::Waiting
                 } else if let Some(action) = keymap.direct_action(chord) {
-                    outcome_for(action)
+                    KeyOutcome::Command(action.to_command())
                 } else {
                     KeyOutcome::Literal(chord)
                 }
@@ -435,7 +434,7 @@ impl KeyMapper {
                     KeyOutcome::Literal(chord)
                 } else if chord.mods == Mods::default() {
                     match keymap.leader_action(chord.key) {
-                        Some(action) => outcome_for(action),
+                        Some(action) => KeyOutcome::Command(action.to_command()),
                         None => KeyOutcome::Discard,
                     }
                 } else {
@@ -443,13 +442,6 @@ impl KeyMapper {
                 }
             }
         }
-    }
-}
-
-fn outcome_for(action: Action) -> KeyOutcome {
-    match action.to_command() {
-        Some(command) => KeyOutcome::Command(command),
-        None => KeyOutcome::Action(action),
     }
 }
 
@@ -530,18 +522,15 @@ mod tests {
         }
         assert_eq!(map.leader_action(KeyCode::Char(b'q')), None);
         assert_eq!(map.direct_action(chord("ctrl+b")), None);
-        assert_eq!(Action::NewTab.to_command(), Some(Command::NewTab));
-        assert_eq!(Action::NewPane.to_command(), Some(Command::NewPane));
-        assert_eq!(
-            Action::SelectTab(3).to_command(),
-            Some(Command::SelectTab(3))
-        );
-        assert_eq!(Action::CloseTab.to_command(), Some(Command::CloseTab));
-        assert_eq!(Action::NextPane.to_command(), Some(Command::NextPane));
-        assert_eq!(Action::ClosePane.to_command(), Some(Command::ClosePane));
-        assert_eq!(Action::Detach.to_command(), Some(Command::Detach));
-        assert_eq!(Action::NextTab.to_command(), None);
-        assert_eq!(Action::PrevTab.to_command(), None);
+        assert_eq!(Action::NewTab.to_command(), Command::NewTab);
+        assert_eq!(Action::NewPane.to_command(), Command::NewPane);
+        assert_eq!(Action::SelectTab(3).to_command(), Command::SelectTab(3));
+        assert_eq!(Action::CloseTab.to_command(), Command::CloseTab);
+        assert_eq!(Action::NextPane.to_command(), Command::NextPane);
+        assert_eq!(Action::ClosePane.to_command(), Command::ClosePane);
+        assert_eq!(Action::Detach.to_command(), Command::Detach);
+        assert_eq!(Action::NextTab.to_command(), Command::NextTab);
+        assert_eq!(Action::PrevTab.to_command(), Command::PrevTab);
     }
 
     #[test]
@@ -592,12 +581,12 @@ mod tests {
         mapper.feed(&map, leader);
         assert_eq!(
             mapper.feed(&map, chord("n")),
-            KeyOutcome::Action(Action::NextTab)
+            KeyOutcome::Command(Command::NextTab)
         );
         mapper.feed(&map, leader);
         assert_eq!(
             mapper.feed(&map, chord("p")),
-            KeyOutcome::Action(Action::PrevTab)
+            KeyOutcome::Command(Command::PrevTab)
         );
     }
 

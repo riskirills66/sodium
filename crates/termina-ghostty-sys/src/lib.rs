@@ -192,6 +192,7 @@ impl Terminal {
         if cols == 0 || rows == 0 {
             return Err(InitError::new("terminal dimensions must be non-zero"));
         }
+        ensure_png_decoder();
         let mut handle: ffi::GhosttyTerminal = std::ptr::null_mut();
         let result =
             unsafe { ffi::ghostty_terminal_new(std::ptr::null(), &mut handle, cols, rows) };
@@ -830,6 +831,83 @@ fn kitty_image_get<T>(
     }
 }
 
+fn ensure_png_decoder() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let callback = decode_png_callback as *const () as *const c_void;
+        let _ = unsafe { ffi::ghostty_sys_set(ffi::GHOSTTY_SYS_OPT_DECODE_PNG, callback) };
+    });
+}
+
+unsafe extern "C" fn decode_png_callback(
+    _userdata: *mut c_void,
+    allocator: *const ffi::GhosttyAllocator,
+    data: *const u8,
+    data_len: usize,
+    out: *mut ffi::GhosttySysImage,
+) -> bool {
+    if allocator.is_null() || data.is_null() || out.is_null() || data_len == 0 {
+        return false;
+    }
+    let input = unsafe { std::slice::from_raw_parts(data, data_len) };
+    let Some((width, height, rgba)) = decode_png_rgba(input) else {
+        return false;
+    };
+    let pixel_len = rgba.len();
+    let pixels = unsafe { ffi::ghostty_alloc(allocator, pixel_len) };
+    if pixels.is_null() {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), pixels, pixel_len);
+        (*out).width = width;
+        (*out).height = height;
+        (*out).data = pixels;
+        (*out).data_len = pixel_len;
+    }
+    true
+}
+
+fn decode_png_rgba(input: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(input));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let buffer_size = reader.output_buffer_size()?;
+    let mut buffer = vec![0u8; buffer_size];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    if info.bit_depth != png::BitDepth::Eight || info.width == 0 || info.height == 0 {
+        return None;
+    }
+    let pixels = (info.width as usize).checked_mul(info.height as usize)?;
+    let raw = &buffer[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            let needed = pixels.checked_mul(4)?;
+            if raw.len() < needed {
+                return None;
+            }
+            raw[..needed].to_vec()
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let needed = pixels.checked_mul(2)?;
+            if raw.len() < needed {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(pixels.checked_mul(4)?);
+            for index in 0..pixels {
+                let offset = index * 2;
+                let gray = raw[offset];
+                rgba.extend_from_slice(&[gray, gray, gray, raw[offset + 1]]);
+            }
+            rgba
+        }
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
 fn convert_to_rgba(
     raw: &[u8],
     width: u32,
@@ -1158,6 +1236,100 @@ mod tests {
         assert_eq!(placement.kind, PlacementKind::Fixed);
         assert!(placement.grid_cols >= 1);
         assert!(placement.grid_rows >= 1);
+    }
+
+    fn encode_png(width: u32, height: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut output, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(pixels).expect("png data");
+            writer.finish().expect("png finish");
+        }
+        output
+    }
+
+    fn base64_encode(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn kitty_png_command(id: u32, png_bytes: &[u8]) -> Vec<u8> {
+        let encoded = base64_encode(png_bytes);
+        let mut command = format!("\x1b_Ga=T,f=100,i={id},q=2;").into_bytes();
+        command.extend_from_slice(encoded.as_bytes());
+        command.extend_from_slice(b"\x1b\\");
+        command
+    }
+
+    #[test]
+    fn decodes_png_kitty_images_into_rgba_pixels() {
+        let mut terminal = Terminal::new(20, 5).expect("terminal");
+        terminal.resize(20, 5, 8, 16).expect("resize");
+        let png = encode_png(1, 1, png::ColorType::Rgba, &[255, 0, 0, 255]);
+        let command = kitty_png_command(42, &png);
+        terminal.feed(&command);
+        let snapshot = terminal.snapshot().expect("snapshot");
+        assert_eq!(
+            snapshot.images.len(),
+            1,
+            "PNG Kitty image should be accepted"
+        );
+        let image = &snapshot.images[0];
+        assert_eq!(image.id, 42);
+        assert_eq!(image.width_px, 1);
+        assert_eq!(image.height_px, 1);
+        assert_eq!(image.rgba, vec![255, 0, 0, 255]);
+        assert_eq!(snapshot.placements.len(), 1);
+        assert_eq!(snapshot.placements[0].image_id, 42);
+
+        // Grayscale + alpha PNG is expanded to RGBA as well.
+        let gray_png = encode_png(1, 1, png::ColorType::GrayscaleAlpha, &[128, 200]);
+        let gray_command = kitty_png_command(43, &gray_png);
+        terminal.feed(&gray_command);
+        let snapshot = terminal.snapshot().expect("snapshot gray");
+        let gray = snapshot
+            .images
+            .iter()
+            .find(|image| image.id == 43)
+            .expect("grayscale image accepted");
+        assert_eq!(gray.rgba, vec![128, 128, 128, 200]);
+    }
+
+    #[test]
+    fn rejects_malformed_png_kitty_images() {
+        let mut terminal = Terminal::new(20, 5).expect("terminal");
+        terminal.resize(20, 5, 8, 16).expect("resize");
+        terminal.feed(b"\x1b_Ga=T,f=100,i=9,q=2;bm90LWEtcG5n\x1b\\");
+        let snapshot = terminal.snapshot().expect("snapshot");
+        assert!(snapshot.images.is_empty(), "malformed PNG must be rejected");
+        assert!(snapshot.placements.is_empty());
+        // A second terminal malformed PNG also returns without crashing.
+        let mut other = Terminal::new(10, 3).expect("other");
+        other.feed(b"\x1b_Ga=T,f=100,i=9,q=2;AAAA\x1b\\");
+        let snapshot = other.snapshot().expect("snapshot other");
+        assert!(snapshot.images.is_empty());
     }
 
     #[test]

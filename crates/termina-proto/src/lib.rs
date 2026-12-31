@@ -143,6 +143,8 @@ pub enum Command {
     NextPane,
     ClosePane,
     Detach,
+    NextTab,
+    PrevTab,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -859,6 +861,8 @@ impl Writer {
             Command::NextPane => self.u8(4),
             Command::ClosePane => self.u8(5),
             Command::Detach => self.u8(6),
+            Command::NextTab => self.u8(7),
+            Command::PrevTab => self.u8(8),
         }
     }
 
@@ -1209,6 +1213,8 @@ impl<'a> Reader<'a> {
             4 => Ok(Command::NextPane),
             5 => Ok(Command::ClosePane),
             6 => Ok(Command::Detach),
+            7 => Ok(Command::NextTab),
+            8 => Ok(Command::PrevTab),
             other => Err(ProtoError::UnknownTag(other)),
         }
     }
@@ -1403,6 +1409,8 @@ mod tests {
             Command::NextPane,
             Command::ClosePane,
             Command::Detach,
+            Command::NextTab,
+            Command::PrevTab,
         ] {
             roundtrip(Message::Command(command));
         }
@@ -1825,5 +1833,26 @@ mod tests {
     #[test]
     fn command_select_tab_roundtrips_max_index() {
         roundtrip(Message::Command(Command::SelectTab(u16::MAX)));
+    }
+
+    #[test]
+    fn command_tags_keep_existing_values_and_append_tab_navigation() {
+        let cases = [
+            (Command::NewTab, 0u8),
+            (Command::NewPane, 1),
+            (Command::SelectTab(1), 2),
+            (Command::CloseTab, 3),
+            (Command::NextPane, 4),
+            (Command::ClosePane, 5),
+            (Command::Detach, 6),
+            (Command::NextTab, 7),
+            (Command::PrevTab, 8),
+        ];
+        for (command, tag) in cases {
+            let body = encode_body(&Message::Command(command));
+            assert_eq!(body[0], 4);
+            assert_eq!(body[1], tag, "command tag for {command:?}");
+            assert_eq!(decode_body(&body), Ok(Message::Command(command)));
+        }
     }
 }
