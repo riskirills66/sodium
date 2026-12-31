@@ -1,6 +1,13 @@
-[package]
-name = "termina"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+resolver = "3"
+members = ["crates/termina-core"]
 
-[dependencies]
+[workspace.dependencies]
+tokio = "1"
+toml = "0.8"
+sha2 = "0.10"
+png = "0.18"
+portable-pty = "0.9"
+nix = "0.32"
+gtk4 = "0.10"
+windows = "0.62"

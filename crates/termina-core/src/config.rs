@@ -1,0 +1,875 @@
+//! Strict configuration loading and validation (R28, R29, R30).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// A configuration or configuration-file error. Displays with the visible `config error:` prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    detail: String,
+}
+
+impl ConfigError {
+    fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "config error: {}", self.detail)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// An RGB colour parsed from `#rrggbb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeConfig {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontConfig {
+    pub family: String,
+    pub size: f64,
+    pub fallback: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorsConfig {
+    pub palette: [Rgb; 16],
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub cursor: Rgb,
+    pub selection: Rgb,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundConfig {
+    pub opacity: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabsPosition {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabsConfig {
+    pub position: TabsPosition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadConfig {
+    pub remote_dir: String,
+    pub max_mb: u32,
+}
+
+/// Raw `keys` table: grammar validation and defaults are applied by `keymap` (T1.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeysConfig {
+    pub leader: String,
+    pub bind: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Config {
+    pub chrome: ChromeConfig,
+    pub font: FontConfig,
+    pub colors: ColorsConfig,
+    pub background: BackgroundConfig,
+    pub tabs: TabsConfig,
+    pub upload: UploadConfig,
+    pub shell: Option<String>,
+    pub keys: KeysConfig,
+}
+
+pub const DEFAULT_PALETTE: [&str; 16] = [
+    "#000000", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5",
+    "#666666", "#f14c4c", "#23d18b", "#f5f543", "#3b8eea", "#d670d6", "#29b8db", "#ffffff",
+];
+
+pub const DEFAULT_REMOTE_DIR: &str = "/tmp/termina-uploads";
+pub const DEFAULT_LEADER: &str = "ctrl+b";
+pub const DEFAULT_MAX_MB: u32 = 20;
+
+impl Default for ChromeConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self {
+            family: "monospace".to_string(),
+            size: 13.0,
+            fallback: Vec::new(),
+        }
+    }
+}
+
+impl Default for ColorsConfig {
+    fn default() -> Self {
+        let mut palette = [Rgb::new(0, 0, 0); 16];
+        for (slot, hex) in palette.iter_mut().zip(DEFAULT_PALETTE) {
+            *slot = parse_hex(hex).expect("built-in palette is valid");
+        }
+        Self {
+            palette,
+            foreground: parse_hex("#e5e5e5").expect("built-in color is valid"),
+            background: parse_hex("#000000").expect("built-in color is valid"),
+            cursor: parse_hex("#ffffff").expect("built-in color is valid"),
+            selection: parse_hex("#44475a").expect("built-in color is valid"),
+        }
+    }
+}
+
+impl Default for BackgroundConfig {
+    fn default() -> Self {
+        Self { opacity: 1.0 }
+    }
+}
+
+impl Default for TabsConfig {
+    fn default() -> Self {
+        Self {
+            position: TabsPosition::Top,
+        }
+    }
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            remote_dir: DEFAULT_REMOTE_DIR.to_string(),
+            max_mb: DEFAULT_MAX_MB,
+        }
+    }
+}
+
+impl Default for KeysConfig {
+    fn default() -> Self {
+        Self {
+            leader: DEFAULT_LEADER.to_string(),
+            bind: BTreeMap::new(),
+        }
+    }
+}
+
+/// Operating-specific config path resolution table (R28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+/// Resolve the config file path for `platform` from environment variables supplied by `get_var`.
+pub fn config_path_with(
+    platform: Platform,
+    get_var: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let non_empty = |key: &str| get_var(key).filter(|value| !value.is_empty());
+    match platform {
+        Platform::Linux => {
+            if let Some(xdg) = non_empty("XDG_CONFIG_HOME") {
+                Some(PathBuf::from(xdg).join("termina").join("config.toml"))
+            } else {
+                non_empty("HOME").map(|home| {
+                    PathBuf::from(home)
+                        .join(".config")
+                        .join("termina")
+                        .join("config.toml")
+                })
+            }
+        }
+        Platform::MacOs => non_empty("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("termina")
+                .join("config.toml")
+        }),
+        Platform::Windows => non_empty("APPDATA")
+            .map(|appdata| PathBuf::from(appdata).join("termina").join("config.toml")),
+    }
+}
+
+/// The config path for the compiled target from the process environment.
+pub fn default_config_path() -> Option<PathBuf> {
+    let platform = if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else {
+        Platform::Linux
+    };
+    config_path_with(platform, |key| std::env::var(key).ok())
+}
+
+impl Config {
+    /// Load the process's config file, using defaults when it does not exist.
+    pub fn load() -> Result<Self, ConfigError> {
+        match default_config_path() {
+            Some(path) => Self::load_from(&path),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// Load a specific config file, using defaults when it does not exist.
+    pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
+        match std::fs::metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                return Err(ConfigError::new(format!(
+                    "cannot read '{}': {error}",
+                    path.display()
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(ConfigError::new(format!(
+                    "cannot read '{}': is a directory",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+        }
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            ConfigError::new(format!("cannot read '{}': {error}", path.display()))
+        })?;
+        Self::parse(&text)
+    }
+
+    /// Parse and strictly validate a TOML configuration document.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let table: toml::Table = text
+            .parse()
+            .map_err(|error| ConfigError::new(format!("invalid TOML: {error}")))?;
+        Self::from_table(table)
+    }
+
+    fn from_table(mut root: toml::Table) -> Result<Self, ConfigError> {
+        let mut config = Config::default();
+
+        if let Some(value) = root.remove("shell") {
+            let shell = parse_string(value, "shell")?;
+            if shell.is_empty() {
+                return Err(ConfigError::new("'shell' must not be empty"));
+            }
+            if shell.contains('\0') {
+                return Err(ConfigError::new("'shell' must not contain NUL"));
+            }
+            config.shell = Some(shell);
+        }
+
+        if let Some(section) = Section::open(&mut root, "chrome")? {
+            let mut section = section;
+            if let Some(value) = section.take("enabled") {
+                config.chrome.enabled = parse_bool(value, "chrome.enabled")?;
+            }
+            section.finish()?;
+        }
+
+        if let Some(section) = Section::open(&mut root, "font")? {
+            let mut section = section;
+            if let Some(value) = section.take("family") {
+                let family = parse_string(value, "font.family")?;
+                if family.is_empty() {
+                    return Err(ConfigError::new("'font.family' must not be empty"));
+                }
+                config.font.family = family;
+            }
+            if let Some(value) = section.take("size") {
+                let size = parse_float(value, "font.size")?;
+                if !size.is_finite() || size <= 0.0 {
+                    return Err(ConfigError::new(
+                        "'font.size' must be a finite number greater than 0",
+                    ));
+                }
+                config.font.size = size;
+            }
+            if let Some(value) = section.take("fallback") {
+                let items = match value {
+                    toml::Value::Array(items) => items,
+                    _ => return Err(wrong_type("font.fallback", "array of strings")),
+                };
+                let mut fallback = Vec::with_capacity(items.len());
+                for item in items {
+                    let name = parse_string(item, "font.fallback")?;
+                    if name.is_empty() {
+                        return Err(ConfigError::new(
+                            "'font.fallback' entries must not be empty",
+                        ));
+                    }
+                    fallback.push(name);
+                }
+                config.font.fallback = fallback;
+            }
+            section.finish()?;
+        }
+
+        if let Some(section) = Section::open(&mut root, "colors")? {
+            let mut section = section;
+            if let Some(value) = section.take("palette") {
+                let items = match value {
+                    toml::Value::Array(items) => items,
+                    _ => return Err(wrong_type("colors.palette", "array of 16 colors")),
+                };
+                if items.len() != 16 {
+                    return Err(ConfigError::new(
+                        "'colors.palette' must contain exactly 16 colors",
+                    ));
+                }
+                for (slot, item) in config.colors.palette.iter_mut().zip(items) {
+                    *slot = parse_color(item, "colors.palette")?;
+                }
+            }
+            if let Some(value) = section.take("foreground") {
+                config.colors.foreground = parse_color(value, "colors.foreground")?;
+            }
+            if let Some(value) = section.take("background") {
+                config.colors.background = parse_color(value, "colors.background")?;
+            }
+            if let Some(value) = section.take("cursor") {
+                config.colors.cursor = parse_color(value, "colors.cursor")?;
+            }
+            if let Some(value) = section.take("selection") {
+                config.colors.selection = parse_color(value, "colors.selection")?;
+            }
+            section.finish()?;
+        }
+
+        if let Some(section) = Section::open(&mut root, "background")? {
+            let mut section = section;
+            if let Some(value) = section.take("opacity") {
+                let opacity = parse_float(value, "background.opacity")?;
+                if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                    return Err(ConfigError::new(
+                        "'background.opacity' must be a finite number between 0.0 and 1.0",
+                    ));
+                }
+                config.background.opacity = opacity;
+            }
+            section.finish()?;
+        }
+
+        if let Some(section) = Section::open(&mut root, "tabs")? {
+            let mut section = section;
+            if let Some(value) = section.take("position") {
+                let position = parse_string(value, "tabs.position")?;
+                config.tabs.position = match position.as_str() {
+                    "top" => TabsPosition::Top,
+                    "bottom" => TabsPosition::Bottom,
+                    _ => {
+                        return Err(ConfigError::new(
+                            "'tabs.position' must be 'top' or 'bottom'",
+                        ));
+                    }
+                };
+            }
+            section.finish()?;
+        }
+
+        if let Some(section) = Section::open(&mut root, "upload")? {
+            let mut section = section;
+            if let Some(value) = section.take("remote_dir") {
+                let dir = parse_string(value, "upload.remote_dir")?;
+                validate_remote_dir(&dir)?;
+                config.upload.remote_dir = dir;
+            }
+            if let Some(value) = section.take("max_mb") {
+                let max_mb = match value {
+                    toml::Value::Integer(number) => number,
+                    _ => return Err(wrong_type("upload.max_mb", "integer")),
+                };
+                if !(1..=4096).contains(&max_mb) {
+                    return Err(ConfigError::new(
+                        "'upload.max_mb' must be an integer between 1 and 4096",
+                    ));
+                }
+                config.upload.max_mb = max_mb as u32;
+            }
+            section.finish()?;
+        }
+
+        if let Some(section) = Section::open(&mut root, "keys")? {
+            let mut section = section;
+            if let Some(value) = section.take("leader") {
+                config.keys.leader = parse_string(value, "keys.leader")?;
+            }
+            if let Some(value) = section.take("bind") {
+                let table = match value {
+                    toml::Value::Table(table) => table,
+                    _ => return Err(wrong_type("keys.bind", "table")),
+                };
+                for (action, value) in table {
+                    let spec = parse_string(value, &format!("keys.bind.{action}"))?;
+                    config.keys.bind.insert(action, spec);
+                }
+            }
+            section.finish()?;
+        }
+
+        if let Some((key, _)) = root.iter().next() {
+            return Err(ConfigError::new(format!("unknown key '{key}'")));
+        }
+
+        Ok(config)
+    }
+}
+
+struct Section {
+    name: String,
+    table: toml::Table,
+}
+
+impl Section {
+    fn open(root: &mut toml::Table, name: &str) -> Result<Option<Self>, ConfigError> {
+        let value = match root.remove(name) {
+            Some(value) => value,
+            None => return Ok(None),
+        };
+        match value {
+            toml::Value::Table(table) => Ok(Some(Self {
+                name: name.to_string(),
+                table,
+            })),
+            _ => Err(wrong_type(name, "table")),
+        }
+    }
+
+    fn take(&mut self, key: &str) -> Option<toml::Value> {
+        self.table.remove(key)
+    }
+
+    fn finish(self) -> Result<(), ConfigError> {
+        if let Some((key, _)) = self.table.iter().next() {
+            return Err(ConfigError::new(format!(
+                "unknown key '{}.{key}'",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn wrong_type(key: &str, expected: &str) -> ConfigError {
+    ConfigError::new(format!("'{key}' must be a {expected}"))
+}
+
+fn parse_bool(value: toml::Value, key: &str) -> Result<bool, ConfigError> {
+    match value {
+        toml::Value::Boolean(value) => Ok(value),
+        _ => Err(wrong_type(key, "boolean")),
+    }
+}
+
+fn parse_string(value: toml::Value, key: &str) -> Result<String, ConfigError> {
+    match value {
+        toml::Value::String(value) => Ok(value),
+        _ => Err(wrong_type(key, "string")),
+    }
+}
+
+fn parse_float(value: toml::Value, key: &str) -> Result<f64, ConfigError> {
+    match value {
+        toml::Value::Float(value) => Ok(value),
+        _ => Err(wrong_type(key, "float")),
+    }
+}
+
+fn parse_color(value: toml::Value, key: &str) -> Result<Rgb, ConfigError> {
+    let text = parse_string(value, key)?;
+    parse_hex(&text).ok_or_else(|| ConfigError::new(format!("'{key}' must be a #rrggbb color")))
+}
+
+fn parse_hex(text: &str) -> Option<Rgb> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 7 || bytes[0] != b'#' || !bytes[1..].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let r = u8::from_str_radix(&text[1..3], 16).ok()?;
+    let g = u8::from_str_radix(&text[3..5], 16).ok()?;
+    let b = u8::from_str_radix(&text[5..7], 16).ok()?;
+    Some(Rgb::new(r, g, b))
+}
+
+fn validate_remote_dir(dir: &str) -> Result<(), ConfigError> {
+    if dir.is_empty() {
+        return Err(ConfigError::new("'upload.remote_dir' must not be empty"));
+    }
+    if dir.contains('\0') {
+        return Err(ConfigError::new("'upload.remote_dir' must not contain NUL"));
+    }
+    let bytes = dir.as_bytes();
+    let posix = bytes[0] == b'/';
+    let windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let windows_unc = bytes.len() >= 3 && bytes[0] == b'\\' && bytes[1] == b'\\';
+    if posix || windows_drive || windows_unc {
+        Ok(())
+    } else {
+        Err(ConfigError::new(
+            "'upload.remote_dir' must be an absolute POSIX or Windows path",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_ok(text: &str) -> Config {
+        Config::parse(text).expect("config should be valid")
+    }
+
+    fn parse_err(text: &str) -> String {
+        Config::parse(text)
+            .expect_err("config should be invalid")
+            .to_string()
+    }
+
+    #[test]
+    fn config_missing_file_uses_defaults() {
+        let missing = std::env::temp_dir().join(format!(
+            "termina-missing-{}-{}.toml",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let config = Config::load_from(&missing).expect("missing file is defaults");
+        assert_eq!(config, Config::default());
+        assert!(config.chrome.enabled);
+        assert_eq!(config.font.family, "monospace");
+        assert_eq!(config.font.size, 13.0);
+        assert!(config.font.fallback.is_empty());
+        assert_eq!(config.colors.foreground, Rgb::new(0xe5, 0xe5, 0xe5));
+        assert_eq!(config.colors.background, Rgb::new(0, 0, 0));
+        assert_eq!(config.colors.cursor, Rgb::new(0xff, 0xff, 0xff));
+        assert_eq!(config.colors.selection, Rgb::new(0x44, 0x47, 0x5a));
+        assert_eq!(config.background.opacity, 1.0);
+        assert_eq!(config.tabs.position, TabsPosition::Top);
+        assert_eq!(config.upload.remote_dir, "/tmp/termina-uploads");
+        assert_eq!(config.upload.max_mb, 20);
+        assert_eq!(config.shell, None);
+        assert_eq!(config.keys.leader, "ctrl+b");
+        assert!(config.keys.bind.is_empty());
+        let mut expected_palette = [Rgb::new(0, 0, 0); 16];
+        for (slot, hex) in expected_palette.iter_mut().zip(DEFAULT_PALETTE) {
+            *slot = parse_hex(hex).unwrap();
+        }
+        assert_eq!(config.colors.palette, expected_palette);
+    }
+
+    #[test]
+    fn config_full_valid_file_parses() {
+        let text = r##"
+            shell = "C:\\Program Files\\PowerShell\\pwsh.exe"
+
+            [chrome]
+            enabled = false
+
+            [font]
+            family = "JetBrains Mono"
+            size = 15.5
+            fallback = ["Noto Sans Mono", "Consolas"]
+
+            [colors]
+            palette = [
+                "#111111", "#222222", "#333333", "#444444",
+                "#555555", "#666666", "#777777", "#888888",
+                "#999999", "#AAAAAA", "#BBBBBB", "#CCCCCC",
+                "#DDDDDD", "#EEEEEE", "#123456", "#ABCDEF",
+            ]
+            foreground = "#F0E0D0"
+            background = "#102030"
+            cursor = "#00ff00"
+            selection = "#abcdef"
+
+            [background]
+            opacity = 0.75
+
+            [tabs]
+            position = "bottom"
+
+            [upload]
+            remote_dir = "C:\\Users\\me\\uploads"
+            max_mb = 1
+
+            [keys]
+            leader = "ctrl+a"
+
+            [keys.bind]
+            new-tab = "ctrl+t"
+            detach = "leader q"
+        "##;
+        let config = parse_ok(text);
+        assert_eq!(
+            config.shell.as_deref(),
+            Some("C:\\Program Files\\PowerShell\\pwsh.exe")
+        );
+        assert!(!config.chrome.enabled);
+        assert_eq!(config.font.family, "JetBrains Mono");
+        assert_eq!(config.font.size, 15.5);
+        assert_eq!(
+            config.font.fallback,
+            vec!["Noto Sans Mono".to_string(), "Consolas".to_string()]
+        );
+        assert_eq!(config.colors.palette[0], Rgb::new(0x11, 0x11, 0x11));
+        assert_eq!(config.colors.palette[15], Rgb::new(0xab, 0xcd, 0xef));
+        assert_eq!(config.colors.foreground, Rgb::new(0xf0, 0xe0, 0xd0));
+        assert_eq!(config.colors.background, Rgb::new(0x10, 0x20, 0x30));
+        assert_eq!(config.colors.cursor, Rgb::new(0, 0xff, 0));
+        assert_eq!(config.colors.selection, Rgb::new(0xab, 0xcd, 0xef));
+        assert_eq!(config.background.opacity, 0.75);
+        assert_eq!(config.tabs.position, TabsPosition::Bottom);
+        assert_eq!(config.upload.remote_dir, "C:\\Users\\me\\uploads");
+        assert_eq!(config.upload.max_mb, 1);
+        assert_eq!(config.keys.leader, "ctrl+a");
+        assert_eq!(
+            config.keys.bind.get("new-tab").map(String::as_str),
+            Some("ctrl+t")
+        );
+        assert_eq!(
+            config.keys.bind.get("detach").map(String::as_str),
+            Some("leader q")
+        );
+    }
+
+    #[test]
+    fn config_empty_file_is_defaults() {
+        assert_eq!(parse_ok(""), Config::default());
+    }
+
+    #[test]
+    fn config_accepts_unc_and_posix_remote_dir() {
+        assert_eq!(
+            parse_ok("[upload]\nremote_dir = \"\\\\\\\\server\\\\share\\\\in\"\n")
+                .upload
+                .remote_dir,
+            "\\\\server\\share\\in"
+        );
+        assert_eq!(
+            parse_ok("[upload]\nremote_dir = \"/var/tmp/u\"\n")
+                .upload
+                .remote_dir,
+            "/var/tmp/u"
+        );
+    }
+
+    #[test]
+    fn config_unknown_keys_rejected() {
+        assert!(parse_err("bogus = 1\n").contains("unknown key 'bogus'"));
+        assert!(
+            parse_err("[chrome]\nenabled = true\nnope = 1\n").contains("unknown key 'chrome.nope'")
+        );
+        assert!(parse_err("[font]\nweight = 1\n").contains("unknown key 'font.weight'"));
+        assert!(
+            parse_err("[colors]\nhover = \"#000000\"\n").contains("unknown key 'colors.hover'")
+        );
+        assert!(
+            parse_err("[background]\nimage = \"x\"\n").contains("unknown key 'background.image'")
+        );
+        assert!(parse_err("[tabs]\nstyle = \"x\"\n").contains("unknown key 'tabs.style'"));
+        assert!(
+            parse_err("[upload]\nlocal_dir = \"x\"\n").contains("unknown key 'upload.local_dir'")
+        );
+        assert!(parse_err("[keys]\nprefix = \"x\"\n").contains("unknown key 'keys.prefix'"));
+        assert!(parse_err("[bogus]\nx = 1\n").contains("unknown key 'bogus'"));
+    }
+
+    #[test]
+    fn config_wrong_types_rejected() {
+        assert!(parse_err("chrome = true\n").contains("'chrome'"));
+        assert!(parse_err("[chrome]\nenabled = \"yes\"\n").contains("'chrome.enabled'"));
+        assert!(parse_err("[font]\nfamily = 1\n").contains("'font.family'"));
+        assert!(parse_err("[font]\nsize = \"13\"\n").contains("'font.size'"));
+        assert!(parse_err("[font]\nfallback = \"x\"\n").contains("'font.fallback'"));
+        assert!(parse_err("[font]\nfallback = [\"\"]\n").contains("'font.fallback'"));
+        assert!(parse_err("[colors]\npalette = \"x\"\n").contains("'colors.palette'"));
+        assert!(parse_err("[colors]\nforeground = 1\n").contains("'colors.foreground'"));
+        assert!(parse_err("[background]\nopacity = \"1\"\n").contains("'background.opacity'"));
+        assert!(parse_err("[tabs]\nposition = true\n").contains("'tabs.position'"));
+        assert!(parse_err("[upload]\nremote_dir = 1\n").contains("'upload.remote_dir'"));
+        assert!(parse_err("[upload]\nmax_mb = \"20\"\n").contains("'upload.max_mb'"));
+        assert!(parse_err("shell = 1\n").contains("'shell'"));
+        assert!(parse_err("keys = \"x\"\n").contains("'keys'"));
+        assert!(parse_err("[keys]\nleader = 1\n").contains("'keys.leader'"));
+        assert!(parse_err("[keys]\nbind = \"x\"\n").contains("'keys.bind'"));
+        assert!(parse_err("[keys.bind]\nnew-tab = 1\n").contains("'keys.bind.new-tab'"));
+    }
+
+    #[test]
+    fn config_rejects_out_of_range_opacity() {
+        assert!(parse_err("[background]\nopacity = -0.1\n").contains("opacity"));
+        assert!(parse_err("[background]\nopacity = 1.1\n").contains("opacity"));
+        assert!(parse_err("[background]\nopacity = nan\n").contains("opacity"));
+        assert!(parse_err("[background]\nopacity = inf\n").contains("opacity"));
+        assert_eq!(
+            parse_ok("[background]\nopacity = 0.0\n").background.opacity,
+            0.0
+        );
+        assert_eq!(
+            parse_ok("[background]\nopacity = 1.0\n").background.opacity,
+            1.0
+        );
+    }
+
+    #[test]
+    fn config_rejects_bad_font_size() {
+        assert!(parse_err("[font]\nsize = 0.0\n").contains("font.size"));
+        assert!(parse_err("[font]\nsize = -1.0\n").contains("font.size"));
+        assert!(parse_err("[font]\nsize = nan\n").contains("font.size"));
+        assert!(parse_err("[font]\nsize = inf\n").contains("font.size"));
+        assert!(parse_err("[font]\nfamily = \"\"\n").contains("font.family"));
+    }
+
+    #[test]
+    fn config_rejects_bad_colors() {
+        assert!(parse_err("[colors]\nforeground = \"#12345\"\n").contains("colors.foreground"));
+        assert!(parse_err("[colors]\nforeground = \"123456\"\n").contains("colors.foreground"));
+        assert!(parse_err("[colors]\nforeground = \"#gggggg\"\n").contains("colors.foreground"));
+        assert!(parse_err("[colors]\ncursor = \"#12345z\"\n").contains("colors.cursor"));
+        assert!(parse_err("[colors]\nselection = 5\n").contains("colors.selection"));
+        assert!(parse_err("[colors]\nbackground = \"red\"\n").contains("colors.background"));
+        let short = "[colors]\npalette = [\"#000000\"]\n";
+        assert!(parse_err(short).contains("16"));
+        let bad = "[colors]\npalette = [\"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"nope\"]\n";
+        assert!(parse_err(bad).contains("colors.palette"));
+        let upper = parse_ok("[colors]\nforeground = \"#ABCDEF\"\n");
+        assert_eq!(upper.colors.foreground, Rgb::new(0xab, 0xcd, 0xef));
+    }
+
+    #[test]
+    fn config_rejects_bad_tabs_position() {
+        assert!(parse_err("[tabs]\nposition = \"left\"\n").contains("tabs.position"));
+        assert!(parse_err("[tabs]\nposition = \"TOP\"\n").contains("tabs.position"));
+    }
+
+    #[test]
+    fn config_rejects_bad_remote_dir() {
+        assert!(parse_err("[upload]\nremote_dir = \"relative/path\"\n").contains("remote_dir"));
+        assert!(parse_err("[upload]\nremote_dir = \"\"\n").contains("remote_dir"));
+        assert!(parse_err("[upload]\nremote_dir = \"\\u0000\"\n").contains("remote_dir"));
+        assert!(parse_err("[upload]\nremote_dir = \"C:relative\"\n").contains("remote_dir"));
+        assert!(parse_err("[upload]\nremote_dir = \"\\\\\\\\\"\n").contains("remote_dir"));
+    }
+
+    #[test]
+    fn config_upload_max_mb_boundaries() {
+        assert!(parse_err("[upload]\nmax_mb = 0\n").contains("upload.max_mb"));
+        assert!(parse_err("[upload]\nmax_mb = 4097\n").contains("upload.max_mb"));
+        assert!(parse_err("[upload]\nmax_mb = -1\n").contains("upload.max_mb"));
+        assert!(parse_err("[upload]\nmax_mb = 20.0\n").contains("upload.max_mb"));
+        assert!(parse_err("[upload]\nmax_mb = 20.5\n").contains("upload.max_mb"));
+        assert_eq!(parse_ok("[upload]\nmax_mb = 1\n").upload.max_mb, 1);
+        assert_eq!(parse_ok("[upload]\nmax_mb = 20\n").upload.max_mb, 20);
+        assert_eq!(parse_ok("[upload]\nmax_mb = 4096\n").upload.max_mb, 4096);
+    }
+
+    #[test]
+    fn config_rejects_bad_shell() {
+        assert!(parse_err("shell = \"\"\n").contains("shell"));
+        assert!(parse_err("shell = \"a\\u0000b\"\n").contains("shell"));
+        assert_eq!(
+            parse_ok("shell = \"bash\"\n").shell.as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            parse_ok("shell = \"/bin/zsh\"\n").shell.as_deref(),
+            Some("/bin/zsh")
+        );
+    }
+
+    #[test]
+    fn config_invalid_toml_is_error() {
+        assert!(parse_err("not = [valid\n").contains("invalid TOML"));
+    }
+
+    #[test]
+    fn config_read_error_is_reported() {
+        let dir = std::env::temp_dir();
+        let error = Config::load_from(&dir).expect_err("a directory is not readable");
+        assert!(error.to_string().starts_with("config error: cannot read "));
+    }
+
+    #[test]
+    fn config_path_resolution_table() {
+        let vars = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        let linux_xdg = config_path_with(
+            Platform::Linux,
+            vars(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")]),
+        );
+        assert_eq!(linux_xdg, Some(PathBuf::from("/xdg/termina/config.toml")));
+
+        let linux_home = config_path_with(Platform::Linux, vars(&[("HOME", "/home/u")]));
+        assert_eq!(
+            linux_home,
+            Some(PathBuf::from("/home/u/.config/termina/config.toml"))
+        );
+
+        let linux_empty_xdg = config_path_with(
+            Platform::Linux,
+            vars(&[("XDG_CONFIG_HOME", ""), ("HOME", "/home/u")]),
+        );
+        assert_eq!(
+            linux_empty_xdg,
+            Some(PathBuf::from("/home/u/.config/termina/config.toml"))
+        );
+
+        assert_eq!(config_path_with(Platform::Linux, vars(&[])), None);
+
+        let mac = config_path_with(Platform::MacOs, vars(&[("HOME", "/Users/me")]));
+        assert_eq!(
+            mac,
+            Some(PathBuf::from(
+                "/Users/me/Library/Application Support/termina/config.toml"
+            ))
+        );
+        assert_eq!(config_path_with(Platform::MacOs, vars(&[])), None);
+
+        let win = config_path_with(
+            Platform::Windows,
+            vars(&[("APPDATA", "C:\\Users\\me\\AppData\\Roaming")]),
+        );
+        assert_eq!(
+            win,
+            Some(
+                PathBuf::from("C:\\Users\\me\\AppData\\Roaming")
+                    .join("termina")
+                    .join("config.toml")
+            )
+        );
+        assert_eq!(config_path_with(Platform::Windows, vars(&[])), None);
+    }
+}
