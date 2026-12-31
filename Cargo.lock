@@ -105,6 +105,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "termina-ghostty-sys"
+version = "0.1.0"
+
+[[package]]
 name = "termina-proto"
 version = "0.1.0"
 

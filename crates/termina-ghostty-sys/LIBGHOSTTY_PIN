@@ -1,0 +1,5 @@
+ghostty_repo=https://github.com/ghostty-org/ghostty
+ghostty_tag=v1.4.0
+ghostty_commit=83fb95624b0439ee660c2679b43b38c8b63769cd
+zig_version=0.17.0
+library=libghostty-vt
