@@ -6,10 +6,14 @@ which one to load. Facts that can go stale carry the date they were recorded.
 
 ## Ground rules
 
-- **Rust, std first.** Crate `termina` (binary, edition 2024). No dependency unless requested;
-  `cargo fmt` formatted, clippy clean under `-D warnings` — no `#[allow]` suppressions.
+- **Rust workspace, std first.** Cargo 1.99, edition 2024, virtual workspace at the root
+  `Cargo.toml` with six crates under `crates/`. The dependency list under **Dependencies** is
+  exhaustive; add nothing without an explicit ask. `cargo fmt` formatted, clippy clean under
+  `-D warnings` — no `#[allow]` suppressions.
 - **One gate.** `bash scripts/check_gate.sh` runs everything a change must pass, in the order that
-  fails fastest. It is the only definition of green; a change may not add to its failures.
+  fails fastest: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`,
+  then `bun test scripts/memory scripts/live`. It is the only definition of green; a change may not
+  add to its failures.
 - **Loop first.** Before reading, `bun run memread "<task>"`; plan freely, then before editing
   `bun run claim "<globs>" "<task>"` (waits up to five minutes for an overlapping claim, then
   exits 1 with `OVERLAP (same paths)`); on hand-back, `bun run release "<what landed>"`. Memory
@@ -19,13 +23,51 @@ which one to load. Facts that can go stale carry the date they were recorded.
   `shortcut: <limit>, <when to upgrade>`; review with `ponytail-review`; ledger deferred
   shortcuts with `ponytail-debt`.
 
-## Toolchain
+## Workspace
 
-- **Rust:** `cargo` / `rustc` 1.99, edition 2024 (`Cargo.toml`). Build `cargo build`, test
-  `cargo test`, lint `cargo clippy --all-targets -- -D warnings`, format `cargo fmt --check`,
-  release artifact `target/release/termina` (`termina.exe` on Windows). No dependencies yet.
-- **Loop:** `bun` 1.4 (`package.json` scripts only — memory and live claims). Run `bash
-  scripts/check_gate.sh` from Git Bash; bun needs `C:/...` paths or `cd` into the repo first.
+Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.1.0` for
+the v0.1 release. Binaries `termina` and `terminad` are built from `crates/termina-cli` (`src/main.rs`
+and `src/bin/terminad.rs`).
+
+|Crate|Owns|
+|---|---|
+|`crates/termina-ghostty-sys`|Pinned libghostty-vt build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. The only crate that calls libghostty.|
+|`crates/termina-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
+|`crates/termina-core`|Config, shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, compositor, keymap, Kitty store, upload sink, headless control, coalescing server and transports.|
+|`crates/termina-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
+|`crates/termina-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, selection/copy, drop and clipboard upload capture.|
+|`crates/termina-cli`|Bins `termina` and `terminad`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, headless `session`/`tab`/`pane` control and plain output.|
+
+`termina-proto` stays std-only so every client and the daemon share one codec. `termina-core` never
+imports a GUI toolkit, and only `termina-ghostty-sys` calls libghostty.
+
+## Toolchain and commands
+
+- **Rust:** `cargo` / `rustc` 1.99, edition 2024. Common workspace commands from the repository
+  root:
+  - `cargo build` / `cargo build --release` (release binaries in `target/release/termina` and
+    `target/release/terminad`, `.exe` on Windows)
+  - `cargo test --workspace` (or `cargo test -p termina-core` for one crate)
+  - `cargo clippy --all-targets -- -D warnings`
+  - `cargo fmt --check` (apply with `cargo fmt`)
+  - `cargo build -p termina-ghostty-sys` to build only the pinned C library
+- **Pinned Zig and libghostty build:** libghostty is mandatory, pinned and built from the vendored
+  Ghostty submodule at `crates/termina-ghostty-sys/vendor/ghostty`. Initialize it once with
+  `git submodule update --init --recursive`. `crates/termina-ghostty-sys/LIBGHOSTTY_PIN` records
+  `zig_version=0.17.0`, `ghostty_tag=v1.4.0`, `ghostty_commit=83fb95624b0439ee660c2679b43b38c8b63769cd`
+  and `library=libghostty-vt`. `build.rs` verifies the vendored commit (when the checkout has
+  `.git`), requires Zig to report exactly the pinned version, runs
+  `zig build -Demit-lib-vt=true` inside the vendored source, and links the resulting static
+  library (`ghostty-vt-static.lib` on Windows, `libghostty-vt.a` on Unix). Zig is taken from the
+  `ZIG` environment variable, else `zig` on `PATH`; a missing submodule, wrong version or failed
+  build blocks the workspace build with no fallback.
+  `ZIG=C:/Users/riski/toolchains/zig-x86_64-windows-0.17.0/zig.exe cargo build` is the local
+  Windows form when Zig is not on `PATH`.
+- **Bindings:** `crates/termina-ghostty-sys/src/bindings.rs` is generated from the pinned
+  libghostty header (bindgen header comment: `rust-bindgen 0.73.2`) and checked in. Upgrade the pin
+  and regenerate the bindings in one deliberate commit; never hand-edit the ABI.
+- **Loop tooling:** `bun` 1.4 with `package.json` scripts only — memory and live claims. Run
+  `bash scripts/check_gate.sh` from Git Bash; bun needs `C:/...` paths or `cd` into the repo first.
 - **Agent memory** (`scripts/memory/mem.ts`): `bun run memwrite`, `memread`, `memedit`,
   `memdelete`. Configuration is `MEMORY_EMBED_*` in `.env`; without `MEMORY_EMBED_MODEL` every
   command refuses rather than pretending the store is empty. Vectors live beside the text in
@@ -34,6 +76,60 @@ which one to load. Facts that can go stale carry the date they were recorded.
   <session>`; state lives in the untracked `.agents/live/`. Claims stick until released, a claim
   whose owning harness process on this host is gone is pruned automatically, and an overlapping
   `claim` waits `LIVE_WAIT_SEC` (300s) before exiting 1. `LIVE_TTL_MIN > 0` restores an idle expiry.
+
+## Dependencies
+
+The root `[workspace.dependencies]` table and per-crate manifests are the complete list:
+
+- `tokio` — async IPC, PTY/process IO, signals and timers (`termina-core`, `termina-tui`,
+  `termina-gui`, `termina-cli`), with per-crate feature subsets.
+- `toml` and `sha2` — hand-validated config parsing and SHA-256 upload integrity in
+  `termina-core`.
+- `png` — libghostty's `GHOSTTY_SYS_OPT_DECODE_PNG` callback in `termina-ghostty-sys` and
+  clipboard bitmap encoding in `termina-gui`.
+- `portable-pty` — Unix PTY and Windows ConPTY creation/resize/child handling in `termina-core`.
+- `nix` — Unix-only (`signal`, `process`, `user`) process-group signalling in `termina-core`.
+- `windows` — Windows-only Win32 window, GDI, keyboard, clipboard, drop and shell APIs in
+  `termina-gui`.
+- `gtk4` — declared in `[workspace.dependencies]` for the later Linux native client; no v0.1
+  crate links it.
+- `libghostty-vt` — not a crates.io dependency; built from the pinned vendored Ghostty source as
+  above.
+
+No `serde`, `clap`, `libc`, `wgpu`, image crate, runtime FFI loader or alternate terminal engine
+is present or allowed without an explicit request. Prefer std and small cfg-gated OS declarations
+(CLI parsing, key parsing, base64 for Kitty APC, TUI raw/alternate-screen mode switching). Mark
+known limits with `shortcut: <limit>, <when to upgrade>`.
+
+## Tests
+
+- `cargo test` runs the workspace unit tests in each crate's `#[cfg(test)]` modules plus the CLI
+  end-to-end lifecycle tests in `crates/termina-cli/tests/lifecycle.rs` against the real `termina`
+  and `terminad` binaries. Coverage includes the protocol codec, config validation, keymap,
+  shell resolution, BSP layout/compositor, Kitty store and clipping, upload sanitization/caps,
+  headless control, server lifecycle on temp sockets/named pipes, the stdio bridge without a real
+  SSH host, TUI input/rendering, GUI selection/upload helpers, and CLI argument/output/exit codes.
+- Loop tests: `bun test scripts/memory scripts/live`.
+- Keep tests deterministic and isolated (temp directories, unique sockets/pipes, no real network);
+  new tests only on request or for edge cases. Each test runs in seconds and the gate stays fast.
+- Run `bash scripts/check_gate.sh` after the last edit; never yield a code change unverified.
+
+## CI
+
+`.github/workflows/ci.yml` runs on push and pull request with a `windows-latest` and
+`ubuntu-latest` matrix:
+
+1. Checks out the repo with `submodules: recursive` so the pinned Ghostty source is present.
+2. Installs Rust `1.99` with `rustfmt` and `clippy`.
+3. Normalizes CRLF in `scripts/*.sh` and `crates/termina-ghostty-sys/LIBGHOSTTY_PIN`, reads
+   `zig_version` from the pin and installs it with `mlugg/setup-zig@v1`.
+4. Installs bun (`oven-sh/setup-bun@v2`).
+5. Builds the pinned library with `cargo build -p termina-ghostty-sys`.
+6. Runs `bash scripts/check_gate.sh`.
+
+The Windows job exercises the native GUI code; the Linux job builds the workspace without a native
+GUI backend (attach falls back to TUI). When the Linux GTK4 and macOS AppKit clients land, their
+jobs add the GTK4 dev packages and a macOS matrix entry respectively; macOS has no v0.1 CI job.
 
 ## Workflow
 
@@ -46,12 +142,13 @@ which one to load. Facts that can go stale carry the date they were recorded.
 3. **After every merge:** tick `tasks.md`, append the execution log with SHAs and real numbers,
    fix stale docs in the same commit, and write a memory only for a fact no file states.
 
-Migrations and schema changes — none yet; the crate has no persisted data. If persistent formats
-land, record version/upgrade rules here before the first shipped data.
+Migrations and schema changes — none; the daemon keeps session state in memory only, no persisted
+data or formats exist. If a persistent format lands, record version/upgrade rules here before the
+first shipped data.
 
-Versioning — semver in `Cargo.toml` (`version = "0.1.0"`): bump minor for new user-visible
-features, patch for fixes, major once the CLI/interface is declared stable. Docs, tests and
-loop-tooling changes do not bump.
+Versioning — semver per crate in each crate's `Cargo.toml`, all at `0.1.0` for the v0.1 release:
+bump minor for new user-visible features, patch for fixes, major once the CLI/interface is
+declared stable. Docs, tests and loop-tooling changes do not bump.
 
 ## Verification
 

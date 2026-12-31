@@ -18,4 +18,454 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ## Decisions
 
-<!-- Fill from the repo as features land. One bullet per decision; no chronological logs. -->
+### Product stance
+
+- **Decision** — `termina` is a simple but capable terminal multiplexer: tabs, BSP panes, a
+  cell-rendered tab bar, config, Kitty graphics, remote upload and headless CLI control. It is
+  never described as an "agentic terminal multiplexer"; there are no AI, agent, workflow, plugin
+  or cloud surfaces, and no sidebars, status widgets, session lists or badges.
+- **Why** — the product is a focused terminal multiplexer. Capability adds CLI commands, not UI,
+  and clutter is the thing it deliberately avoids.
+- **Trap** — calling `termina` agentic in docs, strings or comments, or adding prompt/chat panes,
+  workflow dashboards, plugin marketplaces or account surfaces because they seem "capable".
+
+### Session resume and no resurrect
+
+- **Decision** — while the daemon still holds a session's processes, detach/lost connection
+  leaves tabs, live panes, scrollback and terminal contents intact and a later attach resumes
+  them unchanged. After a daemon/server restart or machine reboot, the in-memory state is gone;
+  attaching to the same session name creates a fresh session and first tab. Nothing is restored
+  from disk.
+- **Why** — while the server lives, resume is ordinary reattach. After a restart or reboot the
+  processes are gone; persistence, stale snapshots and resurrect failure modes were explicitly
+  rejected by the user.
+- **Trap** — adding a snapshot/resurrect layer that fakes dead processes, or making detach kill
+  the session's processes. Both violate the product contract (R3, R47).
+
+### Headless CLI control
+
+- **Decision** — `termina session`, `termina tab` and `termina pane` are short-lived control
+  connections (`crates/termina-cli`, `termina-core/src/control.rs`). They print plain
+  text/TSV to stdout, errors to stderr, need no window, raw mode or TTY, auto-start the local
+  daemon, and work over `--ssh`. Exit codes are 0 success, 1 runtime/target failure, 2
+  usage/config/invalid argument.
+- **Why** — sessions, panes and their processes must be scriptable from a shell while the
+  surface stays simple and headless.
+- **Trap** — requiring TTY/TUI/attach for control, printing JSON/ANSI/spinners, or changing exit
+  codes. Headless output is a contract scripts parse.
+
+### Control connections versus attached viewers
+
+- **Decision** — control connections have a separate role from attached viewers: any number may
+  run concurrently, including while a client is attached, and none consumes the attached-client
+  slot. They receive `ControlResult`, not the `Full`/`Cells` view stream.
+- **Why** — scripts must inspect and drive a live session without kicking the user off, and a
+  session must still reject a second *viewer* (R12, R49).
+- **Trap** — counting control connections as attached (causing spurious busy rejections) or
+  rejecting control commands while a client is attached.
+
+### Pane identity
+
+- **Decision** — each pane gets a stable daemon-unique `PaneId(u32)` from a monotonic counter
+  (`termina-core/src/tabs.rs`, `session.rs`). Ids are never reused and stay valid until the pane
+  closes. Tab indexes are separate, 1-based display data.
+- **Why** — closing earlier panes otherwise shifts tab indexes and retargets scripts at the wrong
+  process.
+- **Trap** — using tab indexes or leaf positions as pane identity, or recycling ids after close.
+
+### Pane layout (BSP)
+
+- **Decision** — each tab owns one binary space-partition tree: `Split { axis: LeftRight |
+  TopBottom, first, second }` with equal shares and one separator cell between children
+  (`termina-core/src/layout.rs`, `tabs.rs`, `compositor.rs`). Creating a pane splits the focused
+  pane equally and puts the new pane in the second half: `LeftRight` (to the right) when the
+  focused pane's inner rect has `width >= height`, otherwise `TopBottom` (below). The new pane
+  becomes focused; no manual split-direction or ratio commands exist.
+- **Why** — this is the user's BSPWM-style single-bind behavior: deterministic, balanced, with no
+  extra layout command surface.
+- **Trap** — adding split-direction/ratio options, largest-leaf placement or "smart" resizing.
+  Also treat separators as structural grid cells (`│`, `─`, junctions) that consume a cell and
+  reduce PTY inner sizes; drawing them as overlay decoration breaks layout and clipping math.
+
+### Pane close and focus
+
+- **Decision** — closing a pane removes its leaf and promotes its sibling; focus moves to the
+  previous leaf in depth-first order or the first. `next-pane` cycles the active tab's leaves in
+  depth-first order, wrapping. Each tab remembers its focused pane; only the active tab's focused
+  pane receives input and draws the cursor.
+- **Why** — simple, predictable keyboard model with no status widgets needed to show focus.
+- **Trap** — closing onto another tab, showing multiple cursors, keeping focus on a closed pane,
+  or forgetting to recompute pane rects and PTY sizes after close, focus, tab switch or resize.
+
+### Run, send and key semantics
+
+- **Decision** — `pane run` takes exactly one `<command>` argument after `--`, writes it verbatim
+  followed by CR (`\r`) to the target pane and returns immediately. `pane send` writes literal
+  UTF-8 text with no newline. `pane key` parses one key/chord and encodes it with terminal modes.
+  All three bypass the keymap.
+- **Why** — preserves shell syntax exactly, avoids lossy argument joining, and shell prompts are
+  not machine-readable, so `run` cannot wait for completion.
+- **Trap** — joining multiple args with spaces, adding quotes/escapes around the command, waiting
+  for or parsing shell prompts, or routing control input through the keymap.
+
+### Pane capture
+
+- **Decision** — `pane capture` prints the target pane's terminal text plus scrollback, defaulting
+  to the viewport height and accepting `--lines 1..=10000`. It excludes the tab bar, dividers and
+  other panes, strips trailing blank cells per line and trailing blank lines, and ends with `\n`
+  only when non-empty.
+- **Why** — scripts need one pane's terminal text, not chrome or padding, and capture memory must
+  be bounded.
+- **Trap** — capturing from the composed grid (leaking dividers/tab bar/other panes), returning
+  right-padded lines, moving the attached client's scroll offset, or allowing unbounded counts.
+
+### Control output, errors and exit codes
+
+- **Decision** — headless control writes plain text/TSV to stdout, ordinary error text to stderr,
+  and exits 0 (success), 1 (target/daemon/protocol/runtime failure) or 2 (usage/config/invalid
+  argument). No colour, decoration or JSON.
+- **Why** — headless and clutter-free, with no serialization dependency needed; errors are easier
+  to diagnose as plain lines.
+- **Trap** — adding JSON/ANSI output, printing errors to stdout, exiting 0 on failed mutations,
+  or changing the documented tab/line formats.
+
+### Session names
+
+- **Decision** — session names are 1–64 characters matching `[A-Za-z0-9][A-Za-z0-9._-]*`; invalid
+  names are rejected before any state change.
+- **Why** — keeps `session list` output parseable and error semantics simple (R74).
+- **Trap** — allowing spaces, leading dots, slashes or empty names, or validating after creating
+  a session/client.
+
+### Daemon lifecycle
+
+- **Decision** — local endpoint binding is a singleton: only the winner serves; concurrent
+  auto-starters retry connect for up to 5 s and connect to the winner; a loser exits cleanly. A
+  stale Unix socket path is removed only when it is a socket owned by the current user; otherwise
+  startup fails and leaves the path untouched. The daemon exits and removes its socket when the
+  last session closes. An auto-started daemon that has not yet held a session stays up so
+  `session list` can connect, then exits once a session it held closes.
+- **Why** — avoids races between concurrent starters, lingering idle daemons and deleting a path
+  someone else owns.
+- **Trap** — unconditional stale-path unlink, spawning multiple daemons, never exiting after the
+  last session, or exiting immediately on an empty auto-start so `session list` fails.
+
+### Resource limits
+
+- **Decision** — 32 tabs and 64 panes per session; capture `--lines` 1..=10000; upload default
+  20 MiB via `upload.max_mb` (1..=4096); Kitty store 256 images / 64 MiB per session with
+  oldest-image eviction and `GraphicsRemove`; bounded coalesced client frames; composed grid
+  bounded before resize.
+- **Why** — prevents memory, disk and socket blowups under real use while keeping defaults small.
+- **Trap** — removing caps or enforcing them only client-side; upload size must be checked by the
+  daemon against both declared and received bytes, and eviction must accompany removal messages
+  so clients do not keep stale placements.
+
+### Process termination
+
+- **Decision** — closing a pane/tab/session terminates the pane's process and signals its
+  process group where supported (SIGTERM/SIGHUP on Unix; ConPTY/process close on Windows).
+  Detached descendants that daemonized into a new session or process group may survive.
+- **Why** — the OS cannot guarantee killing setsid/daemonized descendants; the contract says
+  "where supported" rather than overpromising.
+- **Trap** — claiming every descendant is always killed, or only terminating the shell handle
+  without signalling its process group on Unix (leaving the child running).
+
+### Workspace shape
+
+- **Decision** — six crates under `crates/`: `termina-ghostty-sys`, `termina-proto`,
+  `termina-core`, `termina-tui`, `termina-gui`, `termina-cli`. `termina-proto` is std-only; only
+  `termina-ghostty-sys` calls libghostty; `termina-core` never imports a GUI toolkit.
+- **Why** — one crate per responsibility keeps the wire protocol dependency-free and confines
+  the C/FFI and platform code to small leaves.
+- **Trap** — collapsing the workspace into one binary crate, leaking Tokio or platform types into
+  `termina-proto`, or moving libghostty calls into core/GUI/TUI.
+
+### Async runtime and protocol codec
+
+- **Decision** — Tokio provides IPC, PTY/process IO, signals and timers in the runtime crates;
+  the `termina-proto` frame codec is synchronous and std-only, with hand-written wire encoding.
+- **Why** — keeps the wire codec easy to test and shared identically by daemon, TUI and GUI.
+- **Trap** — pulling Tokio or async traits into `termina-proto`, or replacing the explicit codec
+  with serde while claiming the dependency list is still exact.
+
+### libghostty pin and only engine
+
+- **Decision** — libghostty-vt is built from the pinned Ghostty submodule
+  (`crates/termina-ghostty-sys/vendor/ghostty`, pin in `LIBGHOSTTY_PIN`) with the pinned Zig
+  toolchain and linked statically by `build.rs`. Bindings are generated from the pinned header
+  and checked in; a safe wrapper exposes terminal operations. There is no runtime library loader,
+  hand-written ABI, optional engine or alternate terminal emulator.
+- **Why** — the user requires libghostty to actually work. Building the pinned source removes ABI
+  guesswork and makes the dependency reproducible; a build failure should fail the build rather
+  than silently ship a different engine.
+- **Trap** — adding `dlopen`/runtime discovery, hand-editing bindings/ABI, or falling back to
+  another terminal emulator when the library is missing or init fails. Runtime init failure must
+  fail startup with `libghostty init failed: <detail>`.
+
+### Native rendering (Windows GDI)
+
+- **Decision** — in v0.1 the Windows native client (`crates/termina-gui`) draws the composed
+  cell grid and RGBA Kitty images with Win32 GDI from daemon frames produced by libghostty in the
+  daemon.
+- **Why** — libghostty-vt exposes render-state snapshots, not a GPU renderer C API; GDI satisfies
+  the native window and Kitty requirements with no GPU dependency while libghostty stays the
+  terminal engine.
+- **Trap** — assuming the GUI parses PTY output or links its own terminal engine, or replacing
+  GDI with a GPU/custom-chrome surface that enlarges the GUI and breaks the dependency policy.
+
+### Kitty PNG decoding
+
+- **Decision** — the safe wrapper installs libghostty's `GHOSTTY_SYS_OPT_DECODE_PNG` callback
+  implemented with the `png` crate, decoding Kitty PNG payloads to RGBA8 before libghostty stores
+  them.
+- **Why** — libghostty rejects PNG Kitty images without its runtime decoder callback, and Kitty
+  graphics commonly use PNG.
+- **Trap** — omitting the callback (PNG placements silently vanish), forwarding raw PTY bytes
+  instead, or adding another image crate beyond `png`.
+
+### Tab navigation protocol commands
+
+- **Decision** — the wire protocol includes `Command::NextTab` and `Command::PrevTab`, and the
+  default `next-tab`/`prev-tab` actions map to them.
+- **Why** — the default keymap requires `leader n`/`leader p` to act, while the initial command
+  enum only had direct `SelectTab`.
+- **Trap** — having the client guess tab count from the composed grid or dropping the default
+  bindings; adding new commands on only one side of the protocol.
+
+### PTY implementation
+
+- **Decision** — `portable-pty` handles Unix PTY and Windows ConPTY creation, resize and child
+  handling; `nix` (Unix only) supplies process-group signalling for pane/session close.
+- **Why** — removes the highest-risk hand-written unsafe platform FFI while keeping the
+  dependency list small.
+- **Trap** — hand-rolling fork/ptsname/ioctl/ConPTY FFI, or assuming child kill signals the whole
+  process group; use the shared wrapper and `nix` group signals.
+
+### Session state
+
+- **Decision** — sessions, tabs, panes, terminals and scrollback live only in the daemon's
+  in-memory map (`termina-core/src/server.rs`, `session.rs`). No database or files.
+- **Why** — nothing in the requirements asks for restart survival; in-memory state is simpler and
+  matches the detach/no-resurrect semantics.
+- **Trap** — adding SQLite or file snapshots, or assuming a restarted daemon can list or restore
+  previous sessions.
+
+### Clients per session
+
+- **Decision** — one attached client per session. A second attach is rejected with
+  `session '<name>' is already attached` and leaves the session unchanged.
+- **Why** — avoids competing viewport sizes, keymaps and scrollback offsets; the error is clear
+  and immediate.
+- **Trap** — allowing a second viewer to replace or share the slot, or mutating the session
+  (creating/attaching) before the busy check. Control connections are not viewers and must not be
+  pushed through this check.
+
+### Tabs and tab bar
+
+- **Decision** — the tab bar is always one cell-rendered row inside the terminal grid: 1-based
+  ordinal labels separated by one space, the active tab reversed in default foreground/background,
+  and a contiguous window that keeps the active tab visible when tabs exceed the width.
+- **Why** — deterministic layout that never jumps, rendered in the client's own font without
+  being a separate UI widget or adding extra text/session indicators.
+- **Trap** — hiding the bar when there is only one tab (layout jumps), adding titles/badges/count
+  indicators, rendering it as a widget outside the grid, or letting the active tab scroll out of
+  view when narrow.
+
+### Tab-bar edge
+
+- **Decision** — `tabs.position` is client-owned; the client sends it in `Hello`, and the daemon
+  composes the grid with the client's chosen top/bottom edge.
+- **Why** — the client owns rendering, and a remote attach should use the local user's preference
+  rather than the remote daemon's config.
+- **Trap** — reading tab edge from daemon config on a remote attach, or forgetting to recompute
+  the composed grid and pane rectangles when the edge/position changes.
+
+### Keymap ownership and style
+
+- **Decision** — keymap parsing and the client state machine are shared client code
+  (`termina-core/src/keymap.rs`). Each action can be a direct chord or a leader binding; default
+  leader is `ctrl+b`.
+- **Why** — local keybindings must work on remote attach, both binding styles are useful, and
+  tmux-compatible defaults are expected.
+- **Trap** — moving keymap enforcement into the daemon (remote attach would then use the remote
+  config), or supporting only one binding style.
+
+### Keymap safety grammar
+
+- **Decision** — direct chords must include `ctrl` or `alt`, or be a function key; a leader
+  binding's second key is one plain key token; no `super` and no punctuation chords exist.
+  Unmatched input passes through; a leader followed by an unbound key discards that key and
+  returns to normal; pressing the leader twice sends one literal leader input.
+- **Why** — never steal plain typing, keep the parser small enough for TUI byte-stream parity, and
+  avoid surprising forwarding of unknown leader sequences.
+- **Trap** — allowing bare-letter direct bindings or `super`/punctuation chords, or forwarding the
+  second key of an unknown leader sequence to the terminal.
+
+### Keymap conflicts
+
+- **Decision** — config validation rejects duplicate direct chords, duplicate leader sequences
+  and any direct chord equal to the leader chord.
+- **Why** — deterministic config errors beat order-dependent "last binding wins" behavior.
+- **Trap** — letting later bindings silently override earlier ones or accepting a direct binding
+  that shadows the leader.
+
+### Default shell
+
+- **Decision** — when `shell` is not configured, resolution follows the platform order starting
+  from `$SHELL` (Unix) or `%COMSPEC%` (Windows), then the documented command fallbacks.
+- **Why** — respects the user's environment and works across Windows, Linux and macOS; shells
+  launch with no arguments.
+- **Trap** — hardcoding `execvp("sh")` or `cmd.exe`, ignoring `$SHELL`/`%COMSPEC%`, or passing
+  extra arguments/flags when launching the shell.
+
+### Missing configured shell falls back
+
+- **Decision** — a configured `shell` that does not exist or is not executable logs
+  `warning: configured shell '<value>' not found; using '<path>'` on daemon stderr and falls back
+  to the first available shell; only when no candidate exists does terminal start fail with
+  `no usable shell found` and leave the session unchanged.
+- **Why** — a configured path may be stale after a sync or platform move; the user asked for
+  fallback to any available shell rather than failing startup (R38).
+- **Trap** — treating an unresolvable configured shell as a config/startup error, treating
+  non-existence as a config validation error, or creating a tab/session before proving a shell
+  exists.
+
+### Config strictness
+
+- **Decision** — the TOML config is loaded and strictly validated before any work: unknown keys
+  or tables anywhere, wrong types, out-of-range values and invalid keybindings print
+  `config error: <detail>` to stderr and exit non-zero without starting a client or session.
+- **Why** — silent typos are harder to debug than an explicit error, and invalid settings must
+  not half-apply.
+- **Trap** — ignoring unknown keys, defaulting malformed values, or loading config after parsing
+  CLI arguments/spawning a daemon.
+
+### Config ownership
+
+- **Decision** — the client's local config owns appearance (`chrome.enabled`, `font.*`,
+  `colors.*`, `background.opacity`), `tabs.position` and `keys.*`; the daemon host's config owns
+  `shell`, `upload.remote_dir` and `upload.max_mb`. For remote uploads the daemon's `upload.max_mb`
+  is authoritative.
+- **Why** — each process applies the values it can actually enforce; local keys and appearance
+  work over SSH, while shell/upload limits belong to the machine running processes.
+- **Trap** — shipping the local config wholesale to the remote daemon or enforcing upload size
+  only in the client. A client-side cap that disagrees with the daemon produces confusing
+  failures; stream chunks and report the daemon's `upload too large`.
+
+### Uploads
+
+- **Decision** — file drops and clipboard images upload only from the native client and only
+  while attached to a remote SSH target. The daemon streams chunks to a temp file, hashes with
+  SHA-256, enforces size, requires exact length/digest, quotes the remote path for the active
+  shell family, and injects it into the active focused pane, wrapped in bracketed-paste markers
+  only when that terminal has bracketed paste enabled. Any failure injects nothing and reports
+  `upload failed: <detail>`.
+- **Why** — matches the remote-upload requirement; streaming keeps memory bounded, digest and
+  active-pane re-checks prevent injecting a path for a failed copy, and shell-family quoting is
+  needed for PowerShell/cmd/fish as well as POSIX shells.
+- **Trap** — enabling local copy or TUI upload, injecting before digest verification, overwriting
+  an existing remote file, always wrapping bracketed paste, or assuming POSIX quoting on every
+  remote shell.
+
+### Upload names
+
+- **Decision** — the client-provided name is reduced to one safe component: `\` to `/`, final
+  component, control characters and NUL stripped, empty/`.`/`..` mapped to `upload`, stem ≤ 100
+  bytes and extension ≤ 32 bytes on UTF-8 boundaries. Collisions become `stem-1.ext`,
+  `stem-2.ext`, … reserved without overwrite via `hard_link` (or `create_new(true)` + copy
+  fallback).
+- **Why** — safe storage inside the remote upload directory without losing an existing file.
+- **Trap** — rejecting "unsafe" names instead of sanitizing them, allowing path traversal or a
+  raw protocol path to touch the filesystem, overwriting on collision, truncating mid-UTF-8, or
+  putting the suffix after the extension.
+
+### Kitty images and placements
+
+- **Decision** — the daemon stores decoded RGBA images and placement maps (bounded store, oldest
+  eviction), sends `GraphicsImage`/`GraphicsPlace`/`GraphicsRemove`, and both clients use that
+  single source: TUI forwards Kitty `a=t`/`a=p`, native Windows composites RGBA images with GDI.
+- **Why** — libghostty in the daemon is the one tracking source, so both clients stay aligned
+  with the composed grid and scrollback, including clipping per pane.
+- **Trap** — forwarding raw PTY escape bytes to clients or letting each client parse graphics
+  itself; that duplicates state and desyncs scrollback, pane clipping and removals.
+
+### TUI Kitty detection
+
+- **Decision** — the TUI sends one Kitty graphics query and waits up to 100 ms for a valid
+  response. Without it, no Kitty sequences are emitted and text rendering stays correct.
+- **Why** — detects actual advertised host support rather than guessing from `TERM`, and degrades
+  cleanly on terminals without Kitty graphics.
+- **Trap** — using `TERM` sniffing alone or emitting graphics before confirmation; unrequested
+  graphics can corrupt an unsupported terminal's screen.
+
+### Window chrome
+
+- **Decision** — the native client is kitty-like: a plain OS window with only the platform's
+  standard title bar. `chrome.enabled = false` removes title bar, border and window controls.
+  v0.1 uses a minimal Win32 window; Linux uses plain GTK4 (no libadwaita) and macOS a small
+  AppKit `NSWindow` bridge (no SwiftUI custom chrome) in later milestones. No custom header bars,
+  toolbars, sidebars or client-drawn controls; GUI failure never blocks attach (TUI fallback).
+- **Why** — matches kitty's restraint and keeps GUI code small, while the terminal engine stays
+  libghostty.
+- **Trap** — adopting WinUI 3, libadwaita header bars, SwiftUI custom chrome or custom-drawn title
+  bars, or turning a GUI initialization failure into a failed attach instead of falling back to
+  TUI.
+
+### v0.1 scope and native client scope
+
+- **Decision** — v0.1 ships the daemon, pinned libghostty, tabs with BSP panes, TUI with
+  pane-clipped Kitty forwarding, headless CLI control, SSH bridge and one minimal native client:
+  Windows (Win32 standard title bar, GDI rendering, Kitty compositing, selection/copy,
+  drop/paste uploads). Linux GTK4 and macOS AppKit native clients are later milestones.
+- **Why** — upload and native Kitty require a native surface in v0.1, and building one backend
+  first keeps the platform and CI surface small while the core is proven.
+- **Trap** — claiming GTK4/macOS clients ship in v0.1, making daemon/TUI/CLI depend on a native
+  GUI crate at runtime, or forgetting that non-Windows attach must fall back to TUI.
+
+### Upload size limit
+
+- **Decision** — default 20 MiB via `upload.max_mb`, integer 1..=4096. The daemon enforces it on
+  declared and received bytes, removes the temp, returns `upload too large`, and injects
+  nothing.
+- **Why** — a small default covers documents, images and plaintext without surprising disk use,
+  while configurable max allows intentional larger files.
+- **Trap** — a fixed 1 GiB or unlimited cap, checking only the declared length (a lying sender
+  could keep writing), buffering the whole file, or enforcing the cap only in the client.
+
+### TUI capabilities
+
+- **Decision** — TUI forwards Kitty graphics clipped per pane and has no OS drop/paste upload
+  capability.
+- **Why** — the host terminal owns clipboard and drops; a terminal-mode client cannot intercept
+  OS file drops. Uploads are a native surface feature.
+- **Trap** — promising or half-implementing upload in TUI, or trying to intercept host-terminal
+  file clipboards and drops.
+
+### Native selection and copy
+
+- **Decision** — in the native client, dragging selects visible terminal cells within one pane
+  (not tab bar or dividers), highlights them with `colors.selection`, and `ctrl+shift+c` copies
+  the selected text to the system clipboard. TUI selection/copy stays with the host terminal.
+- **Why** — completes the selection feature instead of leaving a highlight-only half-behavior;
+  host terminals already implement their own selection.
+- **Trap** — leaving selection without copy, adding custom selection menus, letting a drag span
+  panes/tab bar/dividers, or building a selection UI in TUI.
+
+### Mouse reporting to PTY applications
+
+- **Decision** — mouse reporting to applications inside panes is not part of v0.1.
+- **Why** — not requested; adding full SGR mouse protocol would enlarge the wire protocol and both
+  clients for no requirement.
+- **Trap** — sneaking in mouse protocol handling, or sending drag gestures both as selection and
+  as mouse reports. A later spec must define the tradeoff deliberately.
+
+### Backpressure and frame coalescing
+
+- **Decision** — each attached client has one pending frame built from the latest composed state.
+  Dirty rows merge into that pending `Cells`; if the change cannot be represented compactly or
+  the client stays behind, it is replaced by a `Full` snapshot. The outbound queue is bounded and
+  PTY reads never wait on client socket writes.
+- **Why** — a slow or stalled consumer must not freeze panes or grow memory without bound.
+- **Trap** — unbounded per-client frame queues, awaiting socket writes inside the PTY read path,
+  or silently dropping updates without a `Full` fallback (the client would show a stale grid).

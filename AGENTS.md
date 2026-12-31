@@ -81,6 +81,53 @@ commit. Order: the code, then this file, then `docs/`, then `.agents/skills/`, t
 under `specs/` are contracts while they execute; memory is recalled by similarity and supplements
 the pages, never replaces one.
 
+## Workspace Crate Map
+
+Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at version
+`0.1.0` for the v0.1 release. Binaries `termina` and `terminad` live in `crates/termina-cli`.
+
+|Crate|Owns|
+|---|---|
+|`crates/termina-ghostty-sys`|Pinned libghostty-vt source build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. No workspace dependency; the only crate that calls libghostty.|
+|`crates/termina-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
+|`crates/termina-core`|Config load/validation, shell resolution, session names, PTY/ConPTY with process-group signals, session/tab/BSP state, compositor, keymap, Kitty image store, upload sink, headless control, coalescing server and transports.|
+|`crates/termina-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
+|`crates/termina-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, drag selection and copy, drop/clipboard upload capture.|
+|`crates/termina-cli`|Bins `termina` and `terminad`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, headless `session`/`tab`/`pane` control and plain output.|
+
+## Dependencies
+
+The dependency list is exhaustive; adding a crate needs an explicit ask. Std comes first.
+
+- `tokio` — async IPC, PTY/process IO, signals and timers in `termina-core`, `termina-tui`,
+  `termina-gui` and `termina-cli`.
+- `toml` and `sha2` — hand-validated config parsing and SHA-256 upload integrity in
+  `termina-core`.
+- `png` — libghostty's Kitty PNG decode callback in `termina-ghostty-sys` and clipboard bitmap
+  encoding in `termina-gui`.
+- `portable-pty` — Unix PTY and Windows ConPTY creation/resize/child handling in `termina-core`.
+- `nix` — Unix-only process-group signalling for pane and session close in `termina-core`.
+- `windows` — Windows-only Win32 window, GDI rendering, keyboard, clipboard, drop and shell APIs
+  in `termina-gui`.
+- `gtk4` — declared in workspace dependencies for the later Linux native client; unused in v0.1.
+- Pinned build inputs: Ghostty `v1.4.0` at commit `83fb95624b0439ee660c2679b43b38c8b63769cd`
+  vendored as a git submodule at `crates/termina-ghostty-sys/vendor/ghostty`, built as
+  `libghostty-vt` with Zig `0.17.0`. Repo, tag, commit, Zig version and library name live in
+  `crates/termina-ghostty-sys/LIBGHOSTTY_PIN`; generated bindings are checked in at
+  `crates/termina-ghostty-sys/src/bindings.rs`.
+
+## Milestones
+
+- **v0.1 (shipped scope):** `terminad`, pinned libghostty-vt engine, tabs with BSP panes,
+  cell-rendered tab bar, TUI client with pane-clipped Kitty forwarding, headless
+  `session`/`tab`/`pane` CLI control, SSH bridge, and a minimal Windows native client (Win32
+  standard title bar, GDI grid rendering, native Kitty compositing, selection/copy, drop/paste
+  uploads). Linux CI builds and tests the workspace; its native client is not part of v0.1.
+- **Later milestones:** Linux native client (plain GTK4 window, no libadwaita) and macOS native
+  client (AppKit `NSWindow` bridge via `swiftc`, no SwiftUI custom chrome), each with its own CI
+  job and the same kitty-like plain-window rule. TUI, daemon, CLI and protocol do not depend on
+  those backends.
+
 ## Product Stance — Simple but Capable, Not Agentic
 
 `termina` is deliberately simple in surface and capable in what a terminal user needs: tabs, panes,
@@ -202,12 +249,21 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
 
 ## Project Rules
 
-- **Stack:** Rust binary crate `termina` — Cargo 1.99, edition 2024, `src/main.rs` entry point,
-  no crate dependencies yet (`Cargo.toml`); std before any new dependency, and only on explicit ask.
+- **Stack:** Rust workspace (Cargo 1.99, edition 2024) with the six crates above; binaries
+  `termina` and `terminad` live in `crates/termina-cli`. `termina-proto` is std-only and only
+  `termina-ghostty-sys` calls libghostty.
+- **Dependencies:** the list under Dependencies is exhaustive; std before any new dependency, and
+  only on explicit ask. OS-specific crates are cfg-gated with a reason (`nix` on Unix, `windows`
+  on Windows; GTK4/AppKit later).
+- **libghostty:** mandatory and pinned; built from the vendored submodule with the pinned Zig
+  (`crates/termina-ghostty-sys/LIBGHOSTTY_PIN`). No runtime library loader and no alternate
+  terminal engine. Set `ZIG=/path/to/zig` when Zig is not on `PATH`.
 - **Checks:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, plus
   the loop tests — all run by `bash scripts/check_gate.sh`. Clippy warnings fail the gate, so no
   `#[allow(...)]` to escape them; fix the code.
 - **Loop tooling:** `bun` + `package.json` only drive `scripts/memory` and `scripts/live`; do not
-  add JS dependencies or mix JS into the crate.
+  add JS dependencies or mix JS into the crates.
 - **Platforms:** developed on Windows with MSYS bash (`C:/...` paths for bun; `/c/...` also works
-  in bash). Keep the crate portable — no OS-specific code without a cfg guard and a reason.
+  in bash). v0.1 ships the Windows native GUI; Linux and macOS native backends are later
+  milestones. Keep the workspace compiling on all three OSes — no OS-specific code without a cfg
+  guard and a reason.

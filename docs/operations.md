@@ -6,34 +6,402 @@ database, or touches production.
 
 ## Layout
 
-Single Rust binary from `src/main.rs`; build output in `target/` (ignored). The only local loop
-state is untracked `.agents/live/` (claims) and uncommitted `.env` (memory config). `target/` is
-safe to delete (`cargo clean`).
+- Root `Cargo.toml` is a virtual workspace with six crates under `crates/`:
+  `termina-ghostty-sys`, `termina-proto`, `termina-core`, `termina-tui`, `termina-gui`,
+  `termina-cli`. All are version `0.1.0` for the v0.1 release.
+- Binaries: `termina` (`crates/termina-cli/src/main.rs`) and `terminad`
+  (`crates/termina-cli/src/bin/terminad.rs`). Build output is `target/` (ignored):
+  `target/debug/...` and `target/release/termina` / `target/release/terminad` (`.exe` on
+  Windows).
+- `crates/termina-ghostty-sys/vendor/ghostty` is the pinned Ghostty submodule used to build
+  libghostty-vt (see **Prerequisites**).
+- Runtime state lives in the daemon's memory only. There are no databases, session files,
+  logs or caches. The loop's only local state is untracked `.agents/live/` (claims) and
+  uncommitted `.env` (memory config); `target/` is safe to delete (`cargo clean`).
 
-## Deploying
+## Platform status and prerequisites
 
-No deploy target yet; releases are the binary `target/release/termina` (`termina.exe` on Windows)
-from `cargo build --release`.
+|Platform|v0.1 status|Prerequisites / notes|
+|---|---|---|
+|Windows|Supported: daemon, TUI, headless CLI, native Windows client|Rust 1.99 toolchain, Zig 0.17.0 (pinned, see below), Git with `git submodule update --init --recursive`. The native client uses built-in Win32/GDI APIs through the `windows` crate; no extra GUI toolkit. `ssh.exe` on `PATH` for `--ssh`.|
+|Linux|Supported: daemon, TUI, headless CLI; CI builds and tests on `ubuntu-latest`|Rust 1.99, Zig 0.17.0, git submodule, `ssh` on `PATH`. The native GTK4 client is a later milestone: `termina` falls back to TUI there; GTK4 dev packages are only needed once that backend lands.|
+|macOS|Later milestone for the native client|No macOS CI job in v0.1. `termina-gui` reports unavailable, so attach uses TUI. The AppKit `NSWindow` bridge (`swiftc` from `build.rs`) lands with the macOS native client.|
 
-1. Run `bash scripts/check_gate.sh` on the exact commit being deployed.
-2. Build: `cargo build --release`.
-3. Smoke-test: run `./target/release/termina` (Windows: `target/release/termina.exe`) — expected
-   output `Hello, world!` until subcommands land.
+- **libghostty-vt** is mandatory, built from the vendored Ghostty `v1.4.0` commit
+  `83fb95624b0439ee660c2679b43b38c8b63769cd` with Zig `0.17.0`; the pin lives in
+  `crates/termina-ghostty-sys/LIBGHOSTTY_PIN`. Missing submodule, wrong Zig version or a failed
+  build fails the workspace build; there is no fallback engine. Set `ZIG=<path>` if Zig is not
+  named `zig` on `PATH`.
+- **SSH** uses the user's own `ssh` binary on `PATH`; `termina` never stores or handles
+  credentials. Access control is the OS user on the local socket/named pipe and SSH
+  authentication remotely.
+- **Bun** is needed only for the loop scripts/tests (`package.json`), not to run `termina`.
 
-## Rollback
+## Building and deploying
 
-Keep the previous release binary; restore it by copying it back. No persistent state, so nothing
-else to restore.
+No package or deploy target yet; a release is the pair of binaries built from the exact commit.
 
-## Backups
+1. Run `bash scripts/check_gate.sh` on the exact commit being deployed; expected final line:
+   `all checks passed`.
+2. Ensure the submodule is initialized, then build:
+   `cargo build --release` (with `ZIG=<path>` if needed).
+3. Smoke-test using **Smoke tests** below.
 
-None needed — no data files or databases yet.
+Versioning is `0.1.0` across the workspace crates for v0.1. Version lives in each crate's
+`Cargo.toml`.
 
-## Destructive commands
+## Running
 
-`cargo clean` deletes `target/` only. Anything touching `memory/`, `specs/` or committed sources is
-a git revert, not a delete.
+### `terminad` and `termina`
+
+|Command|What it does|
+|---|---|
+|`terminad`|Run the daemon in the foreground. Loads and validates config first, binds the local endpoint, serves sessions, and exits when the last session closes (removing its socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
+|`termina [attach] [--tui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. On Windows without `--tui` it tries the native client first; if no native backend exists or the window fails to start it falls back to TUI. `--tui` forces TUI. Config is loaded before parsing/spawning anything. Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
+|`termina bridge`|Internal hidden subcommand used as the remote side of `ssh -T <target> termina bridge`: ensures the local daemon is running and copies stdin/stdout to/from the daemon socket byte-for-byte. Takes no arguments.|
+
+`termina` auto-starts `terminad` when no local listener can be connected (attach and headless
+control both do this). The auto-starter runs the sibling `terminad` binary next to `termina`,
+waits up to 5 seconds retrying the connection, and prints `daemon did not start: <detail>` on
+failure. A missing config file is not an error: all defaults apply.
+
+Local endpoint:
+
+- Unix: `$XDG_RUNTIME_DIR/termina/daemon.sock`, else `/tmp/termina-<uid>/daemon.sock`, directory
+  mode `0700`, socket mode `0600`.
+- Windows: named pipe `\\.\pipe\termina-<user>` with a DACL granting only the current user.
+
+### Remote SSH transport
+
+`--ssh <target>` (also `--ssh=<target>`) works for attach and every headless control command. The
+client spawns `ssh -T <target> termina bridge`; the remote daemon runs on the remote host and is
+auto-started by the remote `termina bridge`. The handshake completes before the client enters raw
+mode or opens a window, so SSH password/passphrase prompts stay usable. A failed spawn prints
+`ssh connection failed: <detail>` and exits non-zero; a lost connection prints
+`connection lost: <detail>`, restores the TUI/terminal, and leaves the remote session running.
+
+`--ssh` may appear before or after the subcommand (it is extracted globally before `--`); giving
+it twice or without a target is a usage error. Issuing the remote command requires `termina` on
+the remote host's login `PATH`.
+
+## Configuration
+
+TOML file, loaded and strictly validated by both binaries before any client or session starts.
+Unknown keys or tables anywhere, wrong types, out-of-range values and invalid key bindings print
+`config error: <detail>` to stderr and exit 2 without starting anything.
+
+|OS|Path|
+|---|---|
+|Linux|`$XDG_CONFIG_HOME/termina/config.toml`, else `$HOME/.config/termina/config.toml`|
+|macOS|`$HOME/Library/Application Support/termina/config.toml`|
+|Windows|`%APPDATA%\termina\config.toml`|
+
+With no file, all defaults apply. Remote ownership: the client's local config owns
+`chrome.enabled`, `font.*`, `colors.*`, `background.opacity`, `tabs.position` and `keys.*`;
+`tabs.position` is sent in the protocol handshake. The daemon host's config owns `shell`,
+`upload.remote_dir` and `upload.max_mb` (for remote uploads the daemon's `upload.max_mb` is
+authoritative).
+
+### Schema
+
+|Key|Type|Default|Validation / behaviour|
+|---|---|---|---|
+|`chrome.enabled`|bool|`true`|`false` hides the native title bar, border and window controls.|
+|`font.family`|string|`"monospace"`|non-empty; native renderer font family.|
+|`font.size`|float|`13.0`|finite, `> 0.0`; points.|
+|`font.fallback`|array of strings|`[]`|each non-empty; platform fallback used after this list.|
+|`colors.palette`|array of 16 strings|built-in ANSI palette|exactly 16 `#rrggbb` (case-insensitive). Built-in: `#000000`, `#cd3131`, `#0dbc79`, `#e5e510`, `#2472c8`, `#bc3fbc`, `#11a8cd`, `#e5e5e5`, `#666666`, `#f14c4c`, `#23d18b`, `#f5f543`, `#3b8eea`, `#d670d6`, `#29b8db`, `#ffffff`.|
+|`colors.foreground`|string|`"#e5e5e5"`|`#rrggbb`.|
+|`colors.background`|string|`"#000000"`|`#rrggbb`.|
+|`colors.cursor`|string|`"#ffffff"`|`#rrggbb`.|
+|`colors.selection`|string|`"#44475a"`|`#rrggbb`; native drag selection highlight.|
+|`background.opacity`|float|`1.0`|finite, `0.0..=1.0`; `0.0` fully transparent, `1.0` opaque.|
+|`tabs.position`|string|`"top"`|`top` or `bottom`.|
+|`upload.remote_dir`|string|`"/tmp/termina-uploads"`|non-empty, no NUL, absolute POSIX (`/…`) or Windows (`C:\…`, `\\…`) path.|
+|`upload.max_mb`|integer|`20`|`1..=4096`; larger uploads fail with `upload too large`.|
+|`shell`|string (optional)|absent|non-empty, no NUL; path or command name. Existence is not a config error; resolution happens at terminal start.|
+|`keys.leader`|string chord|`"ctrl+b"`|direct-chord grammar; must include `ctrl` or `alt`, or be `f1`–`f12`.|
+|`keys.bind.<action>`|string|defaults below|direct-chord grammar or `leader <key>`; known action; no duplicate sequences; direct chord cannot equal the leader.|
+
+### Shell resolution
+
+A configured `shell` containing `/` or `\` is checked as a file path (executable bit on Unix;
+existing file with PATHEXT resolution on Windows). A bare name is searched on `PATH` (PATHEXT on
+Windows). If it resolves, it is used. If absent or unresolvable, fallback order:
+
+|OS|Fallback order|
+|---|---|
+|Unix|`$SHELL` if executable, then `sh`, `bash`, `zsh`, `fish` on `PATH`, then `/bin/sh` if executable.|
+|Windows|`%COMSPEC%`, then `pwsh.exe`, `powershell.exe`, `cmd.exe` on `PATH` (PATHEXT), then `%SystemRoot%\System32\cmd.exe`.|
+
+A configured shell that falls back logs `warning: configured shell '<value>' not found; using
+'<path>'` on daemon stderr and new terminals start normally. If no candidate exists, terminal
+start fails with `no usable shell found` and the session/tabs are unchanged. Shells start with no
+arguments; the daemon sets `TERM=xterm-256color` and `COLORTERM=truecolor` when absent.
+
+### Keybindings
+
+Kinds are client-side (`termina-core::keymap`), so local bindings work over SSH. Default leader
+`ctrl+b`, default actions:
+
+|Action|Default|
+|---|---|
+|`new-tab`|`leader c`|
+|`new-pane`|`leader s`|
+|`next-tab`|`leader n`|
+|`prev-tab`|`leader p`|
+|`select-tab-1` … `select-tab-9`|`leader 1` … `leader 9`|
+|`close-tab`|`leader x`|
+|`next-pane`|`leader o`|
+|`close-pane`|`leader k`|
+|`detach`|`leader d`|
+
+Overriding `keys.bind.<action>` replaces only that action; missing actions keep their defaults.
+Reduced chord grammar:
+
+- A chord is `[modifier+]…key`, case-insensitive. Modifiers are `ctrl`, `alt`, `shift` only.
+  The key is an ASCII letter/digit or a named key: `enter`, `tab`, `backspace`, `escape`,
+  `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`,
+  `delete`, `f1`–`f12`.
+- A direct chord must include `ctrl` or `alt`, or be a function key; `shift` alone with a
+  letter/digit is text and rejected. No `super` modifier and no punctuation chords exist.
+- A leader binding is the literal token `leader` followed by one plain key token with no
+  modifiers.
+- Validation rejects unknown actions, malformed chords, bare printable direct chords, bad
+  `leader` bindings, duplicate direct chords, duplicate leader sequences, any direct chord equal
+  to the leader, and any leader binding when the leader itself is invalid.
+
+State machine: normal state forwards unmatched input unchanged to the active terminal. The
+leader chord enters waiting; the next bound second key performs that action, the leader chord
+itself sends one literal leader input and returns to normal, and any other key is discarded and
+returns to normal. Bracketed paste bypasses the keymap entirely. Native GUI receives full chords
+from platform key events; TUI decodes the byte stream (control bytes, `ESC` prefix as alt, common
+CSI/SS3 keys, F-keys, UTF-8 printable text, bracketed paste). Chords the host terminal intercepts
+or encodes ambiguously (for example `ctrl+shift+t`) simply never match a different binding — the
+full chord set is native-GUI only.
+
+## Headless control CLI
+
+`termina session ...`, `termina tab ...` and `termina pane ...` are short-lived control
+connections: no window, no TUI, no raw mode, no TTY requirement, plain stdout/stderr. Any number
+of control connections may run, including while a client is attached, and they never consume the
+attached-client slot. They auto-start the local daemon like attach; add `--ssh <target>` for a
+remote daemon.
+
+- Exit codes: `0` success; `1` target/daemon/protocol/runtime failure; `2` usage, config or
+  invalid argument.
+- Output is plain text/TSV, never JSON, colour or decoration. Errors go to stderr.
+- Session names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1–64 chars); invalid names fail
+  before any state change.
+- Tabs are addressed by 1-based index. `--pane <pane-id>` targets a stable pane id; omitting it
+  targets the focused pane of the active tab.
+- `pane run` takes exactly one `<command>` argument after `--` and appends CR (`\r`); `pane send`
+  writes literal UTF-8 with no newline; `pane key` parses one key/chord (plain key allowed, or
+  `ctrl`/`alt`/`shift` chord) and encodes it using terminal modes. All bypass the keymap.
+
+|Command|Stdout / effect|
+|---|---|
+|`termina session new <name>`|Create a session with one tab/one pane running the resolved shell and no attached client; print nothing. Duplicate name fails with `session '<name>' already exists`.|
+|`termina session list`|Lines `<name>\t<panes>\t<attached as 0 or 1>`, sorted by name. No sessions: print nothing and exit 0.|
+|`termina session kill <name>`|Close every pane and its process group where supported, remove the session, disconnect any attached client with `session ended`. Print nothing.|
+|`termina tab list <session>`|Lines `<index>\t<active or inactive>\t<panes>`, sorted by index.|
+|`termina tab new <session>`|Create a tab with one pane running the resolved shell, make it active, print `<index>\t<pane-id>`.|
+|`termina tab select <session> <index>`|Make the tab active and show its focused pane to any attached client. Print nothing.|
+|`termina tab close <session> <index>`|Close all panes in the tab and remove it; the last tab ends the session and disconnects any client. Print nothing.|
+|`termina pane list <session>`|Lines `<pane-id>\t<tab-index>\t<focused or unfocused>\t<pid>`, sorted by pane id.|
+|`termina pane new <session>`|Auto-split the focused pane of the active tab, focus the new pane, print `<pane-id>`.|
+|`termina pane select <session> <pane-id>`|Select the tab containing that pane and focus it; an attached client follows. Print nothing.|
+|`termina pane close <session> <pane-id>`|End that pane's process and collapse its layout; closing the last pane closes the tab, and closing the last tab ends the session and disconnects any client. Print nothing.|
+|`termina pane run <session> [--pane <pane-id>] -- <command>`|Write the single command verbatim followed by CR to the target pane and return immediately without waiting for prompts. Print nothing.|
+|`termina pane send <session> [--pane <pane-id>] <text>`|Write `<text>` literally as UTF-8, no newline, keymap bypassed. Print nothing.|
+|`termina pane key <session> [--pane <pane-id>] <key>`|Encode one key/chord with the active terminal modes and write it keymap-bypassed. Print nothing.|
+|`termina pane capture <session> [--pane <pane-id>] [--lines <n>]`|Print the last `<n>` lines (`1..=10000`; default the pane's viewport height) of that pane's terminal plus scrollback, excluding tab bar, dividers and other panes; strip trailing blank cells per line and trailing blank lines; final `\n` only when non-empty.|
+
+Errors print matching plain text to stderr and change nothing: `session '<name>' not found`,
+`tab <index> not found in session '<name>'`, `pane <id> not found in session '<name>'`,
+`no room for a new pane`, `session limit reached: <limit>`, `capture lines must be between 1 and
+10000`, `session name '<name>' is invalid`, `usage error: <detail>`.
+
+## Sessions, tabs, panes and BSP layout
+
+- **Sessions** are named in-memory daemon state. Attaching to an absent name creates it with one
+  tab and one pane. One attached client per session; a second attach is rejected with
+  `session '<name>' is already attached` and leaves the session unchanged. Detaching or losing
+  the connection leaves processes, tabs, scrollback and terminal contents running until the
+  daemon or session ends.
+- **Tabs** are ordered starting at 1 and shown as one cell-rendered row (always present, even with
+  one tab) at `tabs.position`. Labels are ordinal numbers separated by one space; the active tab
+  is drawn reversed. When tabs exceed the width, a contiguous window keeps the active tab
+  visible. Opening a tab starts the resolved shell in one pane; closing a tab ends all its pane
+  processes (signalling each pane's process group where supported) and removes it; closing the
+  last tab ends the session.
+- **Panes** are single terminal processes with a daemon-unique monotonic `PaneId(u32)`. Ids are
+  never reused and stay valid until the pane closes. Each tab has one binary space-partition
+  (BSP) tree: `Split { axis: LeftRight | TopBottom, first, second }`, equal shares, with one
+  separator cell reserved between children.
+- **Auto-placement:** `new-pane`/`pane new` splits the focused pane into equal halves and puts the
+  new pane in the second half: when the focused pane's inner rect has `width >= height`, the split
+  is `LeftRight` (new pane to the right); otherwise `TopBottom` (new pane below). The new pane
+  becomes focused. No manual split-direction or ratio commands exist.
+- **Room check:** each child needs at least a 1×1 inner rect (`LeftRight` needs width ≥ 3,
+  `TopBottom` needs height ≥ 3); otherwise creation fails with `no room for a new pane` and no
+  state changes.
+- **Focus and input:** only the active tab's focused pane receives input and renders a cursor.
+  `next-pane` cycles the active tab's leaves in depth-first order, wrapping. `pane select` first
+  selects the pane's tab. Closing a pane removes its leaf, promotes its sibling, recomputes
+  geometry, and focuses the previous leaf in depth-first order or the first.
+- **Geometry:** separators are single composed-grid cells (`│` for `LeftRight`, `─` for
+  `TopBottom`, box junctions where they meet); they are structural grid cells excluded from
+  terminal text and capture. Whenever the client size, active tab, focus/layout or close changes,
+  pane rects are recomputed excluding the tab-bar row and dividers and each pane's PTY is resized
+  to its inner rect.
+- **Limits:** at most 32 tabs and 64 panes per session; exceeding either returns
+  `session limit reached: <limit>` and changes nothing.
+
+## Daemon lifecycle
+
+- `terminad` loads and validates config, then binds the local endpoint. Binding is a singleton:
+  only the winner serves; another starter that loses the bind exits cleanly with status 0.
+  Concurrent auto-starters wait up to 5 seconds and connect to the winner.
+- A stale Unix socket path is removed only if it is an actual Unix socket owned by the current
+  user; otherwise startup fails with a clear error and leaves the path untouched. The daemon
+  removes its socket when it exits.
+- The daemon exits when the last session closes. An auto-started daemon that has not yet held a
+  session (for example started by `termina session list` with no sessions) stays up so the
+  client can connect; once a session it held closes, it shuts down.
+- Local file state is limited to the read-only config and transient upload temp files. Nothing is
+  persisted; see **No resurrection** in `design-notes.md`.
+
+## Resource limits and backpressure
+
+|Limit|Value|
+|---|---|
+|Tabs per session|32|
+|Panes per session|64|
+|`pane capture --lines`|`1..=10000` (default pane viewport height)|
+|Upload size|`upload.max_mb`, default 20 MiB, valid `1..=4096`; enforced on declared and received bytes by the daemon|
+|Upload chunk|≤ 64 KiB per protocol `UploadChunk`; streamed to disk, never buffered whole|
+|Frame payload|≤ 16 MiB|
+|Session Kitty image store|256 images / 64 MiB per session; oldest-image eviction sends `GraphicsRemove`|
+|Kitty image chunk|≤ 64 KiB per `GraphicsImage` message|
+|Composed grid|handshake and resize dimensions over 500,000 cells are rejected|
+|Name / upload name parts|session names 1–64 chars; upload stem ≤ 100 bytes, extension ≤ 32 bytes on UTF-8 boundaries|
+
+Frame delivery is coalesced per attached client: one pending frame built from the latest state,
+dirty rows merged into `Cells`, replaced by a full snapshot when changes no longer fit compactly
+or the client stays behind; the outbound queue is bounded and never blocks PTY reads. Only the
+single attached client receives view frames; control connections receive results only.
+
+## Kitty graphics and rendering
+
+- The daemon is the single source of truth: pinned libghostty-vt tracks terminal state and Kitty
+  placements; its PNG decode callback (`GHOSTTY_SYS_OPT_DECODE_PNG`, implemented with `png`)
+  converts PNG payloads to RGBA8. The daemon stores decoded RGBA images/placements (capped above)
+  and sends `GraphicsImage`/`GraphicsPlace`/`GraphicsRemove` on the wire.
+- **TUI:** on startup it sends one Kitty graphics query and waits up to 100 ms for a valid
+  response. Without a response it emits no Kitty graphics sequences and keeps text rendering
+  correct. With support it transmits images via Kitty `a=t` chunks and places them with `a=p` at
+  1-based host coordinates translated from composed-grid cells (the grid already includes the tab
+  row), deletes placements on `GraphicsRemove`/replacement, and re-places on scroll. Placements
+  are offset by their pane origin and clipped to the pane rect with Kitty source-crop parameters
+  so one pane's image never covers a divider or another pane. TUI uses the host terminal's font,
+  theme and cursor/selection appearance; cells are drawn with SGR/truecolor.
+- **Native (v0.1 Windows):** handshake completes before the window opens. A minimal Win32 window
+  with only the standard title bar is drawn with Win32 GDI from the daemon's composed cell frames;
+  `chrome.enabled = false` removes title bar, border and controls. The renderer uses configured
+  font family/size and fallback glyphs, configured foreground/background/palette/cursor colours,
+  and window-level alpha for `background.opacity`. RGBA Kitty images are composited at
+  `GraphicsPlace` cells through scrollback, clipped to each pane rect, and placements outside the
+  viewport are hidden. Linux GTK4 and macOS AppKit backends are later milestones using the same
+  plain-window rule.
+
+## Selection and copy
+
+- **Native:** dragging selects visible terminal cells within one pane (not the tab bar or
+  dividers) and highlights them with `colors.selection`. `ctrl+shift+c` copies the selected text
+  to the system clipboard.
+- **TUI:** selection and copy belong to the host terminal; no custom selection UI exists.
+- **Mouse reporting to PTY applications:** not implemented in v0.1.
+
+## Uploads
+
+Upload capture lives only in the native client; TUI has no upload capability. Drops and file
+pastes are acted on only while attached to a remote SSH target; local drops and file pastes are
+ignored.
+
+- Windows capture: `WM_DROPFILES` file drops, clipboard `CF_HDROP` file lists and `CF_DIB`
+  clipboard bitmaps (encoded to PNG with `png` and named `pasted-image-<unix_ms>.png`). File drops
+  and pastes use the source file's basename. Any regular file is accepted: documents, images or
+  plaintext up to the daemon's size limit; directories and unreadable files are rejected. Text
+  paste is sent as literal `Input` and bypasses the keymap.
+- The daemon (`termina-core::upload`) creates `upload.remote_dir` if missing, streams chunks to an
+  exclusive temp file `.termina-upload-<random>` (`create_new(true)`), hashes with SHA-256, counts
+  bytes, and rejects declared or received size over `upload.max_mb * 1,048,576` before writing
+  more, removing the temp and returning failure `upload too large`. On end it requires exact
+  length and SHA-256 match; any failure, missing active pane or aborted connection removes the
+  temp, returns failure and injects nothing.
+- Name safety and collision handling: the client name is reduced to one safe component (`\` to
+  `/`, final component, control characters and NUL stripped, empty/`.`/`..` mapped to `upload`,
+  stem ≤ 100 bytes and extension ≤ 32 bytes at the last dot). Final name is `name`, then
+  `stem-1.ext`, `stem-2.ext`, … reserved without overwrite via `hard_link(temp, final)` (falling
+  back to `OpenOptions::create_new(true)` + copy when hard links are unsupported). Existing files
+  are never touched; the temp is unlinked once the final file exists.
+- Injection on success: the absolute remote path is shell-escaped for the active focused pane's
+  shell family (POSIX single-quote wrapping; fish; PowerShell; cmd.exe; unknown falls back to
+  POSIX). If the active terminal has bracketed paste enabled, the escaped path is wrapped in
+  `ESC[200~` … `ESC[201~`, otherwise sent bare; no trailing space. The active pane is re-checked
+  at injection time; if it closed during the upload the upload fails and injects nothing.
+- Failures show `upload failed: <detail>` in a native dialog and never inject text. Uploaded files
+  are owned by the remote user and stay on the remote host; removing them is the user's job.
 
 ## Observability and smoke tests
 
-No service; errors go to stderr via the process exit. Smoke test is the one-line run above.
+No telemetry or usage collection is transmitted or collected, and no background network calls
+exist. Errors go to stderr (or a native dialog when a native window exists); the daemon exits and
+removes its endpoint. There are no log files or metrics endpoints by design.
+
+Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
+
+1. **Gate and build:** `bash scripts/check_gate.sh` ends with `all checks passed`;
+   `cargo build --release` produces `target/release/termina` and `target/release/terminad`.
+2. **Headless control lifecycle** (no TTY needed; lets the CLI auto-start `terminad`):
+
+   ```sh
+   termina session list                       # empty output, exit 0
+   termina session new smoke                  # prints nothing
+   termina session list                       # smoke<TAB>1<TAB>0
+   termina tab new smoke                      # 2<TAB><pane-id>
+   termina pane new smoke                     # <pane-id>
+   termina pane list smoke                    # id<TAB>tab<TAB>focused|unfocused<TAB>pid lines
+   termina pane run smoke -- 'echo hello'
+   termina pane capture smoke --lines 20      # eventually contains hello
+   termina session kill smoke                 # prints nothing; daemon exits
+   ```
+
+3. **TUI:** `termina --tui` (or `termina` on Linux) attaches in a terminal; verify tab bar row,
+   `ctrl+b s` splits right/below per BSP rule, `ctrl+b o` cycles focus, `ctrl+b d` detaches and
+   restores terminal modes/cursor, and attaching again resumes the same tabs and panes.
+4. **Native (Windows):** `termina` opens the minimal Win32 window with standard title bar;
+   `chrome.enabled = false` hides decorations; verify configured colours/font/opacity, drag
+   selection with `ctrl+shift+c`, Kitty image alignment while scrolling, and remote drop/paste
+   upload over `--ssh`.
+5. **Remote SSH:** with a reachable host that has `termina` on `PATH` and the submodule built,
+   `termina --ssh <target> --tui` attaches; `termina --ssh <target> session list` prints remote
+   sessions. A wrong host prints `ssh connection failed: ...`; killing the connection prints
+   `connection lost: ...` and leaves the remote session running.
+
+## Rollback, backups and destructive commands
+
+- **Rollback:** keep the previous release's `termina` and `terminad` binaries; restore both by
+  copying them back. There are no migrations or persisted session formats; a daemon restart loses
+  all sessions, tabs, layouts, scrollback and processes (no resurrect). Remote uploaded files are
+  the only side effect and remain on the remote host; delete them there if needed. A code-level
+  rollback is a git revert of the workspace commits.
+- **Backups:** none needed for termina state; no data files or databases exist. Config is
+  read-only to termina and can be backed up like any user file.
+- **Destructive commands:** `cargo clean` deletes `target/` only. Credentials are never stored.
+  Upload temp files use `.termina-upload-<random>` inside `upload.remote_dir` and are removed on
+  failure/abort and after the final file is placed; a crash can leave a temp behind, which is safe
+  to delete manually. `termina session kill` and closing panes terminate pane processes/process
+  groups where supported; descendants that daemonized into a new session/process group may
+  survive. Killing the daemon ends every session it holds.
