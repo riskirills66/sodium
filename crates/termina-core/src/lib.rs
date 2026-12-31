@@ -1,5 +1,6 @@
 pub mod compositor;
 pub mod config;
+pub mod keymap;
 pub mod layout;
 pub mod pty;
 pub mod session;

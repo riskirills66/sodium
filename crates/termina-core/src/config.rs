@@ -435,6 +435,8 @@ impl Config {
             return Err(ConfigError::new(format!("unknown key '{key}'")));
         }
 
+        crate::keymap::validate_keys(&config.keys)
+            .map_err(|error| ConfigError::new(error.to_string()))?;
         Ok(config)
     }
 }

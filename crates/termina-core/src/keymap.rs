@@ -1,0 +1,866 @@
+//! Chord grammar, default keybindings and the client keymap state machine (R30, R41–R46, R59).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use termina_proto::{Command, KeyCode, Mods};
+
+use crate::config::{DEFAULT_LEADER, KeysConfig};
+
+pub const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+pub const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeymapError {
+    message: String,
+}
+
+impl KeymapError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for KeymapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for KeymapError {}
+
+/// One parsed chord: modifier bits plus a single key token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyChord {
+    pub mods: Mods,
+    pub key: KeyCode,
+}
+
+/// A configured binding before resolution against the leader chord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    Direct(KeyChord),
+    Leader(KeyCode),
+}
+
+/// Client-side key actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Action {
+    NewTab,
+    NewPane,
+    NextTab,
+    PrevTab,
+    SelectTab(u8),
+    CloseTab,
+    NextPane,
+    ClosePane,
+    Detach,
+}
+
+impl Action {
+    pub fn name(self) -> String {
+        match self {
+            Action::NewTab => "new-tab".to_string(),
+            Action::NewPane => "new-pane".to_string(),
+            Action::NextTab => "next-tab".to_string(),
+            Action::PrevTab => "prev-tab".to_string(),
+            Action::SelectTab(index) => format!("select-tab-{index}"),
+            Action::CloseTab => "close-tab".to_string(),
+            Action::NextPane => "next-pane".to_string(),
+            Action::ClosePane => "close-pane".to_string(),
+            Action::Detach => "detach".to_string(),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Action> {
+        match name {
+            "new-tab" => Some(Action::NewTab),
+            "new-pane" => Some(Action::NewPane),
+            "next-tab" => Some(Action::NextTab),
+            "prev-tab" => Some(Action::PrevTab),
+            "close-tab" => Some(Action::CloseTab),
+            "next-pane" => Some(Action::NextPane),
+            "close-pane" => Some(Action::ClosePane),
+            "detach" => Some(Action::Detach),
+            _ => {
+                let suffix = name.strip_prefix("select-tab-")?;
+                if suffix.len() == 1 {
+                    let digit = suffix.as_bytes()[0];
+                    if (b'1'..=b'9').contains(&digit) {
+                        return Some(Action::SelectTab(digit - b'0'));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Protocol command for this action. Next/previous tab have no wire command.
+    pub fn to_command(self) -> Option<Command> {
+        match self {
+            Action::NewTab => Some(Command::NewTab),
+            Action::NewPane => Some(Command::NewPane),
+            Action::NextTab | Action::PrevTab => None,
+            Action::SelectTab(index) => Some(Command::SelectTab(u16::from(index))),
+            Action::CloseTab => Some(Command::CloseTab),
+            Action::NextPane => Some(Command::NextPane),
+            Action::ClosePane => Some(Command::ClosePane),
+            Action::Detach => Some(Command::Detach),
+        }
+    }
+}
+
+/// Resolved keymap with direct chords and leader-second-key lookups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    leader: KeyChord,
+    direct: BTreeMap<u32, Action>,
+    leader_keys: BTreeMap<u32, Action>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::from_config(&KeysConfig {
+            leader: DEFAULT_LEADER.to_string(),
+            bind: BTreeMap::new(),
+        })
+        .expect("default keymap must be valid")
+    }
+}
+
+impl Keymap {
+    /// Build and validate an effective keymap from raw config values.
+    pub fn from_config(keys: &KeysConfig) -> Result<Keymap, KeymapError> {
+        let leader = parse_direct_chord(&keys.leader).map_err(|error| {
+            KeymapError::new(format!("invalid leader '{}': {error}", keys.leader))
+        })?;
+
+        let mut specs: BTreeMap<Action, Binding> = default_specs();
+        for (name, raw) in &keys.bind {
+            let action = Action::from_name(name)
+                .ok_or_else(|| KeymapError::new(format!("unknown action '{name}'")))?;
+            let binding = parse_binding(name, raw)?;
+            specs.insert(action, binding);
+        }
+
+        let mut direct: BTreeMap<u32, Action> = BTreeMap::new();
+        let mut leader_keys: BTreeMap<u32, Action> = BTreeMap::new();
+        for (action, binding) in specs {
+            match binding {
+                Binding::Direct(chord) => {
+                    if chord == leader {
+                        return Err(KeymapError::new(format!(
+                            "action '{}' direct chord conflicts with the leader chord",
+                            action.name()
+                        )));
+                    }
+                    let code = chord_code(chord);
+                    if let Some(existing) = direct.insert(code, action) {
+                        return Err(KeymapError::new(format!(
+                            "duplicate direct chord for actions '{}' and '{}'",
+                            existing.name(),
+                            action.name()
+                        )));
+                    }
+                }
+                Binding::Leader(key) => {
+                    let code = key_code(key);
+                    if let Some(existing) = leader_keys.insert(code, action) {
+                        return Err(KeymapError::new(format!(
+                            "duplicate leader sequence for actions '{}' and '{}'",
+                            existing.name(),
+                            action.name()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(Keymap {
+            leader,
+            direct,
+            leader_keys,
+        })
+    }
+
+    pub fn leader(&self) -> KeyChord {
+        self.leader
+    }
+
+    pub fn direct_action(&self, chord: KeyChord) -> Option<Action> {
+        self.direct.get(&chord_code(chord)).copied()
+    }
+
+    pub fn leader_action(&self, key: KeyCode) -> Option<Action> {
+        self.leader_keys.get(&key_code(key)).copied()
+    }
+}
+
+/// Validate config key tables without keeping the keymap (wired into config load).
+pub fn validate_keys(keys: &KeysConfig) -> Result<(), KeymapError> {
+    Keymap::from_config(keys).map(|_| ())
+}
+
+fn default_specs() -> BTreeMap<Action, Binding> {
+    let leader_binding = |byte: u8| Binding::Leader(KeyCode::Char(byte));
+    let mut specs = BTreeMap::new();
+    specs.insert(Action::NewTab, leader_binding(b'c'));
+    specs.insert(Action::NewPane, leader_binding(b's'));
+    specs.insert(Action::NextTab, leader_binding(b'n'));
+    specs.insert(Action::PrevTab, leader_binding(b'p'));
+    for index in 1u8..=9 {
+        specs.insert(Action::SelectTab(index), leader_binding(b'0' + index));
+    }
+    specs.insert(Action::CloseTab, leader_binding(b'x'));
+    specs.insert(Action::NextPane, leader_binding(b'o'));
+    specs.insert(Action::ClosePane, leader_binding(b'k'));
+    specs.insert(Action::Detach, leader_binding(b'd'));
+    specs
+}
+
+fn parse_binding(action: &str, raw: &str) -> Result<Binding, KeymapError> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens
+        .first()
+        .map(|token| token.eq_ignore_ascii_case("leader"))
+        .unwrap_or(false)
+    {
+        if tokens.len() != 2 {
+            return Err(KeymapError::new(format!(
+                "action '{action}' leader binding '{raw}' must be 'leader <key>'"
+            )));
+        }
+        let key = parse_plain_key(tokens[1]).map_err(|_| {
+            KeymapError::new(format!(
+                "action '{action}' leader binding '{raw}' must use one plain key token"
+            ))
+        })?;
+        Ok(Binding::Leader(key))
+    } else {
+        let chord = parse_direct_chord(raw)?;
+        Ok(Binding::Direct(chord))
+    }
+}
+
+/// Parse a general chord allowing plain keys and `ctrl`/`alt`/`shift` modifiers (R59).
+pub fn parse_pane_key(spec: &str) -> Result<KeyChord, KeymapError> {
+    parse_key(spec)
+}
+
+/// Parse a direct config chord, rejecting bare printable and plain key chords.
+pub fn parse_direct_chord(spec: &str) -> Result<KeyChord, KeymapError> {
+    let chord = parse_key(spec)?;
+    let has_direct_modifier = chord.mods.contains(Mods::CTRL) || chord.mods.contains(Mods::ALT);
+    let is_function_key = matches!(chord.key, KeyCode::F(_));
+    if !has_direct_modifier && !is_function_key {
+        return Err(KeymapError::new(format!(
+            "direct chord '{spec}' must include ctrl or alt or be a function key"
+        )));
+    }
+    Ok(chord)
+}
+
+/// Parse one plain key token with no modifiers (leader second key).
+pub fn parse_plain_key(spec: &str) -> Result<KeyCode, KeymapError> {
+    if spec.contains('+') || spec.chars().any(char::is_whitespace) {
+        return Err(KeymapError::new(format!(
+            "plain key '{spec}' must not contain modifiers"
+        )));
+    }
+    parse_key_token(spec)
+}
+
+fn parse_key(spec: &str) -> Result<KeyChord, KeymapError> {
+    if spec.is_empty() {
+        return Err(KeymapError::new("malformed chord ''"));
+    }
+    let parts: Vec<&str> = spec.split('+').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err(KeymapError::new(format!("malformed chord '{spec}'")));
+    }
+    let key_token = parts[parts.len() - 1];
+    let key = parse_key_token(key_token)
+        .map_err(|error| KeymapError::new(format!("{error} in chord '{spec}'")))?;
+    let mut bits = 0u8;
+    for modifier in &parts[..parts.len() - 1] {
+        let lower = modifier.to_ascii_lowercase();
+        let bit = match lower.as_str() {
+            "ctrl" => Mods::CTRL.bits(),
+            "alt" => Mods::ALT.bits(),
+            "shift" => Mods::SHIFT.bits(),
+            other => {
+                return Err(KeymapError::new(format!(
+                    "unknown modifier '{other}' in chord '{spec}'"
+                )));
+            }
+        };
+        if bits & bit != 0 {
+            return Err(KeymapError::new(format!(
+                "duplicate modifier '{lower}' in chord '{spec}'"
+            )));
+        }
+        bits |= bit;
+    }
+    Ok(KeyChord {
+        mods: Mods(bits),
+        key,
+    })
+}
+
+fn parse_key_token(token: &str) -> Result<KeyCode, KeymapError> {
+    let lower = token.to_ascii_lowercase();
+    if lower.len() == 1 {
+        let byte = lower.as_bytes()[0];
+        if byte.is_ascii_alphanumeric() {
+            return Ok(KeyCode::Char(byte));
+        }
+        return Err(KeymapError::new(format!("invalid key '{token}'")));
+    }
+    let key = match lower.as_str() {
+        "enter" => KeyCode::Enter,
+        "tab" => KeyCode::Tab,
+        "backspace" => KeyCode::Backspace,
+        "escape" => KeyCode::Escape,
+        "space" => KeyCode::Space,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" => KeyCode::PageUp,
+        "pagedown" => KeyCode::PageDown,
+        "insert" => KeyCode::Insert,
+        "delete" => KeyCode::Delete,
+        _ => {
+            if let Some(number) = lower.strip_prefix('f')
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && let Ok(value) = number.parse::<u8>()
+                && (1..=12).contains(&value)
+            {
+                return Ok(KeyCode::F(value));
+            }
+            return Err(KeymapError::new(format!("unknown key '{token}'")));
+        }
+    };
+    Ok(key)
+}
+
+fn key_code(key: KeyCode) -> u32 {
+    match key {
+        KeyCode::Char(byte) => u32::from(byte),
+        KeyCode::Enter => 256,
+        KeyCode::Tab => 257,
+        KeyCode::Backspace => 258,
+        KeyCode::Escape => 259,
+        KeyCode::Space => 260,
+        KeyCode::Up => 261,
+        KeyCode::Down => 262,
+        KeyCode::Left => 263,
+        KeyCode::Right => 264,
+        KeyCode::Home => 265,
+        KeyCode::End => 266,
+        KeyCode::PageUp => 267,
+        KeyCode::PageDown => 268,
+        KeyCode::Insert => 269,
+        KeyCode::Delete => 270,
+        KeyCode::F(number) => 300 + u32::from(number),
+    }
+}
+
+fn chord_code(chord: KeyChord) -> u32 {
+    (u32::from(chord.mods.bits()) << 20) | key_code(chord.key)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapperState {
+    #[default]
+    Normal,
+    Leader,
+}
+
+/// Result of feeding one chord to the client keymap state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// An action with a protocol command.
+    Command(Command),
+    /// An action without a protocol command (next/previous tab).
+    Action(Action),
+    /// Literal input forwarded to the terminal, including a doubled leader.
+    Literal(KeyChord),
+    /// Input consumed with no effect.
+    Discard,
+    /// Leader chord consumed; waiting for the next chord.
+    Waiting,
+}
+
+/// Client-side Normal/Leader state machine (R41–R46).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyMapper {
+    state: MapperState,
+}
+
+impl KeyMapper {
+    pub fn new() -> Self {
+        Self {
+            state: MapperState::Normal,
+        }
+    }
+
+    pub fn state(&self) -> MapperState {
+        self.state
+    }
+
+    pub fn reset(&mut self) {
+        self.state = MapperState::Normal;
+    }
+
+    pub fn feed(&mut self, keymap: &Keymap, chord: KeyChord) -> KeyOutcome {
+        match self.state {
+            MapperState::Normal => {
+                if chord == keymap.leader() {
+                    self.state = MapperState::Leader;
+                    KeyOutcome::Waiting
+                } else if let Some(action) = keymap.direct_action(chord) {
+                    outcome_for(action)
+                } else {
+                    KeyOutcome::Literal(chord)
+                }
+            }
+            MapperState::Leader => {
+                self.state = MapperState::Normal;
+                if chord == keymap.leader() {
+                    KeyOutcome::Literal(chord)
+                } else if chord.mods == Mods::default() {
+                    match keymap.leader_action(chord.key) {
+                        Some(action) => outcome_for(action),
+                        None => KeyOutcome::Discard,
+                    }
+                } else {
+                    KeyOutcome::Discard
+                }
+            }
+        }
+    }
+}
+
+fn outcome_for(action: Action) -> KeyOutcome {
+    match action.to_command() {
+        Some(command) => KeyOutcome::Command(command),
+        None => KeyOutcome::Action(action),
+    }
+}
+
+/// Encode pasted content as literal input bypassing the keymap (bracketed paste when enabled).
+pub fn bypass_paste(content: &[u8], bracketed_paste: bool) -> Vec<u8> {
+    if !bracketed_paste {
+        return content.to_vec();
+    }
+    let mut out =
+        Vec::with_capacity(BRACKETED_PASTE_START.len() + content.len() + BRACKETED_PASTE_END.len());
+    out.extend_from_slice(BRACKETED_PASTE_START);
+    out.extend_from_slice(content);
+    out.extend_from_slice(BRACKETED_PASTE_END);
+    out
+}
+
+/// Whether a raw input stream begins with a bracketed-paste marker that bypasses the keymap.
+pub fn is_bracketed_paste(bytes: &[u8]) -> bool {
+    bytes.starts_with(BRACKETED_PASTE_START)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn keys(leader: &str, bind: &[(&str, &str)]) -> KeysConfig {
+        KeysConfig {
+            leader: leader.to_string(),
+            bind: bind
+                .iter()
+                .map(|(action, spec)| (action.to_string(), spec.to_string()))
+                .collect(),
+        }
+    }
+
+    fn chord(spec: &str) -> KeyChord {
+        parse_key(spec).expect("valid test chord")
+    }
+
+    fn keymap_default() -> Keymap {
+        Keymap::default()
+    }
+
+    #[test]
+    fn keymap_defaults_cover_every_binding_including_pane_actions() {
+        let map = keymap_default();
+        assert_eq!(map.leader(), chord("ctrl+b"));
+        assert_eq!(map.leader_action(KeyCode::Char(b'c')), Some(Action::NewTab));
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b's')),
+            Some(Action::NewPane)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'n')),
+            Some(Action::NextTab)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'p')),
+            Some(Action::PrevTab)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'x')),
+            Some(Action::CloseTab)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'o')),
+            Some(Action::NextPane)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'k')),
+            Some(Action::ClosePane)
+        );
+        assert_eq!(map.leader_action(KeyCode::Char(b'd')), Some(Action::Detach));
+        for digit in 1u8..=9 {
+            let key = KeyCode::Char(b'0' + digit);
+            assert_eq!(map.leader_action(key), Some(Action::SelectTab(digit)));
+        }
+        assert_eq!(map.leader_action(KeyCode::Char(b'q')), None);
+        assert_eq!(map.direct_action(chord("ctrl+b")), None);
+        assert_eq!(Action::NewTab.to_command(), Some(Command::NewTab));
+        assert_eq!(Action::NewPane.to_command(), Some(Command::NewPane));
+        assert_eq!(
+            Action::SelectTab(3).to_command(),
+            Some(Command::SelectTab(3))
+        );
+        assert_eq!(Action::CloseTab.to_command(), Some(Command::CloseTab));
+        assert_eq!(Action::NextPane.to_command(), Some(Command::NextPane));
+        assert_eq!(Action::ClosePane.to_command(), Some(Command::ClosePane));
+        assert_eq!(Action::Detach.to_command(), Some(Command::Detach));
+        assert_eq!(Action::NextTab.to_command(), None);
+        assert_eq!(Action::PrevTab.to_command(), None);
+    }
+
+    #[test]
+    fn keymap_state_machine_runs_default_leader_bindings() {
+        let map = keymap_default();
+        let leader = chord("ctrl+b");
+        let mut mapper = KeyMapper::new();
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Waiting);
+        assert_eq!(mapper.state(), MapperState::Leader);
+        assert_eq!(
+            mapper.feed(&map, chord("c")),
+            KeyOutcome::Command(Command::NewTab)
+        );
+        assert_eq!(mapper.state(), MapperState::Normal);
+        mapper.feed(&map, leader);
+        assert_eq!(
+            mapper.feed(&map, chord("s")),
+            KeyOutcome::Command(Command::NewPane)
+        );
+        mapper.feed(&map, leader);
+        assert_eq!(
+            mapper.feed(&map, chord("o")),
+            KeyOutcome::Command(Command::NextPane)
+        );
+        mapper.feed(&map, leader);
+        assert_eq!(
+            mapper.feed(&map, chord("k")),
+            KeyOutcome::Command(Command::ClosePane)
+        );
+        mapper.feed(&map, leader);
+        assert_eq!(
+            mapper.feed(&map, chord("x")),
+            KeyOutcome::Command(Command::CloseTab)
+        );
+        mapper.feed(&map, leader);
+        assert_eq!(
+            mapper.feed(&map, chord("d")),
+            KeyOutcome::Command(Command::Detach)
+        );
+        for digit in 1u8..=9 {
+            mapper.feed(&map, leader);
+            let spec = format!("{digit}");
+            assert_eq!(
+                mapper.feed(&map, chord(&spec)),
+                KeyOutcome::Command(Command::SelectTab(u16::from(digit)))
+            );
+        }
+        mapper.feed(&map, leader);
+        assert_eq!(
+            mapper.feed(&map, chord("n")),
+            KeyOutcome::Action(Action::NextTab)
+        );
+        mapper.feed(&map, leader);
+        assert_eq!(
+            mapper.feed(&map, chord("p")),
+            KeyOutcome::Action(Action::PrevTab)
+        );
+    }
+
+    #[test]
+    fn keymap_direct_override_leader_override_and_conflicts() {
+        let cfg = keys(
+            "ctrl+a",
+            &[
+                ("new-tab", "ctrl+t"),
+                ("new-pane", "alt+n"),
+                ("detach", "f6"),
+                ("select-tab-5", "shift+f5"),
+            ],
+        );
+        let map = Keymap::from_config(&cfg).expect("valid override keymap");
+        assert_eq!(map.leader(), chord("ctrl+a"));
+        assert_eq!(map.direct_action(chord("ctrl+t")), Some(Action::NewTab));
+        assert_eq!(map.direct_action(chord("alt+n")), Some(Action::NewPane));
+        assert_eq!(map.direct_action(chord("f6")), Some(Action::Detach));
+        assert_eq!(
+            map.direct_action(chord("shift+f5")),
+            Some(Action::SelectTab(5))
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'n')),
+            Some(Action::NextTab)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'x')),
+            Some(Action::CloseTab)
+        );
+        assert_eq!(map.leader_action(KeyCode::Char(b'c')), None);
+        assert_eq!(map.leader_action(KeyCode::Char(b's')), None);
+        assert_eq!(map.direct_action(chord("ctrl+b")), None);
+
+        let overridden = Keymap::from_config(&keys(
+            "ctrl+b",
+            &[("new-tab", "ctrl+t"), ("new-pane", "alt+p")],
+        ))
+        .expect("direct overrides");
+        assert_eq!(overridden.leader_action(KeyCode::Char(b'c')), None);
+        assert_eq!(overridden.leader_action(KeyCode::Char(b's')), None);
+        assert_eq!(
+            overridden.leader_action(KeyCode::Char(b'o')),
+            Some(Action::NextPane)
+        );
+
+        assert!(
+            Keymap::from_config(&keys(
+                "ctrl+b",
+                &[("new-tab", "leader c"), ("new-pane", "leader c")]
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn keymap_state_machine_double_leader_unbound_and_passthrough() {
+        let map = keymap_default();
+        let leader = chord("ctrl+b");
+        let mut mapper = KeyMapper::new();
+        mapper.feed(&map, leader);
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Literal(leader));
+        assert_eq!(mapper.state(), MapperState::Normal);
+
+        mapper.feed(&map, leader);
+        assert_eq!(mapper.feed(&map, chord("z")), KeyOutcome::Discard);
+        assert_eq!(mapper.state(), MapperState::Normal);
+        assert_eq!(
+            mapper.feed(&map, chord("z")),
+            KeyOutcome::Literal(chord("z"))
+        );
+
+        assert_eq!(
+            mapper.feed(&map, chord("a")),
+            KeyOutcome::Literal(chord("a"))
+        );
+        assert_eq!(
+            mapper.feed(&map, chord("ctrl+q")),
+            KeyOutcome::Literal(chord("ctrl+q"))
+        );
+        assert_eq!(
+            mapper.feed(&map, chord("shift+a")),
+            KeyOutcome::Literal(chord("shift+a"))
+        );
+        assert_eq!(
+            mapper.feed(&map, chord("enter")),
+            KeyOutcome::Literal(chord("enter"))
+        );
+
+        mapper.feed(&map, leader);
+        assert_eq!(mapper.feed(&map, chord("ctrl+c")), KeyOutcome::Discard);
+        assert_eq!(mapper.state(), MapperState::Normal);
+
+        let direct = Keymap::from_config(&keys(
+            "ctrl+b",
+            &[("new-pane", "ctrl+alt+p"), ("close-pane", "alt+k")],
+        ))
+        .unwrap();
+        let mut mapper = KeyMapper::new();
+        assert_eq!(
+            mapper.feed(&direct, chord("ctrl+alt+p")),
+            KeyOutcome::Command(Command::NewPane)
+        );
+        assert_eq!(
+            mapper.feed(&direct, chord("alt+k")),
+            KeyOutcome::Command(Command::ClosePane)
+        );
+    }
+
+    #[test]
+    fn keymap_parses_pane_keys_and_chords() {
+        assert_eq!(
+            parse_pane_key("enter").unwrap(),
+            KeyChord {
+                mods: Mods::default(),
+                key: KeyCode::Enter
+            }
+        );
+        assert_eq!(parse_pane_key("up").unwrap().key, KeyCode::Up);
+        assert_eq!(parse_pane_key("c").unwrap().key, KeyCode::Char(b'c'));
+        assert_eq!(parse_pane_key("C").unwrap().key, KeyCode::Char(b'c'));
+        assert_eq!(parse_pane_key("7").unwrap().key, KeyCode::Char(b'7'));
+        assert_eq!(
+            parse_pane_key("ctrl+c").unwrap(),
+            KeyChord {
+                mods: Mods::CTRL,
+                key: KeyCode::Char(b'c')
+            }
+        );
+        assert_eq!(
+            parse_pane_key("alt+shift+tab").unwrap(),
+            KeyChord {
+                mods: Mods::ALT.union(Mods::SHIFT),
+                key: KeyCode::Tab
+            }
+        );
+        assert_eq!(parse_pane_key("shift+up").unwrap().mods, Mods::SHIFT);
+        assert_eq!(parse_pane_key("f12").unwrap().key, KeyCode::F(12));
+        assert_eq!(parse_pane_key("space").unwrap().key, KeyCode::Space);
+
+        for bad in [
+            "", "super+c", "ctrl+.", "ctrl++a", "ctrl+", "+a", "ctrl+a+b", "f13", "f0", "meta+x",
+            "return", "ctrl+c+c", "leader c", "a b",
+        ] {
+            assert!(parse_pane_key(bad).is_err(), "{bad:?} should fail");
+        }
+        assert!(parse_direct_chord("a").is_err());
+        assert!(parse_direct_chord("1").is_err());
+        assert!(parse_direct_chord("shift+a").is_err());
+        assert!(parse_direct_chord("shift+enter").is_err());
+        assert!(parse_direct_chord("enter").is_err());
+        assert!(parse_direct_chord("ctrl+a").is_ok());
+        assert!(parse_direct_chord("alt+enter").is_ok());
+        assert!(parse_direct_chord("f1").is_ok());
+        assert!(parse_direct_chord("shift+f1").is_ok());
+    }
+
+    #[test]
+    fn keymap_bracketed_paste_bypasses_keymap() {
+        let content = b"ctrl+b then a\x1b[200~";
+        assert_eq!(bypass_paste(content, false), content.to_vec());
+        let wrapped = bypass_paste(content, true);
+        assert_eq!(
+            wrapped,
+            [
+                BRACKETED_PASTE_START,
+                content.as_slice(),
+                BRACKETED_PASTE_END
+            ]
+            .concat()
+        );
+        assert!(is_bracketed_paste(&wrapped));
+        assert!(!is_bracketed_paste(content));
+        let leader = chord("ctrl+b");
+        let map = keymap_default();
+        let mut mapper = KeyMapper::new();
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Waiting);
+        let pasted = bypass_paste(b"\x01", true);
+        assert!(pasted.starts_with(BRACKETED_PASTE_START));
+        assert_eq!(mapper.state(), MapperState::Leader);
+        mapper.reset();
+        assert_eq!(mapper.state(), MapperState::Normal);
+    }
+
+    type InvalidCase = (
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        &'static str,
+    );
+
+    #[test]
+    fn keymap_config_rejects_invalid_bindings() {
+        let invalid_cases: [InvalidCase; 16] = [
+            ("ctrl+b", vec![("bogus", "leader c")], "unknown action"),
+            ("ctrl+b", vec![("new-tab", "ctrl+")], "malformed chord"),
+            ("ctrl+b", vec![("new-tab", "a")], "direct chord"),
+            ("ctrl+b", vec![("new-tab", "1")], "direct chord"),
+            ("ctrl+b", vec![("new-tab", "shift+a")], "direct chord"),
+            ("ctrl+b", vec![("new-tab", "super+x")], "unknown modifier"),
+            ("ctrl+b", vec![("new-tab", "ctrl+.")], "invalid key"),
+            (
+                "ctrl+b",
+                vec![("new-tab", "ctrl+space+x")],
+                "unknown modifier",
+            ),
+            ("ctrl+b", vec![("new-tab", "leader")], "leader binding"),
+            ("ctrl+b", vec![("new-tab", "leader ctrl+c")], "plain key"),
+            (
+                "ctrl+b",
+                vec![("new-tab", "leader c extra")],
+                "leader binding",
+            ),
+            (
+                "ctrl+b",
+                vec![("new-tab", "ctrl+t"), ("new-pane", "ctrl+t")],
+                "duplicate direct",
+            ),
+            (
+                "ctrl+b",
+                vec![("new-tab", "leader c"), ("new-pane", "leader c")],
+                "duplicate leader",
+            ),
+            ("ctrl+b", vec![("new-tab", "ctrl+b")], "leader chord"),
+            ("super+x", vec![("new-tab", "leader c")], "leader"),
+            ("leader", vec![("new-tab", "leader c")], "leader"),
+        ];
+        for (leader, binds, substring) in invalid_cases {
+            let config_text = format_config(leader, &binds);
+            let error =
+                Config::parse(&config_text).expect_err("config with invalid keybinding must fail");
+            let message = error.to_string();
+            assert!(message.starts_with("config error: "), "message: {message}");
+            assert!(
+                message.contains(substring),
+                "expected '{substring}' in '{message}' for {config_text}"
+            );
+            assert!(Keymap::from_config(&keys(leader, &binds)).is_err());
+        }
+
+        let map = Keymap::from_config(&keys(
+            "ctrl+a",
+            &[
+                ("new-tab", "ctrl+t"),
+                ("new-pane", "alt+n"),
+                ("next-tab", "leader n"),
+                ("prev-tab", "leader p"),
+                ("select-tab-1", "leader 1"),
+                ("close-tab", "leader x"),
+                ("next-pane", "leader o"),
+                ("close-pane", "leader k"),
+                ("detach", "leader q"),
+            ],
+        ))
+        .expect("valid keymap");
+        assert_eq!(map.leader_action(KeyCode::Char(b'q')), Some(Action::Detach));
+    }
+
+    fn format_config(leader: &str, binds: &[(&str, &str)]) -> String {
+        let mut text = format!("[keys]\nleader = \"{leader}\"\n\n[keys.bind]\n");
+        for (action, spec) in binds {
+            text.push_str(&format!("{action} = \"{spec}\"\n"));
+        }
+        text
+    }
+}
