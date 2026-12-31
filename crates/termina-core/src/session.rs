@@ -9,6 +9,7 @@ use termina_ghostty_sys::InitError;
 
 use crate::compositor::{self, ComposeParams, ComposedGrid, PaneSnapshot, content_rect};
 use crate::config::TabsPosition;
+use crate::graphics::GraphicsStore;
 use crate::layout::{LayoutError, Rect, placeholder_pane_id};
 use crate::pty::{PtyError, PtyProcess};
 use crate::shell::{self, ResolvedShell, ShellError};
@@ -262,6 +263,7 @@ pub struct Session {
     cell_h_px: u16,
     tabs_position: TabsPosition,
     factory: PaneFactory,
+    graphics: GraphicsStore,
 }
 
 impl Session {
@@ -300,6 +302,14 @@ impl Session {
 
     pub fn content_rect(&self) -> Rect {
         content_rect(self.grid_cols, self.grid_rows, self.tabs_position)
+    }
+
+    pub fn graphics(&self) -> &GraphicsStore {
+        &self.graphics
+    }
+
+    pub fn graphics_mut(&mut self) -> &mut GraphicsStore {
+        &mut self.graphics
     }
 
     pub fn pane(&self, pane_id: u32) -> Option<&Pane> {
@@ -402,12 +412,23 @@ impl Session {
     pub fn compose(&mut self) -> Result<ComposedGrid, SessionError> {
         let pane_ids = self.tabs[self.active_tab].pane_ids();
         let mut snapshots = Vec::with_capacity(pane_ids.len());
-        for pane_id in pane_ids {
-            let Some(pane) = self.panes.get_mut(&pane_id) else {
+        for pane_id in &pane_ids {
+            let Some(pane) = self.panes.get_mut(pane_id) else {
                 continue;
             };
             let snapshot = pane.terminal.snapshot()?;
-            snapshots.push((pane_id, snapshot));
+            snapshots.push((*pane_id, snapshot));
+        }
+        let area = self.content_rect();
+        let geometry = self.tabs[self.active_tab].geometry(area);
+        let visible: Vec<u32> = geometry.panes.iter().map(|pane| pane.pane_id).collect();
+        self.graphics.set_visible_panes(&visible);
+        for pane_rect in &geometry.panes {
+            if let Some((_, snapshot)) = snapshots.iter().find(|(id, _)| *id == pane_rect.pane_id) {
+                let _ = self
+                    .graphics
+                    .sync_pane(pane_rect.pane_id, pane_rect.rect, snapshot);
+            }
         }
         let refs: Vec<PaneSnapshot<'_>> = snapshots
             .iter()
@@ -511,6 +532,7 @@ impl Session {
         let tab = self.tabs.remove(index0);
         for pane_id in tab.pane_ids() {
             self.panes.remove(&pane_id);
+            let _ = self.graphics.remove_pane(pane_id);
         }
         if self.tabs.is_empty() {
             self.active_tab = 0;
@@ -546,6 +568,7 @@ impl Session {
             .close_pane(pane_id)
             .map_err(SessionError::Layout)?;
         self.panes.remove(&pane_id);
+        let _ = self.graphics.remove_pane(pane_id);
         match remaining {
             Some(focused_pane) => {
                 if tab_index == self.active_tab {
@@ -692,6 +715,7 @@ impl SessionManager {
             cell_h_px: 0,
             tabs_position: TabsPosition::Top,
             factory: self.factory.clone(),
+            graphics: GraphicsStore::default(),
         };
         self.sessions.insert(name.to_string(), session);
         Ok(AttachInfo {
@@ -1231,6 +1255,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn graphics_session_tab_close_cleans_store() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 20, 6).expect("attach");
+        manager
+            .session_mut("work")
+            .unwrap()
+            .resize_px(20, 6, 8, 16)
+            .expect("resize px");
+        manager.new_tab("work").expect("tab 2");
+        {
+            let session = manager.session_mut("work").unwrap();
+            let pane = session.pane_mut(2).expect("pane 2");
+            pane.terminal_mut()
+                .feed(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,q=2;/wAA/w==\x1b\\");
+            let composed = session.compose().expect("compose");
+            assert_eq!(composed.cols, 20);
+            assert_eq!(session.graphics().image_count(), 1);
+            assert_eq!(session.graphics().placements().len(), 1);
+            let placement = &session.graphics().placements()[0];
+            assert_eq!(placement.pane_id, 2);
+            assert_eq!(placement.image_id, 7);
+            assert_eq!(placement.row, 1);
+            assert_eq!(placement.col, 0);
+            assert_eq!(placement.clip, crate::layout::Rect::new(0, 1, 1, 1));
+        }
+        manager.close_tab("work", 2).expect("close tab 2");
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.graphics().image_count(), 0);
+        assert!(session.graphics().placements().is_empty());
+        manager.close_session("work").expect("close");
+    }
+
+    #[tokio::test]
     async fn layout_tab_cap_rejects_without_state_change() {
         let factory = PaneFactory::new(None);
         let mut session = Session {
@@ -1245,6 +1302,7 @@ mod tests {
             cell_h_px: 0,
             tabs_position: TabsPosition::Top,
             factory,
+            graphics: GraphicsStore::default(),
         };
         let error = session.new_tab().unwrap_err();
         assert_eq!(error, SessionError::Limit(MAX_TABS));
