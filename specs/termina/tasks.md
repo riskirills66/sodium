@@ -156,3 +156,14 @@ merge it before starting the next; every phase starts from the previous merged t
 - Every Phase 1 `Verify:` was re-run on the merged tree: `termina-core config` 22 passed, `termina-proto` 10 passed, `termina-ghostty-sys` 10 passed (real pinned libghostty, Zig 0.17.0), `termina-core layout` 25 passed, `termina-core keymap` 7 passed, `termina-core graphics` 9 passed, `termina-core upload` 9 passed, `termina-core` 86 passed.
 - `bash scripts/check_gate.sh` → `all checks passed` (run after the final edit).
 - Skipped: none. Manual smoke beyond unit/integration tests is deferred to the clients/docs phases.
+
+### Phase 2 — 2027-01-01
+
+| Lane | Tasks | Commits |
+|---|---|---|
+| lane-2 | T1.9 → T1.10 | 1b45992, 30fbc9c |
+
+- Phase 2 merged from `advisor/lane-2` on base `3272d36`, no conflicts.
+- Every Phase 2 `Verify:` was re-run on the merged tree: `termina-core control` 9 passed, `termina-core terminal` 4 passed, `termina-core server` 12 passed, `termina-core` 106 passed; clippy `-D warnings` and `cargo fmt -- --check` clean.
+- Skipped: real non-owner Windows named-pipe open denial (no second OS user in this environment; DACL construction and owner connect/bind are tested); real SSH transport (covered by the stdio-bridge harness).
+- `bash scripts/check_gate.sh` → `all checks passed` (run after the final edit).
