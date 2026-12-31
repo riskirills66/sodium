@@ -1,14 +1,45 @@
 //! Per-pane terminal state backed by libghostty.
 
+use std::fmt;
 pub use termina_ghostty_sys::{
     Color, CursorShape, Snapshot, SnapshotCell, SnapshotCursor, SnapshotImage, SnapshotPlacement,
 };
+
 use termina_ghostty_sys::{InitError, Terminal};
+use termina_proto::{KeyCode, Mods};
+
+/// A pane capture failed because the terminal snapshot failed or the line limit was invalid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureError {
+    Terminal(String),
+    InvalidLines,
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CaptureError::Terminal(detail) => f.write_str(detail),
+            CaptureError::InvalidLines => f.write_str("capture lines must be between 1 and 10000"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+impl From<InitError> for CaptureError {
+    fn from(error: InitError) -> Self {
+        CaptureError::Terminal(error.to_string())
+    }
+}
 
 /// One pane's libghostty terminal state.
 pub struct TerminalState {
     inner: Terminal,
 }
+
+// SAFETY: a TerminalState is only ever accessed through `&mut self`, serialized by the
+// session mutex; the libghostty handle and response sink are heap-owned with no thread affinity.
+unsafe impl Send for TerminalState {}
 
 impl TerminalState {
     pub fn new(cols: u16, rows: u16) -> Result<Self, InitError> {
@@ -68,11 +99,290 @@ impl TerminalState {
     pub fn scroll_to_bottom(&mut self) {
         self.inner.scroll_to_bottom();
     }
+
+    /// Capture the pane's visible viewport or the last `lines` output lines including
+    /// scrollback, without changing the current scroll offset (R60, R79).
+    pub fn capture_text(&mut self, lines: Option<u32>) -> Result<String, CaptureError> {
+        if let Some(count) = lines
+            && !(1..=crate::control::MAX_CAPTURE_LINES).contains(&count)
+        {
+            return Err(CaptureError::InvalidLines);
+        }
+        let original = self.inner.snapshot()?;
+        let Some(want) = lines else {
+            return Ok(format_capture(snapshot_lines(&original)));
+        };
+        let want = want as usize;
+        let original_offset = original.scrollbar_offset;
+        let scrollback = original.scrollback_rows;
+        self.inner.scroll_to_bottom();
+        let bottom = self.inner.snapshot()?;
+        let mut collected: Vec<String> = Vec::new();
+        let row_count = bottom.rows as usize;
+        let mut skip_leading_blanks = true;
+        collect_capture_rows(
+            &bottom,
+            row_count,
+            want,
+            &mut skip_leading_blanks,
+            &mut collected,
+        );
+        let mut offset = bottom.scrollbar_offset;
+        while collected.len() < want && offset > 0 {
+            let step = row_count.min(offset);
+            self.inner.scroll_viewport(step as i32);
+            let snapshot = self.inner.snapshot()?;
+            let next_offset = snapshot.scrollbar_offset;
+            let newly = offset.saturating_sub(next_offset);
+            if newly == 0 {
+                break;
+            }
+            collect_capture_rows(
+                &snapshot,
+                newly,
+                want,
+                &mut skip_leading_blanks,
+                &mut collected,
+            );
+            offset = next_offset;
+        }
+        collected.reverse();
+        self.inner.scroll_to_bottom();
+        if original_offset < scrollback {
+            self.inner
+                .scroll_viewport((scrollback - original_offset) as i32);
+        }
+        Ok(format_capture(collected))
+    }
+}
+
+/// Encode one key chord using the terminal's active cursor-key mode (R59).
+pub fn encode_key(mods: Mods, key: KeyCode, application_cursor_keys: bool) -> Vec<u8> {
+    let ctrl = mods.contains(Mods::CTRL);
+    let alt = mods.contains(Mods::ALT);
+    let shift = mods.contains(Mods::SHIFT);
+    match key {
+        KeyCode::Char(byte) => {
+            let mut value = byte;
+            if shift && value.is_ascii_lowercase() {
+                value = value.to_ascii_uppercase();
+            }
+            let encoded = if ctrl { control_byte(value) } else { value };
+            if alt {
+                vec![0x1b, encoded]
+            } else {
+                vec![encoded]
+            }
+        }
+        KeyCode::Space => {
+            let encoded = if ctrl { 0 } else { b' ' };
+            if alt {
+                vec![0x1b, encoded]
+            } else {
+                vec![encoded]
+            }
+        }
+        KeyCode::Enter => prefixed(b'\r', alt),
+        KeyCode::Tab => {
+            if shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                prefixed(b'\t', alt)
+            }
+        }
+        KeyCode::Backspace => prefixed(if ctrl { 0x08 } else { 0x7f }, alt),
+        KeyCode::Escape => prefixed(0x1b, alt),
+        KeyCode::Up => cursor_key(b'A', mods, application_cursor_keys),
+        KeyCode::Down => cursor_key(b'B', mods, application_cursor_keys),
+        KeyCode::Right => cursor_key(b'C', mods, application_cursor_keys),
+        KeyCode::Left => cursor_key(b'D', mods, application_cursor_keys),
+        KeyCode::Home => cursor_key(b'H', mods, application_cursor_keys),
+        KeyCode::End => cursor_key(b'F', mods, application_cursor_keys),
+        KeyCode::Insert => tilde_key(2, mods),
+        KeyCode::Delete => tilde_key(3, mods),
+        KeyCode::PageUp => tilde_key(5, mods),
+        KeyCode::PageDown => tilde_key(6, mods),
+        KeyCode::F(number) => function_key(number, mods),
+    }
+}
+
+fn prefixed(byte: u8, alt: bool) -> Vec<u8> {
+    if alt { vec![0x1b, byte] } else { vec![byte] }
+}
+
+fn modifier_param(mods: Mods) -> u8 {
+    1 + u8::from(mods.contains(Mods::SHIFT))
+        + 2 * u8::from(mods.contains(Mods::ALT))
+        + 4 * u8::from(mods.contains(Mods::CTRL))
+}
+
+fn control_byte(byte: u8) -> u8 {
+    match byte.to_ascii_lowercase() {
+        b'a'..=b'z' => byte.to_ascii_lowercase() - b'a' + 1,
+        b'@' | b' ' => 0,
+        b'[' => 0x1b,
+        b'\\' => 0x1c,
+        b']' => 0x1d,
+        b'^' => 0x1e,
+        b'_' => 0x1f,
+        b'?' => 0x7f,
+        other => other & 0x1f,
+    }
+}
+
+fn cursor_key(final_byte: u8, mods: Mods, application_cursor_keys: bool) -> Vec<u8> {
+    if mods == Mods::default() {
+        let mut bytes = if application_cursor_keys {
+            vec![0x1b, b'O']
+        } else {
+            vec![0x1b, b'[']
+        };
+        bytes.push(final_byte);
+        return bytes;
+    }
+    format!("\x1b[1;{}{}", modifier_param(mods), final_byte as char).into_bytes()
+}
+
+fn tilde_key(code: u8, mods: Mods) -> Vec<u8> {
+    if mods == Mods::default() {
+        format!("\x1b[{code}~").into_bytes()
+    } else {
+        format!("\x1b[{code};{}~", modifier_param(mods)).into_bytes()
+    }
+}
+
+fn function_key(number: u8, mods: Mods) -> Vec<u8> {
+    if (1..=4).contains(&number) {
+        let final_byte = b'P' + (number - 1);
+        if mods == Mods::default() {
+            vec![0x1b, b'O', final_byte]
+        } else {
+            format!("\x1b[1;{}{}", modifier_param(mods), final_byte as char).into_bytes()
+        }
+    } else {
+        let code = match number {
+            5 => 15,
+            6 => 17,
+            7 => 18,
+            8 => 19,
+            9 => 20,
+            10 => 21,
+            11 => 23,
+            12 => 24,
+            _ => return Vec::new(),
+        };
+        if mods == Mods::default() {
+            format!("\x1b[{code}~").into_bytes()
+        } else {
+            format!("\x1b[{code};{}~", modifier_param(mods)).into_bytes()
+        }
+    }
+}
+
+/// Collect rows from the end of a viewport snapshot in reverse order.
+fn collect_capture_rows(
+    snapshot: &Snapshot,
+    row_count: usize,
+    want: usize,
+    skip_leading_blanks: &mut bool,
+    collected: &mut Vec<String>,
+) {
+    let rows = row_count.min(snapshot.rows as usize);
+    for row in (0..rows).rev() {
+        let line = snapshot_line(snapshot, row as u16);
+        if *skip_leading_blanks && line.is_empty() {
+            continue;
+        }
+        *skip_leading_blanks = false;
+        collected.push(line);
+        if collected.len() >= want {
+            return;
+        }
+    }
+}
+
+fn snapshot_line(snapshot: &Snapshot, row: u16) -> String {
+    let mut line = String::new();
+    for col in 0..snapshot.cols {
+        if let Some(cell) = snapshot.cell(row, col)
+            && cell.width != 0
+        {
+            line.push_str(&cell.text);
+        }
+    }
+    line.trim_end().to_string()
+}
+
+fn snapshot_lines(snapshot: &Snapshot) -> Vec<String> {
+    (0..snapshot.rows)
+        .map(|row| snapshot_line(snapshot, row))
+        .collect()
+}
+
+fn format_capture(mut lines: Vec<String>) -> String {
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        let mut text = lines.join("\n");
+        text.push('\n');
+        text
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_capture_handles_scrollback_and_trimming() {
+        let mut state = TerminalState::new(6, 3).expect("terminal");
+        for index in 1..=10 {
+            if index > 1 {
+                state.feed(b"\r\n");
+            }
+            state.feed(format!("{index}").as_bytes());
+        }
+        assert_eq!(state.capture_text(Some(2)).unwrap(), "9\n10\n");
+        assert_eq!(
+            state.capture_text(Some(100)).unwrap(),
+            "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+        );
+        assert_eq!(state.capture_text(None).unwrap(), "8\n9\n10\n");
+        state.feed(b"\r\n   \r\n");
+        assert_eq!(state.capture_text(None).unwrap(), "10\n");
+        assert!(state.capture_text(Some(0)).is_err());
+        assert!(state.capture_text(Some(10001)).is_err());
+    }
+
+    #[test]
+    fn terminal_key_encoding_respects_modes() {
+        assert_eq!(
+            encode_key(Mods::default(), KeyCode::Char(b'a'), false),
+            b"a"
+        );
+        assert_eq!(
+            encode_key(Mods::CTRL, KeyCode::Char(b'c'), false),
+            vec![0x03]
+        );
+        assert_eq!(
+            encode_key(Mods::ALT, KeyCode::Char(b'x'), false),
+            vec![0x1b, b'x']
+        );
+        assert_eq!(encode_key(Mods::SHIFT, KeyCode::Char(b'a'), false), b"A");
+        assert_eq!(encode_key(Mods::default(), KeyCode::Up, false), b"\x1b[A");
+        assert_eq!(encode_key(Mods::default(), KeyCode::Up, true), b"\x1bOA");
+        assert_eq!(encode_key(Mods::CTRL, KeyCode::Up, true), b"\x1b[1;5A");
+        assert_eq!(encode_key(Mods::default(), KeyCode::Enter, false), b"\r");
+        assert_eq!(encode_key(Mods::default(), KeyCode::F1, false), b"\x1bOP");
+        assert_eq!(
+            encode_key(Mods::default(), KeyCode::F12, false),
+            b"\x1b[24~"
+        );
+        assert_eq!(encode_key(Mods::SHIFT, KeyCode::Tab, false), b"\x1b[Z");
+    }
 
     #[test]
     fn terminal_state_feeds_snapshots_and_modes() {

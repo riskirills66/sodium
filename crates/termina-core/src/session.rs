@@ -731,6 +731,34 @@ impl SessionManager {
             });
         }
 
+        let pane_id = self.create_session_storage(name, cols, rows, true)?;
+        Ok(AttachInfo {
+            pane_id,
+            created: true,
+        })
+    }
+
+    /// Create a detached session with one tab and pane running the resolved shell (R50).
+    pub fn new_session(&mut self, name: &str, cols: u16, rows: u16) -> Result<u32, SessionError> {
+        validate_session_name(name)?;
+        if self.sessions.contains_key(name) {
+            return Err(SessionError::Duplicate(name.to_string()));
+        }
+        if cols == 0 || rows == 0 {
+            return Err(SessionError::Backend(
+                "terminal dimensions must be non-zero".to_string(),
+            ));
+        }
+        self.create_session_storage(name, cols, rows, false)
+    }
+
+    fn create_session_storage(
+        &mut self,
+        name: &str,
+        cols: u16,
+        rows: u16,
+        attached: bool,
+    ) -> Result<u32, SessionError> {
         let area = content_rect(cols, rows, TabsPosition::Top);
         let pane_cols = area.width.max(1);
         let pane_rows = area.height.max(1);
@@ -743,7 +771,7 @@ impl SessionManager {
             tabs: vec![Tab::new(pane_id)],
             panes: HashMap::from([(pane_id, pane)]),
             active_tab: 0,
-            attached: true,
+            attached,
             grid_cols: cols,
             grid_rows: rows,
             cell_w_px: 0,
@@ -753,10 +781,7 @@ impl SessionManager {
             graphics: GraphicsStore::default(),
         };
         self.sessions.insert(name.to_string(), session);
-        Ok(AttachInfo {
-            pane_id,
-            created: true,
-        })
+        Ok(pane_id)
     }
 
     /// Release the attached client slot while keeping the session's processes alive (R3).
