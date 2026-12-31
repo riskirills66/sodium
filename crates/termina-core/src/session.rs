@@ -1,13 +1,21 @@
-//! In-memory sessions, attach slots and pane lifecycle (R1–R4, R47, R74).
+//! In-memory sessions, tabs, BSP panes and lifecycle (R1–R9, R35, R47, R65–R69, R74, R82).
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use termina_ghostty_sys::InitError;
 
+use crate::compositor::{self, ComposeParams, ComposedGrid, PaneSnapshot, content_rect};
+use crate::config::TabsPosition;
+use crate::layout::{LayoutError, Rect, placeholder_pane_id};
 use crate::pty::{PtyError, PtyProcess};
 use crate::shell::{self, ResolvedShell, ShellError};
+use crate::tabs::{Tab, check_pane_limit, check_tab_limit};
 use crate::terminal::{Snapshot, TerminalState};
+
+pub use crate::tabs::{MAX_PANES_PER_SESSION, MAX_TABS};
 
 pub const DEFAULT_SESSION: &str = "default";
 pub const MAX_SESSION_NAME_LEN: usize = 64;
@@ -20,6 +28,10 @@ pub enum SessionError {
     NotFound(String),
     Duplicate(String),
     NoShell,
+    Limit(usize),
+    Layout(LayoutError),
+    PaneNotFound { pane: u32, session: String },
+    TabNotFound { index: u16, session: String },
     Backend(String),
 }
 
@@ -31,6 +43,14 @@ impl fmt::Display for SessionError {
             SessionError::NotFound(name) => write!(f, "session '{name}' not found"),
             SessionError::Duplicate(name) => write!(f, "session '{name}' already exists"),
             SessionError::NoShell => f.write_str(shell::NO_USABLE_SHELL),
+            SessionError::Limit(limit) => write!(f, "session limit reached: {limit}"),
+            SessionError::Layout(error) => write!(f, "{error}"),
+            SessionError::PaneNotFound { pane, session } => {
+                write!(f, "pane {pane} not found in session '{session}'")
+            }
+            SessionError::TabNotFound { index, session } => {
+                write!(f, "tab {index} not found in session '{session}'")
+            }
             SessionError::Backend(message) => f.write_str(message),
         }
     }
@@ -53,6 +73,12 @@ impl From<InitError> for SessionError {
 impl From<PtyError> for SessionError {
     fn from(error: PtyError) -> Self {
         SessionError::Backend(error.to_string())
+    }
+}
+
+impl From<LayoutError> for SessionError {
+    fn from(error: LayoutError) -> Self {
+        SessionError::Layout(error)
     }
 }
 
@@ -134,26 +160,108 @@ impl Pane {
     }
 }
 
-pub struct Tab {
-    pane: Pane,
+/// Outcome of closing a pane or tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseOutcome {
+    PaneClosed { focused_pane: u32 },
+    TabClosed,
+    SessionEnded,
 }
 
-impl Tab {
-    pub fn pane(&self) -> &Pane {
-        &self.pane
+/// Result of creating a new tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewTabInfo {
+    pub tab_index: u16,
+    pub pane_id: u32,
+}
+
+/// What an attach did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachInfo {
+    pub pane_id: u32,
+    pub created: bool,
+}
+
+type ShellResolver = Arc<dyn Fn(Option<&str>) -> Result<ResolvedShell, ShellError> + Send + Sync>;
+
+#[derive(Clone)]
+struct PaneFactory {
+    configured_shell: Option<String>,
+    resolver: ShellResolver,
+    next_pane_id: Arc<AtomicU32>,
+}
+
+impl PaneFactory {
+    fn new(configured_shell: Option<String>) -> Self {
+        Self::with_resolver(configured_shell, shell::resolve)
     }
 
-    pub fn pane_mut(&mut self) -> &mut Pane {
-        &mut self.pane
+    fn with_resolver<R>(configured_shell: Option<String>, resolver: R) -> Self
+    where
+        R: Fn(Option<&str>) -> Result<ResolvedShell, ShellError> + Send + Sync + 'static,
+    {
+        Self {
+            configured_shell,
+            resolver: Arc::new(resolver),
+            next_pane_id: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    fn allocate_pane_id(&self) -> Result<u32, SessionError> {
+        let mut current = self.next_pane_id.load(Ordering::SeqCst);
+        loop {
+            let next = current
+                .checked_add(1)
+                .ok_or_else(|| SessionError::Backend("pane id space exhausted".to_string()))?;
+            match self.next_pane_id.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(next),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn create_pane(
+        &self,
+        id: u32,
+        cols: u16,
+        rows: u16,
+        cell_w_px: u16,
+        cell_h_px: u16,
+    ) -> Result<Pane, SessionError> {
+        if cols == 0 || rows == 0 {
+            return Err(SessionError::Backend(
+                "terminal dimensions must be non-zero".to_string(),
+            ));
+        }
+        let resolved = (self.resolver)(self.configured_shell.as_deref())?;
+        if let Some(warning) = &resolved.warning {
+            eprintln!("{warning}");
+        }
+        let mut terminal = TerminalState::new(cols, rows)?;
+        terminal.resize(cols, rows, cell_w_px, cell_h_px)?;
+        let pty = PtyProcess::spawn_shell(&resolved.path, cols, rows)?;
+        Ok(Pane { id, terminal, pty })
     }
 }
 
-/// A live session with its tabs and attach state.
+/// A live session with its tabs, panes and attach state.
 pub struct Session {
     name: String,
     tabs: Vec<Tab>,
+    panes: HashMap<u32, Pane>,
     active_tab: usize,
     attached: bool,
+    grid_cols: u16,
+    grid_rows: u16,
+    cell_w_px: u16,
+    cell_h_px: u16,
+    tabs_position: TabsPosition,
+    factory: PaneFactory,
 }
 
 impl Session {
@@ -169,23 +277,87 @@ impl Session {
         self.tabs.len()
     }
 
+    /// Zero-based active tab index.
     pub fn active_tab_index(&self) -> usize {
         self.active_tab
     }
 
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    pub fn tab(&self, index: usize) -> Option<&Tab> {
+        self.tabs.get(index)
+    }
+
+    pub fn tabs_position(&self) -> TabsPosition {
+        self.tabs_position
+    }
+
+    pub fn grid_size(&self) -> (u16, u16) {
+        (self.grid_cols, self.grid_rows)
+    }
+
+    pub fn content_rect(&self) -> Rect {
+        content_rect(self.grid_cols, self.grid_rows, self.tabs_position)
+    }
+
+    pub fn pane(&self, pane_id: u32) -> Option<&Pane> {
+        self.panes.get(&pane_id)
+    }
+
+    pub fn pane_mut(&mut self, pane_id: u32) -> Option<&mut Pane> {
+        self.panes.get_mut(&pane_id)
+    }
+
+    pub fn total_panes(&self) -> usize {
+        self.panes.len()
+    }
+
     pub fn active_pane_id(&self) -> u32 {
-        self.active_pane().id()
+        self.tabs[self.active_tab].focused_pane_id()
     }
 
     pub fn active_pane(&self) -> &Pane {
-        &self.tabs[self.active_tab].pane
+        let id = self.active_pane_id();
+        self.panes
+            .get(&id)
+            .expect("active tab's focused pane must exist")
     }
 
     pub fn active_pane_mut(&mut self) -> &mut Pane {
-        &mut self.tabs[self.active_tab].pane
+        let id = self.active_pane_id();
+        self.panes
+            .get_mut(&id)
+            .expect("active tab's focused pane must exist")
     }
 
-    /// Resize the active tab's panes for a new character grid (R4).
+    /// Recompute pane rectangles and resize each pane's terminal and PTY (R68).
+    fn sync_active_tab_sizes(&mut self) -> Result<(), SessionError> {
+        let area = self.content_rect();
+        let geometry = self.tabs[self.active_tab].geometry(area);
+        let cell_w_px = self.cell_w_px;
+        let cell_h_px = self.cell_h_px;
+        for pane_rect in geometry.panes {
+            if pane_rect.rect.is_empty() {
+                continue;
+            }
+            let Some(pane) = self.panes.get_mut(&pane_rect.pane_id) else {
+                continue;
+            };
+            pane.terminal.resize(
+                pane_rect.rect.width,
+                pane_rect.rect.height,
+                cell_w_px,
+                cell_h_px,
+            )?;
+            pane.pty
+                .resize(pane_rect.rect.width, pane_rect.rect.height)?;
+        }
+        Ok(())
+    }
+
+    /// Resize the composed grid for a new client size (R4, R68).
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), SessionError> {
         self.resize_px(cols, rows, 0, 0)
     }
@@ -202,10 +374,16 @@ impl Session {
                 "terminal dimensions must be non-zero".to_string(),
             ));
         }
-        let pane = self.active_pane_mut();
-        pane.terminal.resize(cols, rows, cell_w_px, cell_h_px)?;
-        pane.pty.resize(cols, rows)?;
-        Ok(())
+        self.grid_cols = cols;
+        self.grid_rows = rows;
+        self.cell_w_px = cell_w_px;
+        self.cell_h_px = cell_h_px;
+        self.sync_active_tab_sizes()
+    }
+
+    pub fn set_tabs_position(&mut self, position: TabsPosition) -> Result<(), SessionError> {
+        self.tabs_position = position;
+        self.sync_active_tab_sizes()
     }
 
     pub async fn pump_once(&mut self) -> bool {
@@ -219,23 +397,211 @@ impl Session {
     pub fn snapshot_active(&mut self) -> Result<Snapshot, SessionError> {
         Ok(self.active_pane_mut().terminal.snapshot()?)
     }
-}
 
-/// What an attach did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachInfo {
-    pub pane_id: u32,
-    pub created: bool,
-}
+    /// Compose the active tab into a cell grid (R9, R35, R66, R67).
+    pub fn compose(&mut self) -> Result<ComposedGrid, SessionError> {
+        let pane_ids = self.tabs[self.active_tab].pane_ids();
+        let mut snapshots = Vec::with_capacity(pane_ids.len());
+        for pane_id in pane_ids {
+            let Some(pane) = self.panes.get_mut(&pane_id) else {
+                continue;
+            };
+            let snapshot = pane.terminal.snapshot()?;
+            snapshots.push((pane_id, snapshot));
+        }
+        let refs: Vec<PaneSnapshot<'_>> = snapshots
+            .iter()
+            .map(|(pane_id, snapshot)| PaneSnapshot {
+                pane_id: *pane_id,
+                snapshot,
+            })
+            .collect();
+        let focused = self.tabs[self.active_tab].focused_pane_id();
+        Ok(compositor::compose(
+            &ComposeParams {
+                cols: self.grid_cols,
+                rows: self.grid_rows,
+                position: self.tabs_position,
+                tab_count: self.tabs.len(),
+                active_tab_index: self.active_tab,
+                layout: self.tabs[self.active_tab].layout(),
+                focused_pane: focused,
+            },
+            &refs,
+        ))
+    }
 
-type ShellResolver = Box<dyn Fn(Option<&str>) -> Result<ResolvedShell, ShellError> + Send + Sync>;
+    /// Create a tab with one pane running the resolved shell and activate it (R5, R82).
+    pub fn new_tab(&mut self) -> Result<NewTabInfo, SessionError> {
+        if let Err(limit) = check_tab_limit(self.tabs.len()) {
+            return Err(SessionError::Limit(limit));
+        }
+        if let Err(limit) = check_pane_limit(self.panes.len()) {
+            return Err(SessionError::Limit(limit));
+        }
+        let area = self.content_rect();
+        if area.is_empty() {
+            return Err(SessionError::Layout(LayoutError::NoRoom));
+        }
+        let pane_id = self.factory.allocate_pane_id()?;
+        let pane = self.factory.create_pane(
+            pane_id,
+            area.width,
+            area.height,
+            self.cell_w_px,
+            self.cell_h_px,
+        )?;
+        self.tabs.push(Tab::new(pane_id));
+        self.panes.insert(pane_id, pane);
+        self.active_tab = self.tabs.len() - 1;
+        self.sync_active_tab_sizes()?;
+        Ok(NewTabInfo {
+            tab_index: self.active_tab as u16 + 1,
+            pane_id,
+        })
+    }
+
+    /// Split the focused pane, focus the new pane and resize affected PTYs (R66, R69, R82).
+    pub fn new_pane(&mut self) -> Result<u32, SessionError> {
+        if let Err(limit) = check_pane_limit(self.panes.len()) {
+            return Err(SessionError::Limit(limit));
+        }
+        let area = self.content_rect();
+        let (_, new_rect) = self.tabs[self.active_tab]
+            .split_preview(placeholder_pane_id(), area)
+            .map_err(SessionError::Layout)?;
+        if new_rect.is_empty() {
+            return Err(SessionError::Layout(LayoutError::NoRoom));
+        }
+        let pane_id = self.factory.allocate_pane_id()?;
+        let pane = self.factory.create_pane(
+            pane_id,
+            new_rect.width,
+            new_rect.height,
+            self.cell_w_px,
+            self.cell_h_px,
+        )?;
+        self.tabs[self.active_tab]
+            .add_pane(pane_id, area)
+            .map_err(SessionError::Layout)?;
+        self.panes.insert(pane_id, pane);
+        self.sync_active_tab_sizes()?;
+        Ok(pane_id)
+    }
+
+    /// Select a 1-based tab index, resizing its panes to the current grid (R6, R68).
+    pub fn select_tab(&mut self, index: u16) -> Result<u32, SessionError> {
+        let index = self.validate_tab_index(index)?;
+        self.active_tab = index;
+        self.sync_active_tab_sizes()?;
+        Ok(self.active_pane_id())
+    }
+
+    fn validate_tab_index(&self, index: u16) -> Result<usize, SessionError> {
+        if index == 0 || index as usize > self.tabs.len() {
+            return Err(SessionError::TabNotFound {
+                index,
+                session: self.name.clone(),
+            });
+        }
+        Ok(index as usize - 1)
+    }
+
+    fn remove_tab_at(&mut self, index0: usize) -> CloseOutcome {
+        let tab = self.tabs.remove(index0);
+        for pane_id in tab.pane_ids() {
+            self.panes.remove(&pane_id);
+        }
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+            return CloseOutcome::SessionEnded;
+        }
+        if index0 < self.active_tab {
+            self.active_tab -= 1;
+        } else if index0 == self.active_tab {
+            self.active_tab = index0.min(self.tabs.len() - 1);
+        }
+        CloseOutcome::TabClosed
+    }
+
+    /// Close a 1-based tab and all its panes (R7, R8).
+    pub fn close_tab(&mut self, index: u16) -> Result<CloseOutcome, SessionError> {
+        let index0 = self.validate_tab_index(index)?;
+        let outcome = self.remove_tab_at(index0);
+        if outcome == CloseOutcome::TabClosed {
+            self.sync_active_tab_sizes()?;
+        }
+        Ok(outcome)
+    }
+
+    /// Close a pane, collapsing the layout; the last pane closes its tab (R56).
+    pub fn close_pane(&mut self, pane_id: u32) -> Result<CloseOutcome, SessionError> {
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.contains_pane(pane_id)) else {
+            return Err(SessionError::PaneNotFound {
+                pane: pane_id,
+                session: self.name.clone(),
+            });
+        };
+        let remaining = self.tabs[tab_index]
+            .close_pane(pane_id)
+            .map_err(SessionError::Layout)?;
+        self.panes.remove(&pane_id);
+        match remaining {
+            Some(focused_pane) => {
+                if tab_index == self.active_tab {
+                    self.sync_active_tab_sizes()?;
+                }
+                Ok(CloseOutcome::PaneClosed { focused_pane })
+            }
+            None => {
+                let outcome = self.remove_tab_at(tab_index);
+                if outcome == CloseOutcome::TabClosed {
+                    self.sync_active_tab_sizes()?;
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Select the tab containing `pane_id` and focus that pane (R55, R65).
+    pub fn select_pane(&mut self, pane_id: u32) -> Result<(u16, u32), SessionError> {
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.contains_pane(pane_id)) else {
+            return Err(SessionError::PaneNotFound {
+                pane: pane_id,
+                session: self.name.clone(),
+            });
+        };
+        self.tabs[tab_index].focus(pane_id);
+        self.active_tab = tab_index;
+        self.sync_active_tab_sizes()?;
+        Ok((self.active_tab as u16 + 1, pane_id))
+    }
+
+    /// Cycle focus in the active tab in depth-first layout order (R67).
+    pub fn next_pane(&mut self) -> u32 {
+        self.tabs[self.active_tab].next_pane()
+    }
+
+    /// 1-based tab list information for control output (R70).
+    pub fn tab_infos(&self) -> Vec<(u16, bool, u16)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                (
+                    index as u16 + 1,
+                    index == self.active_tab,
+                    tab.pane_ids().len() as u16,
+                )
+            })
+            .collect()
+    }
+}
 
 /// The daemon's in-memory session table.
 pub struct SessionManager {
     sessions: HashMap<String, Session>,
-    next_pane_id: u32,
-    configured_shell: Option<String>,
-    resolver: ShellResolver,
+    factory: PaneFactory,
 }
 
 impl Default for SessionManager {
@@ -246,7 +612,10 @@ impl Default for SessionManager {
 
 impl SessionManager {
     pub fn new(configured_shell: Option<String>) -> Self {
-        Self::with_resolver(configured_shell, shell::resolve)
+        Self {
+            sessions: HashMap::new(),
+            factory: PaneFactory::new(configured_shell),
+        }
     }
 
     /// Create a manager with an injected shell resolver for tests.
@@ -256,9 +625,7 @@ impl SessionManager {
     {
         Self {
             sessions: HashMap::new(),
-            next_pane_id: 0,
-            configured_shell,
-            resolver: Box::new(resolver),
+            factory: PaneFactory::with_resolver(configured_shell, resolver),
         }
     }
 
@@ -278,6 +645,12 @@ impl SessionManager {
         let mut names: Vec<&str> = self.sessions.keys().map(String::as_str).collect();
         names.sort_unstable();
         names
+    }
+
+    fn session_mut_named(&mut self, name: &str) -> Result<&mut Session, SessionError> {
+        self.sessions
+            .get_mut(name)
+            .ok_or_else(|| SessionError::NotFound(name.to_string()))
     }
 
     /// Attach to a session, creating it with one tab and pane when absent (R1, R2).
@@ -300,28 +673,25 @@ impl SessionManager {
             });
         }
 
-        let resolved = (self.resolver)(self.configured_shell.as_deref())?;
-        if let Some(warning) = &resolved.warning {
-            eprintln!("{warning}");
-        }
-        let terminal = TerminalState::new(cols, rows)?;
-        let pty = PtyProcess::spawn_shell(&resolved.path, cols, rows)?;
-        let pane_id = self
-            .next_pane_id
-            .checked_add(1)
-            .ok_or_else(|| SessionError::Backend("pane id space exhausted".to_string()))?;
-        self.next_pane_id = pane_id;
+        let area = content_rect(cols, rows, TabsPosition::Top);
+        let pane_cols = area.width.max(1);
+        let pane_rows = area.height.max(1);
+        let pane_id = self.factory.allocate_pane_id()?;
+        let pane = self
+            .factory
+            .create_pane(pane_id, pane_cols, pane_rows, 0, 0)?;
         let session = Session {
             name: name.to_string(),
-            tabs: vec![Tab {
-                pane: Pane {
-                    id: pane_id,
-                    terminal,
-                    pty,
-                },
-            }],
+            tabs: vec![Tab::new(pane_id)],
+            panes: HashMap::from([(pane_id, pane)]),
             active_tab: 0,
             attached: true,
+            grid_cols: cols,
+            grid_rows: rows,
+            cell_w_px: 0,
+            cell_h_px: 0,
+            tabs_position: TabsPosition::Top,
+            factory: self.factory.clone(),
         };
         self.sessions.insert(name.to_string(), session);
         Ok(AttachInfo {
@@ -332,10 +702,7 @@ impl SessionManager {
 
     /// Release the attached client slot while keeping the session's processes alive (R3).
     pub fn detach(&mut self, name: &str) -> Result<(), SessionError> {
-        let session = self
-            .sessions
-            .get_mut(name)
-            .ok_or_else(|| SessionError::NotFound(name.to_string()))?;
+        let session = self.session_mut_named(name)?;
         session.attached = false;
         Ok(())
     }
@@ -349,11 +716,55 @@ impl SessionManager {
         drop(session);
         Ok(())
     }
+
+    /// Create a new tab in a session (R5).
+    pub fn new_tab(&mut self, name: &str) -> Result<NewTabInfo, SessionError> {
+        self.session_mut_named(name)?.new_tab()
+    }
+
+    /// Split a pane in a session (R66).
+    pub fn new_pane(&mut self, name: &str) -> Result<u32, SessionError> {
+        self.session_mut_named(name)?.new_pane()
+    }
+
+    /// Select a tab in a session (R6).
+    pub fn select_tab(&mut self, name: &str, index: u16) -> Result<u32, SessionError> {
+        self.session_mut_named(name)?.select_tab(index)
+    }
+
+    /// Close a tab, removing the session when it was the last tab (R7, R8).
+    pub fn close_tab(&mut self, name: &str, index: u16) -> Result<CloseOutcome, SessionError> {
+        let outcome = self.session_mut_named(name)?.close_tab(index)?;
+        if outcome == CloseOutcome::SessionEnded {
+            self.sessions.remove(name);
+        }
+        Ok(outcome)
+    }
+
+    /// Close a pane in a session, removing the session when it was the last pane.
+    pub fn close_pane(&mut self, name: &str, pane_id: u32) -> Result<CloseOutcome, SessionError> {
+        let outcome = self.session_mut_named(name)?.close_pane(pane_id)?;
+        if outcome == CloseOutcome::SessionEnded {
+            self.sessions.remove(name);
+        }
+        Ok(outcome)
+    }
+
+    /// Select the tab and focus of a pane (R55).
+    pub fn select_pane(&mut self, name: &str, pane_id: u32) -> Result<(u16, u32), SessionError> {
+        self.session_mut_named(name)?.select_pane(pane_id)
+    }
+
+    /// Cycle pane focus in the active tab (R67).
+    pub fn next_pane(&mut self, name: &str) -> Result<u32, SessionError> {
+        Ok(self.session_mut_named(name)?.next_pane())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tabs::Tab;
     use std::time::Duration;
 
     fn snapshot_text(session: &mut Session) -> String {
@@ -490,7 +901,7 @@ mod tests {
             .snapshot_active()
             .unwrap();
         assert_eq!(snapshot.cols, 100);
-        assert_eq!(snapshot.rows, 30);
+        assert_eq!(snapshot.rows, 29);
         manager.close_session("work").expect("close");
     }
 
@@ -533,13 +944,13 @@ mod tests {
         manager.attach("work", 80, 24).expect("attach");
         let session = manager.session_mut("work").unwrap();
         let snapshot = session.snapshot_active().unwrap();
-        assert_eq!((snapshot.cols, snapshot.rows), (80, 24));
-        assert_eq!(session.active_pane().pty().size().unwrap(), (80, 24));
+        assert_eq!((snapshot.cols, snapshot.rows), (80, 23));
+        assert_eq!(session.active_pane().pty().size().unwrap(), (80, 23));
 
         session.resize(120, 40).expect("resize");
         let snapshot = session.snapshot_active().unwrap();
-        assert_eq!((snapshot.cols, snapshot.rows), (120, 40));
-        assert_eq!(session.active_pane().pty().size().unwrap(), (120, 40));
+        assert_eq!((snapshot.cols, snapshot.rows), (120, 39));
+        assert_eq!(session.active_pane().pty().size().unwrap(), (120, 39));
 
         assert!(session.resize(0, 40).is_err());
         manager.close_session("work").expect("close");
@@ -562,12 +973,8 @@ mod tests {
         let configured = resolved.to_string_lossy().to_string();
         let mut manager = SessionManager::new(Some(configured));
         let info = manager.attach("term", 80, 24).expect("attach");
-        let pid = manager
-            .session("term")
-            .unwrap()
-            .active_pane()
-            .process_id()
-            .expect("pid");
+        let pid = manager.session("term").unwrap().active_pane().pid();
+        assert_ne!(pid, 0);
         assert!(process_alive(pid), "spawned shell should be running");
         let session = manager.session_mut("term").unwrap();
         session
@@ -603,5 +1010,247 @@ mod tests {
             manager.close_session("ghost").unwrap_err().to_string(),
             "session 'ghost' not found"
         );
+    }
+
+    #[tokio::test]
+    async fn layout_tab_lifecycle_new_select_close() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 80, 24).expect("attach");
+        let second = manager.new_tab("work").expect("new tab");
+        assert_eq!(second.tab_index, 2);
+        assert_eq!(second.pane_id, 2);
+        assert_eq!(manager.session("work").unwrap().tab_count(), 2);
+        assert_eq!(manager.session("work").unwrap().active_tab_index(), 1);
+
+        let first = manager.select_tab("work", 1).expect("select 1");
+        assert_eq!(first, 1);
+        assert_eq!(manager.session("work").unwrap().active_tab_index(), 0);
+        assert_eq!(manager.session("work").unwrap().active_pane_id(), 1);
+
+        // The second tab keeps its own terminal state.
+        {
+            let session = manager.session_mut("work").unwrap();
+            let pane2 = session.pane_mut(2).expect("pane 2");
+            pane2.terminal_mut().feed(b"second-tab-text");
+        }
+        manager.select_tab("work", 2).expect("select 2");
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.active_pane_id(), 2);
+        let snap = session.snapshot_active().unwrap();
+        let mut text = String::new();
+        for row in 0..snap.rows {
+            for col in 0..snap.cols {
+                if let Some(cell) = snap.cell(row, col)
+                    && cell.width != 0
+                {
+                    text.push_str(&cell.text);
+                }
+            }
+        }
+        assert!(text.contains("second-tab-text"));
+
+        // Closing the last tab ends the session.
+        let outcome = manager.close_tab("work", 1).expect("close tab 1");
+        assert_eq!(outcome, CloseOutcome::TabClosed);
+        let outcome = manager.close_tab("work", 1).expect("close last tab");
+        assert_eq!(outcome, CloseOutcome::SessionEnded);
+        assert!(manager.session("work").is_none());
+    }
+
+    #[tokio::test]
+    async fn layout_pane_new_splits_and_resizes_each_pty() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 80, 24).expect("attach");
+        let pane2 = manager.new_pane("work").expect("new pane");
+        assert_eq!(pane2, 2);
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.total_panes(), 2);
+        // Content 80x23 -> left 39x23, divider at col 39, right 40x23.
+        assert_eq!(session.pane(1).unwrap().pty().size().unwrap(), (39, 23));
+        assert_eq!(session.pane(2).unwrap().pty().size().unwrap(), (40, 23));
+        let snap1 = session
+            .pane_mut(1)
+            .unwrap()
+            .terminal_mut()
+            .snapshot()
+            .unwrap();
+        let snap2 = session
+            .pane_mut(2)
+            .unwrap()
+            .terminal_mut()
+            .snapshot()
+            .unwrap();
+        assert_eq!((snap1.cols, snap1.rows), (39, 23));
+        assert_eq!((snap2.cols, snap2.rows), (40, 23));
+        assert_eq!(session.active_pane_id(), 2);
+
+        // Split pane 2 (40x23): left 19x23, right 20x23.
+        let pane3 = manager.new_pane("work").expect("third pane");
+        assert_eq!(pane3, 3);
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.pane(1).unwrap().pty().size().unwrap(), (39, 23));
+        assert_eq!(session.pane(2).unwrap().pty().size().unwrap(), (19, 23));
+        assert_eq!(session.pane(3).unwrap().pty().size().unwrap(), (20, 23));
+        assert_eq!(session.active_pane_id(), 3);
+
+        // Resize grid: all panes in the active tab follow.
+        session.resize(60, 14).expect("resize");
+        let sizes: Vec<(u16, u16)> = (1..=3)
+            .map(|id| session.pane(id).unwrap().pty().size().unwrap())
+            .collect();
+        assert!(sizes.iter().all(|(_, rows)| *rows == 13));
+        assert_eq!(sizes[0].0 + 1 + sizes[1].0 + 1 + sizes[2].0, 60);
+        manager.close_session("work").expect("close");
+    }
+
+    #[tokio::test]
+    async fn layout_pane_failure_and_close_affect_state_and_processes() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("tiny", 2, 3).expect("attach tiny");
+        let error = manager.new_pane("tiny").unwrap_err();
+        assert_eq!(error.to_string(), "no room for a new pane");
+        assert_eq!(error, SessionError::Layout(LayoutError::NoRoom));
+        assert_eq!(manager.session("tiny").unwrap().total_panes(), 1);
+        assert_eq!(manager.session("tiny").unwrap().tab_count(), 1);
+        assert_eq!(manager.session("tiny").unwrap().active_pane_id(), 1);
+
+        manager.close_session("tiny").expect("close tiny");
+        let attached = manager.attach("work", 80, 24).expect("attach work");
+        let pane1 = attached.pane_id;
+        let pane2 = manager.new_pane("work").expect("second pane");
+        let pane2_pid = manager.session("work").unwrap().pane(pane2).unwrap().pid();
+        assert!(process_alive(pane2_pid));
+        let outcome = manager.close_pane("work", pane1).expect("close first pane");
+        assert_eq!(
+            outcome,
+            CloseOutcome::PaneClosed {
+                focused_pane: pane2
+            }
+        );
+        assert_eq!(manager.session("work").unwrap().active_pane_id(), pane2);
+        assert_eq!(manager.session("work").unwrap().total_panes(), 1);
+        assert!(process_alive(pane2_pid), "surviving pane stays alive");
+
+        let outcome = manager.close_pane("work", pane2).expect("close last pane");
+        assert_eq!(outcome, CloseOutcome::SessionEnded);
+        assert!(manager.session("work").is_none());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while process_alive(pane2_pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!process_alive(pane2_pid), "last pane process terminated");
+
+        assert_eq!(
+            manager.new_pane("ghost").unwrap_err().to_string(),
+            "session 'ghost' not found"
+        );
+        manager.attach("other", 20, 10).expect("attach other");
+        let pane_not_found = manager.close_pane("other", 999).unwrap_err();
+        assert_eq!(
+            pane_not_found.to_string(),
+            "pane 999 not found in session 'other'"
+        );
+        let tab_not_found = manager.select_tab("other", 7).unwrap_err();
+        assert_eq!(
+            tab_not_found.to_string(),
+            "tab 7 not found in session 'other'"
+        );
+        manager.close_session("other").expect("close other");
+    }
+
+    #[tokio::test]
+    async fn layout_select_and_next_pane_cycle_focus() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 60, 20).expect("attach");
+        manager.new_pane("work").expect("pane 2");
+        manager.new_pane("work").expect("pane 3");
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.active_pane_id(), 3);
+        assert_eq!(manager.next_pane("work").unwrap(), 1);
+        assert_eq!(manager.next_pane("work").unwrap(), 2);
+        assert_eq!(manager.next_pane("work").unwrap(), 3);
+        let (tab, focused) = manager.select_pane("work", 1).expect("select pane 1");
+        assert_eq!((tab, focused), (1, 1));
+        assert_eq!(manager.session("work").unwrap().active_pane_id(), 1);
+        manager.close_session("work").expect("close");
+    }
+
+    #[tokio::test]
+    async fn layout_compose_tab_bar_dividers_and_tabs_position() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 40, 12).expect("attach");
+        {
+            let session = manager.session_mut("work").unwrap();
+            let composed = session.compose().expect("compose");
+            assert_eq!(composed.row_text(0), "1");
+            assert_eq!(
+                composed.cell(0, 0).unwrap().attrs,
+                termina_proto::attrs::REVERSE
+            );
+            assert!(composed.cursor.is_some());
+        }
+        manager.new_pane("work").expect("pane 2");
+        {
+            let session = manager.session_mut("work").unwrap();
+            let composed = session.compose().expect("compose");
+            assert_eq!(composed.row_text(0), "1");
+            let divider_col = (0..composed.cols)
+                .find(|col| {
+                    composed
+                        .cell(1, *col)
+                        .map(|cell| cell.text == "│")
+                        .unwrap_or(false)
+                })
+                .expect("vertical divider present");
+            assert!(divider_col > 0);
+            let cursor = composed.cursor.expect("focused cursor");
+            assert!(cursor.col > divider_col);
+        }
+        manager.new_tab("work").expect("tab 2");
+        {
+            let session = manager.session_mut("work").unwrap();
+            let composed = session.compose().expect("compose");
+            assert_eq!(composed.row_text(0), "1 2");
+            assert_eq!(composed.cell(0, 0).unwrap().attrs, 0);
+            assert_eq!(
+                composed.cell(0, 2).unwrap().attrs,
+                termina_proto::attrs::REVERSE
+            );
+        }
+        manager
+            .session_mut("work")
+            .unwrap()
+            .set_tabs_position(TabsPosition::Bottom)
+            .expect("bottom");
+        {
+            let session = manager.session_mut("work").unwrap();
+            let composed = session.compose().expect("compose bottom");
+            assert_eq!(composed.row_text(11), "1 2");
+        }
+        manager.close_session("work").expect("close");
+    }
+
+    #[tokio::test]
+    async fn layout_tab_cap_rejects_without_state_change() {
+        let factory = PaneFactory::new(None);
+        let mut session = Session {
+            name: "capped".to_string(),
+            tabs: (1..=MAX_TABS as u32).map(Tab::new).collect(),
+            panes: HashMap::new(),
+            active_tab: 0,
+            attached: false,
+            grid_cols: 80,
+            grid_rows: 24,
+            cell_w_px: 0,
+            cell_h_px: 0,
+            tabs_position: TabsPosition::Top,
+            factory,
+        };
+        let error = session.new_tab().unwrap_err();
+        assert_eq!(error, SessionError::Limit(MAX_TABS));
+        assert_eq!(error.to_string(), "session limit reached: 32");
+        assert_eq!(session.tab_count(), MAX_TABS);
+        assert_eq!(session.active_tab_index(), 0);
+        assert_eq!(check_pane_limit(MAX_PANES_PER_SESSION), Err(64));
     }
 }
