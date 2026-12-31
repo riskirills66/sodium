@@ -140,7 +140,7 @@ merge it before starting the next; every phase starts from the previous merged t
 
 ### T1.17 — v0.1 docs, version and full gate
 - Requirement: R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29, R30, R31, R32, R33, R34, R35, R36, R37, R38, R39, R40, R41, R42, R43, R44, R45, R46, R47, R48, R49, R50, R51, R52, R53, R54, R55, R56, R57, R58, R59, R60, R61, R62, R63, R64, R65, R66, R67, R68, R69, R70, R71, R72, R73, R74, R75, R76, R77, R78, R79, R80, R81, R82, R83, R84
-- Files: `Cargo.toml`, `AGENTS.md`, `docs/development.md`, `docs/design-notes.md`, `docs/operations.md`
+- Files: `Cargo.toml`, `AGENTS.md`, `docs/development.md`, `docs/design-notes.md`, `docs/operations.md`, `crates/termina-cli/src/bin/terminad.rs`, `crates/termina-core/src/transport.rs`
 - Depends on: T1.16
 - Verify: `bash scripts/check_gate.sh` → `all checks passed`
 - Notes: keep/set the workspace package version to `0.1.0` for the v0.1 release. Update `AGENTS.md` for the workspace crate map, exact dependency list (tokio, toml, sha2, png, portable-pty, nix, target crates, pinned Zig/libghostty), the v0.1-vs-later milestone split, and product stance (simple/capable, never agentic, headless CLI control, BSP panes, no resurrect, libghostty-only, kitty-like native title bar only, TUI has no upload). Update `docs/development.md` with workspace commands, pinned Zig + libghostty build, dependency policy, test/CI notes. Update `docs/operations.md` with `termina`/`terminad`/bridge usage, config schema (`shell`, `upload.max_mb` default 20, keybindings defaults incl. `new-pane`/`next-pane`/`close-pane`, reduced chord grammar), headless CLI command reference/output formats/exit codes, pane ids and BSP layout, daemon singleton/stale-socket/exit lifecycle, resource limits, selection copy, upload directory/limits and accepted file types, TUI-versus-native Kitty rendering/clipping, SSH transport, platform prerequisites/status (Windows v0.1; Linux/macOS later), smoke tests, rollback. Add decisions from design.md **Decisions** to `docs/design-notes.md` (why + trap), including product stance, resume/no-resurrect, libghostty pin/only engine, pane layout, headless CLI, limits/backpressure, kitty-like chrome and v0.1 scope. Later backend tasks T1.13/T1.14 update these docs and add their CI jobs when they land. Do not edit `plans/`, `memory/`, `specs/` or `.agents/`. Run the full gate plus `cargo test --workspace`; report exact results.
@@ -178,4 +178,17 @@ merge it before starting the next; every phase starts from the previous merged t
 - Every Phase 3 `Verify:` was re-run on the merged tree: `termina-tui` 13 passed, `termina-gui` 12 passed, `termina-cli` 12 unit + 2 lifecycle passed, `cargo test --workspace` passed (core 106, proto 10, ghostty-sys 10), clippy `-D warnings` clean, CI YAML parses with job `test` on `windows-latest`/`ubuntu-latest`.
 - Decision: T1.12 implements the native Windows renderer with GDI from composed daemon frames; libghostty-vt exposes snapshot/render state but no GPU renderer C API, and libghostty remains the only terminal engine (design Decisions + T1.12 note updated).
 - Skipped: manual Windows window smoke (title bar vs borderless, selection copy, drop/paste upload to SSH), interactive real-terminal TUI/Kitty smoke, live SSH host, and an actual GitHub Actions run.
+- `bash scripts/check_gate.sh` → `all checks passed` (run after the final edit).
+
+### Phase 4 — 2027-01-01 (v0.1 complete)
+
+| Lane | Tasks | Commits |
+|---|---|---|
+| lane-4 | T1.17 | 90498e8, 9810d3f |
+
+- Phase 4 merged from `advisor/lane-4` on base `8135a17`, no conflicts; follow-up `9810d3f` fixed the `terminad` usage typo and made transport test endpoints unique with an atomic counter.
+- T1.17 was widened to allow `crates/termina-cli/src/bin/terminad.rs` (user-visible `termind` typo) and `crates/termina-core/src/transport.rs` (intermittent parallel named-pipe test collision); listed in its `Files:`.
+- Verification on the merged tree: `cargo test --workspace` 165 passed (12 CLI unit + 2 lifecycle + 106 core + 10 proto + 12 GUI + 10 ghostty-sys + 13 TUI); `cargo test -p termina-core transport` repeated clean; `cargo clippy --all-targets -- -D warnings` clean; `scripts/check_gate.sh` → `all checks passed`; `spec-check.py` → `ok`.
+- v0.1 scope ends here. T1.13 (Linux GTK4) and T1.14 (macOS AppKit) remain later milestones and were not dispatched.
+- Skipped: live interactive smoke tests (TUI attach, Win32 window, real SSH/upload) and an actual GitHub Actions run; documented smoke commands in `docs/operations.md`.
 - `bash scripts/check_gate.sh` → `all checks passed` (run after the final edit).
