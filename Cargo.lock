@@ -455,6 +455,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "termina-cli"
+version = "0.1.0"
+dependencies = [
+ "termina-core",
+ "termina-ghostty-sys",
+ "termina-gui",
+ "termina-proto",
+ "termina-tui",
+ "tokio",
+]
+
+[[package]]
 name = "termina-core"
 version = "0.1.0"
 dependencies = [
