@@ -1,0 +1,1272 @@
+//! Minimal Win32 native client: plain window with the standard title bar (or borderless when
+//! chrome is disabled), GDI cell rendering, Kitty RGBA compositing clipped per pane, drag
+//! selection/copy, drop and clipboard uploads (R15–R18, R21, R23, R31–R33, R40, R64).
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use termina_core::config::{Config, TabsPosition};
+use termina_core::keymap::{KeyChord, KeyMapper, Keymap};
+use termina_core::server::{read_client_message, write_client_message};
+use termina_proto::{Command, KeyCode, Message, Mods, Resize, UploadResult};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use crate::chrome::{self, layered_alpha};
+use crate::render::{CellRect, GraphicsState, Grid, Theme, pane_rects, resolve_color};
+use crate::selection::{self, Selection};
+use crate::upload::{self, UploadCandidate};
+use crate::{GuiError, KeyAction, handle_key_chord};
+
+type Hwnd = *mut c_void;
+type Hinstance = *mut c_void;
+type Hdc = *mut c_void;
+type Hgdiobj = *mut c_void;
+type Hbrush = *mut c_void;
+type Hfont = *mut c_void;
+type Hdrop = *mut c_void;
+type Hglobal = *mut c_void;
+type Wparam = usize;
+type Lparam = isize;
+type Lresult = isize;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    wparam: Wparam,
+    lparam: Lparam,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    wnd_proc: unsafe extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult,
+    class_extra: i32,
+    window_extra: i32,
+    instance: Hinstance,
+    icon: *mut c_void,
+    cursor: *mut c_void,
+    background: *mut c_void,
+    menu_name: *const u16,
+    class_name: *const u16,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: Hdc,
+    erase: i32,
+    paint: Rect,
+    restore: i32,
+    inc_update: i32,
+    reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_pels_per_meter: i32,
+    y_pels_per_meter: i32,
+    clr_used: u32,
+    clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: [u32; 1],
+}
+
+const SW_SHOW: i32 = 5;
+const CS_HREDRAW: u32 = 0x0002;
+const CS_VREDRAW: u32 = 0x0001;
+const IDC_ARROW: u32 = 32512;
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
+const WM_TIMER: u32 = 0x0113;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_DROPFILES: u32 = 0x0233;
+const WM_ERASEBKGND: u32 = 0x0014;
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
+const VK_BACK: i32 = 0x08;
+const VK_TAB: i32 = 0x09;
+const VK_RETURN: i32 = 0x0D;
+const VK_ESCAPE: i32 = 0x1B;
+const VK_SPACE: i32 = 0x20;
+const VK_PRIOR: i32 = 0x21;
+const VK_NEXT: i32 = 0x22;
+const VK_END: i32 = 0x23;
+const VK_HOME: i32 = 0x24;
+const VK_LEFT: i32 = 0x25;
+const VK_UP: i32 = 0x26;
+const VK_RIGHT: i32 = 0x27;
+const VK_DOWN: i32 = 0x28;
+const VK_INSERT: i32 = 0x2D;
+const VK_DELETE: i32 = 0x2E;
+const VK_F1: i32 = 0x70;
+const VK_F12: i32 = 0x7B;
+const VK_C: i32 = 0x43;
+const VK_V: i32 = 0x56;
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const GMEM_MOVEABLE: u32 = 0x0002;
+const TRANSPARENT: i32 = 1;
+const DIB_RGB_COLORS: u32 = 0;
+const SRCCOPY: u32 = 0x00CC_0020;
+const GGI_MARK_NONEXISTING_GLYPH: u32 = 1;
+const MB_OK: u32 = 0x0000_0000;
+const MB_ICONERROR: u32 = 0x0000_0010;
+const TIMER_ID: usize = 1;
+const TIMER_INTERVAL_MS: u32 = 16;
+const LWA_ALPHA: u32 = 0x0000_0002;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> Hinstance;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> Hglobal;
+    fn GlobalLock(handle: Hglobal) -> *mut c_void;
+    fn GlobalUnlock(handle: Hglobal) -> i32;
+    fn GlobalSize(handle: Hglobal) -> usize;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassW(class: *const WndClassW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: Hwnd,
+        menu: *mut c_void,
+        instance: Hinstance,
+        param: *mut c_void,
+    ) -> Hwnd;
+    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+    fn UpdateWindow(hwnd: Hwnd) -> i32;
+    fn DestroyWindow(hwnd: Hwnd) -> i32;
+    fn PostQuitMessage(code: i32);
+    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> Lresult;
+    fn SetTimer(hwnd: Hwnd, id: usize, interval: u32, proc: *const c_void) -> usize;
+    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
+    fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> Hdc;
+    fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut c_void;
+    fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    fn GetKeyState(vk: i32) -> i16;
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn ReleaseCapture() -> i32;
+    fn OpenClipboard(hwnd: Hwnd) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> Hglobal;
+    fn SetClipboardData(format: u32, memory: Hglobal) -> Hglobal;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateSolidBrush(color: u32) -> Hbrush;
+    fn DeleteObject(object: Hgdiobj) -> i32;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face: *const u16,
+    ) -> Hfont;
+    fn SelectObject(hdc: Hdc, object: Hgdiobj) -> Hgdiobj;
+    fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+    fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+    fn TextOutW(hdc: Hdc, x: i32, y: i32, text: *const u16, count: i32) -> i32;
+    fn GetGlyphIndicesW(
+        hdc: Hdc,
+        text: *const u16,
+        count: i32,
+        glyphs: *mut u16,
+        flags: u32,
+    ) -> u32;
+    fn FillRect(hdc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
+    fn StretchDIBits(
+        hdc: Hdc,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        bits: *const c_void,
+        info: *const BitmapInfo,
+        usage: u32,
+        rop: u32,
+    ) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn DragAcceptFiles(hwnd: Hwnd, accept: i32);
+    fn DragQueryFileW(hdrop: Hdrop, file: u32, buffer: *mut u16, size: u32) -> u32;
+    fn DragFinish(hdrop: Hdrop);
+}
+
+#[derive(Debug)]
+enum ModelUpdate {
+    Message(Message),
+    Closed(Result<(), String>),
+}
+
+struct WindowState {
+    grid: Grid,
+    graphics: GraphicsState,
+    theme: Theme,
+    config: Config,
+    keymap: Keymap,
+    mapper: KeyMapper,
+    remote_ssh: bool,
+    writer_tx: UnboundedSender<Message>,
+    updates_rx: Receiver<ModelUpdate>,
+    selection: Option<Selection>,
+    dragging: bool,
+    cell_w: i32,
+    cell_h: i32,
+    fonts: BTreeMap<String, Hfont>,
+    pending_dialog: Option<String>,
+    error: Option<String>,
+    should_quit: bool,
+    next_upload_id: u32,
+    dirty: bool,
+}
+
+impl WindowState {
+    fn new(
+        config: Config,
+        keymap: Keymap,
+        remote_ssh: bool,
+        writer_tx: UnboundedSender<Message>,
+        updates_rx: Receiver<ModelUpdate>,
+    ) -> Self {
+        let theme = Theme::from_config(&config);
+        let (cw, ch) = theme.cell_size_px();
+        Self {
+            grid: Grid::default(),
+            graphics: GraphicsState::default(),
+            theme,
+            config,
+            keymap,
+            mapper: KeyMapper::new(),
+            remote_ssh,
+            writer_tx,
+            updates_rx,
+            selection: None,
+            dragging: false,
+            cell_w: i32::from(cw).max(1),
+            cell_h: i32::from(ch).max(1),
+            fonts: BTreeMap::new(),
+            pending_dialog: None,
+            error: None,
+            should_quit: false,
+            next_upload_id: 1,
+            dirty: true,
+        }
+    }
+
+    fn tab_bar_row(&self) -> Option<u16> {
+        if self.grid.rows == 0 {
+            return None;
+        }
+        match self.config.tabs.position {
+            TabsPosition::Top => Some(0),
+            TabsPosition::Bottom => Some(self.grid.rows - 1),
+        }
+    }
+
+    fn panes(&self) -> Vec<CellRect> {
+        pane_rects(&self.grid, self.tab_bar_row())
+    }
+
+    fn content_rect(&self) -> CellRect {
+        if self.grid.cols == 0 || self.grid.rows == 0 {
+            return CellRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            };
+        }
+        let bar = self.tab_bar_row();
+        let height = if bar.is_some() {
+            self.grid.rows.saturating_sub(1)
+        } else {
+            self.grid.rows
+        };
+        let y = if bar == Some(0) { 1 } else { 0 };
+        CellRect {
+            x: 0,
+            y,
+            width: self.grid.cols,
+            height,
+        }
+    }
+
+    fn apply_message(&mut self, message: Message) {
+        match message {
+            Message::Full(full) => {
+                if self.grid.apply_full(&full).is_ok() {
+                    self.selection = None;
+                    self.dirty = true;
+                }
+            }
+            Message::Cells(cells) => {
+                self.grid.apply_cells(&cells);
+                self.dirty = true;
+            }
+            Message::Cursor(cursor) => {
+                self.grid.apply_cursor(&cursor);
+                self.dirty = true;
+            }
+            Message::GraphicsImage(image) => {
+                if self.graphics.apply_image(&image) {
+                    self.dirty = true;
+                }
+            }
+            Message::GraphicsPlace(place) => {
+                self.graphics.apply_place(place);
+                self.dirty = true;
+            }
+            Message::GraphicsRemove(remove) => {
+                self.graphics.apply_remove(&remove);
+                self.dirty = true;
+            }
+            Message::UploadResult(UploadResult {
+                ok: false, message, ..
+            }) => {
+                self.pending_dialog = Some(upload::upload_failure_text(&message));
+            }
+            Message::Error(error) => {
+                self.error = Some(error.message);
+                self.should_quit = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn send(&self, message: Message) {
+        let _ = self.writer_tx.send(message);
+    }
+
+    fn resize_client(&mut self, hwnd: Hwnd) {
+        let mut rect = Rect::default();
+        // SAFETY: rect is a valid out pointer.
+        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+            return;
+        }
+        let cols = ((rect.right - rect.left).max(1) / self.cell_w.max(1)).max(1) as u16;
+        let rows = ((rect.bottom - rect.top).max(1) / self.cell_h.max(1)).max(1) as u16;
+        let (cw, ch) = self.theme.cell_size_px();
+        self.send(Message::Resize(Resize {
+            cols,
+            rows,
+            cell_w_px: cw,
+            cell_h_px: ch,
+        }));
+    }
+
+    fn font_for(&mut self, hdc: Hdc, text: &str) -> Hfont {
+        let families = self.theme.font_families();
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let first = utf16.first().copied().unwrap_or(b' ' as u16);
+        let font_height = -i32::from(self.theme.font_px());
+        for family in &families {
+            let font = *self.fonts.entry(family.clone()).or_insert_with(|| {
+                let face = wide(family);
+                // SAFETY: face is a NUL-terminated wide string valid for the call.
+                unsafe {
+                    CreateFontW(
+                        font_height,
+                        0,
+                        0,
+                        0,
+                        400,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        face.as_ptr(),
+                    )
+                }
+            });
+            if font.is_null() {
+                continue;
+            }
+            // SAFETY: font and hdc are valid GDI handles; first is a single UTF-16 unit.
+            unsafe {
+                let previous = SelectObject(hdc, font);
+                let mut glyph = 0u16;
+                let result =
+                    GetGlyphIndicesW(hdc, &first, 1, &mut glyph, GGI_MARK_NONEXISTING_GLYPH);
+                SelectObject(hdc, previous);
+                if result != u32::MAX && glyph != 0xFFFF {
+                    return font;
+                }
+            }
+        }
+        *self
+            .fonts
+            .entry(families[0].clone())
+            .or_insert(std::ptr::null_mut())
+    }
+
+    fn upload_paths(&mut self, paths: Vec<PathBuf>) {
+        if !upload::upload_allowed(self.remote_ssh) {
+            return;
+        }
+        for path in upload::filter_file_paths(paths) {
+            let Ok(candidate) = UploadCandidate::for_file(&path) else {
+                continue;
+            };
+            let id = self.next_upload_id;
+            self.next_upload_id = self.next_upload_id.wrapping_add(1).max(1);
+            for message in upload::upload_messages(id, &candidate) {
+                self.send(message);
+            }
+        }
+    }
+
+    fn upload_pasted_image(&mut self, png_bytes: Vec<u8>) {
+        if !upload::upload_allowed(self.remote_ssh) {
+            return;
+        }
+        let unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let candidate = UploadCandidate::for_pasted_image(png_bytes, unix_ms);
+        let id = self.next_upload_id;
+        self.next_upload_id = self.next_upload_id.wrapping_add(1).max(1);
+        for message in upload::upload_messages(id, &candidate) {
+            self.send(message);
+        }
+    }
+}
+
+thread_local! {
+    static WINDOW_STATE: RefCell<Option<WindowState>> = const { RefCell::new(None) };
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn rgb_ref(color: termina_core::config::Rgb) -> u32 {
+    u32::from(color.r) | (u32::from(color.g) << 8) | (u32::from(color.b) << 16)
+}
+
+/// Run the native client window over an already-handshaken connection.
+pub async fn run<R, W>(
+    mut reader: R,
+    mut writer: W,
+    config: Config,
+    remote_ssh: bool,
+) -> Result<(), GuiError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let keymap =
+        Keymap::from_config(&config.keys).map_err(|error| GuiError::Failed(error.to_string()))?;
+    let (update_tx, update_rx) = channel::<ModelUpdate>();
+    let (writer_tx, mut writer_rx) = unbounded_channel::<Message>();
+
+    let reader_tx = update_tx.clone();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match read_client_message(&mut reader).await {
+                Ok(Some(message)) => {
+                    if reader_tx.send(ModelUpdate::Message(message)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = reader_tx.send(ModelUpdate::Closed(Err(
+                        "connection lost: server closed the connection".to_string(),
+                    )));
+                    break;
+                }
+                Err(error) => {
+                    let _ = reader_tx.send(ModelUpdate::Closed(Err(format!(
+                        "connection lost: {error}"
+                    ))));
+                    break;
+                }
+            }
+        }
+    });
+    let writer_update_tx = update_tx;
+    let writer_task = tokio::spawn(async move {
+        while let Some(message) = writer_rx.recv().await {
+            if let Err(error) = write_client_message(&mut writer, &message).await {
+                let _ = writer_update_tx.send(ModelUpdate::Closed(Err(format!(
+                    "connection lost: {error}"
+                ))));
+                break;
+            }
+        }
+    });
+
+    let result = run_window_loop(config, keymap, remote_ssh, writer_tx, update_rx);
+    reader_task.abort();
+    writer_task.abort();
+    result
+}
+
+fn run_window_loop(
+    config: Config,
+    keymap: Keymap,
+    remote_ssh: bool,
+    writer_tx: UnboundedSender<Message>,
+    updates_rx: Receiver<ModelUpdate>,
+) -> Result<(), GuiError> {
+    let state = WindowState::new(config, keymap, remote_ssh, writer_tx, updates_rx);
+    let (cw, ch) = state.theme.cell_size_px();
+    WINDOW_STATE.with(|cell| *cell.borrow_mut() = Some(state));
+
+    let class_name = wide("TerminaNativeWindow");
+    let title = wide("termina");
+    let class = WndClassW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        wnd_proc: window_proc,
+        class_extra: 0,
+        window_extra: 0,
+        // SAFETY: null module handle means the current process image.
+        instance: unsafe { GetModuleHandleW(std::ptr::null()) },
+        icon: std::ptr::null_mut(),
+        cursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16) },
+        background: std::ptr::null_mut(),
+        menu_name: std::ptr::null(),
+        class_name: class_name.as_ptr(),
+    };
+    unsafe {
+        let _ = RegisterClassW(&class);
+    }
+    let (chrome_enabled, opacity) = {
+        WINDOW_STATE.with(|cell| {
+            let borrow = cell.borrow();
+            let state = borrow.as_ref().expect("state installed");
+            (state.config.chrome.enabled, state.theme.opacity)
+        })
+    };
+    let style = chrome::win32_style(chrome_enabled) | chrome::WS_VISIBLE;
+    let ex_style = chrome::win32_ex_style(chrome_enabled, opacity);
+    let width = i32::from(cw) * 80;
+    let height = i32::from(ch) * 24;
+    // SAFETY: class_name/title are NUL-terminated wide strings; widths are positive.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            style,
+            100,
+            100,
+            width.max(1),
+            height.max(1),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        )
+    };
+    if hwnd.is_null() {
+        WINDOW_STATE.with(|cell| {
+            cell.borrow_mut().take();
+        });
+        return Err(GuiError::Unavailable(
+            "native window init failed".to_string(),
+        ));
+    }
+    unsafe {
+        if ex_style & chrome::WS_EX_LAYERED != 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, 0, layered_alpha(opacity), LWA_ALPHA);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+        DragAcceptFiles(hwnd, 1);
+        let _ = SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, std::ptr::null());
+    }
+    resize_and_send(hwnd);
+
+    let mut msg = Msg {
+        hwnd: std::ptr::null_mut(),
+        message: 0,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt: Point::default(),
+    };
+    // SAFETY: standard Win32 message pump; msg is valid for the loop.
+    unsafe {
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    let error = WINDOW_STATE.with(|cell| cell.borrow_mut().take().and_then(|state| state.error));
+    match error {
+        Some(message) => Err(GuiError::Failed(message)),
+        None => Ok(()),
+    }
+}
+
+fn resize_and_send(hwnd: Hwnd) {
+    WINDOW_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(state) = borrow.as_mut() {
+            state.resize_client(hwnd);
+        }
+    });
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: Hwnd,
+    message: u32,
+    wparam: Wparam,
+    lparam: Lparam,
+) -> Lresult {
+    unsafe {
+        match message {
+            WM_CLOSE => {
+                WINDOW_STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    if let Some(state) = borrow.as_mut() {
+                        state.send(Message::Command(Command::Detach));
+                        state.should_quit = true;
+                    }
+                });
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_SIZE => {
+                resize_and_send(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_TIMER => {
+                let mut show_dialog: Option<String> = None;
+                WINDOW_STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(state) = borrow.as_mut() else {
+                        return;
+                    };
+                    while let Ok(update) = state.updates_rx.try_recv() {
+                        match update {
+                            ModelUpdate::Message(message) => state.apply_message(message),
+                            ModelUpdate::Closed(result) => {
+                                if let Err(detail) = result {
+                                    state.error = Some(detail);
+                                    state.should_quit = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(dialog) = state.pending_dialog.take() {
+                        show_dialog = Some(dialog);
+                    }
+                    if state.should_quit {
+                        DestroyWindow(hwnd);
+                    } else if state.dirty {
+                        state.dirty = false;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                });
+                if let Some(dialog) = show_dialog {
+                    let title = wide("termina");
+                    let text = wide(&dialog);
+                    MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+                }
+                0
+            }
+            WM_PAINT => {
+                paint_window(hwnd);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = mouse_xy(lparam);
+                WINDOW_STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    if let Some(state) = borrow.as_mut() {
+                        let col = (x / state.cell_w.max(1)).max(0) as u16;
+                        let row = (y / state.cell_h.max(1)).max(0) as u16;
+                        let panes = state.panes();
+                        state.selection = selection::begin(&state.grid, &panes, row, col);
+                        state.dragging = state.selection.is_some();
+                        state.dirty = true;
+                    }
+                });
+                if is_dragging() {
+                    SetCapture(hwnd);
+                }
+                0
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = mouse_xy(lparam);
+                WINDOW_STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    if let Some(state) = borrow.as_mut()
+                        && state.dragging
+                        && let Some(selection) = state.selection
+                    {
+                        let col = (x / state.cell_w.max(1)).max(0) as u16;
+                        let row = (y / state.cell_h.max(1)).max(0) as u16;
+                        state.selection = Some(selection::update(selection, row, col));
+                        state.dirty = true;
+                    }
+                });
+                0
+            }
+            WM_LBUTTONUP => {
+                WINDOW_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.dragging = false;
+                        state.dirty = true;
+                    }
+                });
+                ReleaseCapture();
+                0
+            }
+            WM_KEYDOWN => {
+                let posted = handle_keydown(hwnd, wparam as i32);
+                if posted {
+                    0
+                } else {
+                    DefWindowProcW(hwnd, message, wparam, lparam)
+                }
+            }
+            WM_CHAR => {
+                if let Some(character) = char::from_u32(wparam as u32)
+                    && character >= ' '
+                {
+                    let mut bytes = [0u8; 4];
+                    let encoded = character.encode_utf8(&mut bytes);
+                    WINDOW_STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.send(upload::paste_text_message(encoded));
+                        }
+                    });
+                }
+                0
+            }
+            WM_DROPFILES => {
+                let hdrop = wparam as Hdrop;
+                let paths = hdrop_paths(hdrop);
+                DragFinish(hdrop);
+                WINDOW_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.upload_paths(paths);
+                    }
+                });
+                0
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+fn is_dragging() -> bool {
+    WINDOW_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|state| state.dragging)
+            .unwrap_or(false)
+    })
+}
+
+fn mouse_xy(lparam: Lparam) -> (i32, i32) {
+    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+fn key_down(vk: i32) -> bool {
+    // SAFETY: GetKeyState is valid for any virtual-key code.
+    (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0
+}
+
+fn vk_to_key(vk: i32) -> Option<KeyCode> {
+    Some(match vk {
+        VK_BACK => KeyCode::Backspace,
+        VK_TAB => KeyCode::Tab,
+        VK_RETURN => KeyCode::Enter,
+        VK_ESCAPE => KeyCode::Escape,
+        VK_SPACE => KeyCode::Space,
+        VK_PRIOR => KeyCode::PageUp,
+        VK_NEXT => KeyCode::PageDown,
+        VK_END => KeyCode::End,
+        VK_HOME => KeyCode::Home,
+        VK_LEFT => KeyCode::Left,
+        VK_UP => KeyCode::Up,
+        VK_RIGHT => KeyCode::Right,
+        VK_DOWN => KeyCode::Down,
+        VK_INSERT => KeyCode::Insert,
+        VK_DELETE => KeyCode::Delete,
+        VK_F1..=VK_F12 => KeyCode::F((vk - VK_F1 + 1) as u8),
+        0x41..=0x5A => KeyCode::Char((vk as u8) + (b'a' - b'A')),
+        0x30..=0x39 => KeyCode::Char(vk as u8),
+        _ => return None,
+    })
+}
+
+fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
+    let ctrl = key_down(VK_CONTROL);
+    let alt = key_down(VK_MENU);
+    let shift = key_down(VK_SHIFT);
+    let mut mods = Mods::default();
+    if ctrl {
+        mods = mods.union(Mods::CTRL);
+    }
+    if alt {
+        mods = mods.union(Mods::ALT);
+    }
+    if shift {
+        mods = mods.union(Mods::SHIFT);
+    }
+    if ctrl && !alt && vk == VK_C && shift {
+        copy_selection_to_clipboard(hwnd);
+        return true;
+    }
+    if ctrl && !alt && vk == VK_V {
+        paste_clipboard(hwnd);
+        return true;
+    }
+    let Some(key) = vk_to_key(vk) else {
+        return false;
+    };
+    let printable = matches!(key, KeyCode::Char(_) | KeyCode::Space);
+    if printable && !ctrl && !alt {
+        // Plain typing is delivered through WM_CHAR as literal input.
+        return false;
+    }
+    let chord = KeyChord { mods, key };
+    let mut detach = false;
+    WINDOW_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            match handle_key_chord(&state.keymap, &mut state.mapper, chord) {
+                KeyAction::Command(command) => {
+                    state.send(Message::Command(command));
+                    if command == Command::Detach {
+                        detach = true;
+                    }
+                }
+                KeyAction::Key(chord) => {
+                    state.send(Message::Key {
+                        mods: chord.mods,
+                        key: chord.key,
+                    });
+                }
+                KeyAction::Copy => {
+                    copy_selection_to_clipboard(hwnd);
+                }
+                KeyAction::Ignore => {}
+            }
+        }
+    });
+    if detach {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+    true
+}
+
+fn copy_selection_to_clipboard(hwnd: Hwnd) {
+    let text = WINDOW_STATE.with(|cell| {
+        cell.borrow().as_ref().and_then(|state| {
+            let selection = state.selection?;
+            let text = selection::selected_text(&state.grid, selection);
+            (!text.is_empty()).then_some(text)
+        })
+    });
+    let Some(text) = text else {
+        return;
+    };
+    let utf16 = selection::clipboard_utf16(&text);
+    let mut units = utf16;
+    units.push(0);
+    let bytes = units.len() * 2;
+    // SAFETY: clipboard ownership is taken and released within this function.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return;
+        }
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if memory.is_null() {
+            CloseClipboard();
+            return;
+        }
+        let pointer = GlobalLock(memory) as *mut u16;
+        if pointer.is_null() {
+            CloseClipboard();
+            return;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len());
+        GlobalUnlock(memory);
+        EmptyClipboard();
+        if SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+            CloseClipboard();
+            return;
+        }
+        CloseClipboard();
+    }
+}
+
+fn paste_clipboard(hwnd: Hwnd) {
+    // SAFETY: clipboard is opened/closed within this call; handles are checked for null.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return;
+        }
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if !handle.is_null() {
+                let pointer = GlobalLock(handle) as *const u16;
+                if !pointer.is_null() {
+                    let units = GlobalSize(handle) / 2;
+                    let slice = std::slice::from_raw_parts(pointer, units);
+                    let text = String::from_utf16_lossy(slice);
+                    let text = text.trim_end_matches('\0').to_string();
+                    GlobalUnlock(handle);
+                    WINDOW_STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.send(upload::paste_text_message(&text));
+                        }
+                    });
+                }
+            }
+            CloseClipboard();
+            return;
+        }
+        if IsClipboardFormatAvailable(CF_DIB) != 0 {
+            let handle = GetClipboardData(CF_DIB);
+            let mut bytes = Vec::new();
+            if !handle.is_null() {
+                let pointer = GlobalLock(handle) as *const u8;
+                if !pointer.is_null() {
+                    let size = GlobalSize(handle);
+                    bytes.extend_from_slice(std::slice::from_raw_parts(pointer, size));
+                    GlobalUnlock(handle);
+                }
+            }
+            CloseClipboard();
+            if let Ok(png_bytes) = upload::dib_to_png(&bytes) {
+                WINDOW_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.upload_pasted_image(png_bytes);
+                    }
+                });
+            }
+            return;
+        }
+        if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+            let handle = GetClipboardData(CF_HDROP);
+            let paths = if handle.is_null() {
+                Vec::new()
+            } else {
+                hdrop_paths(handle)
+            };
+            CloseClipboard();
+            WINDOW_STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.upload_paths(paths);
+                }
+            });
+            return;
+        }
+        CloseClipboard();
+    }
+}
+
+fn hdrop_paths(hdrop: Hdrop) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    // SAFETY: hdrop is a valid HDROP for the duration of this call.
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0) };
+    for index in 0..count {
+        // SAFETY: index is within the list; null buffer queries the required length.
+        let length = unsafe { DragQueryFileW(hdrop, index, std::ptr::null_mut(), 0) };
+        if length == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        // SAFETY: buffer is large enough for length units plus terminator.
+        let copied = unsafe { DragQueryFileW(hdrop, index, buffer.as_mut_ptr(), length + 1) };
+        if copied == 0 {
+            continue;
+        }
+        let path = String::from_utf16_lossy(&buffer[..copied as usize]);
+        paths.push(PathBuf::from(path));
+    }
+    paths
+}
+
+fn paint_window(hwnd: Hwnd) {
+    let mut paint = PaintStruct {
+        hdc: std::ptr::null_mut(),
+        erase: 0,
+        paint: Rect::default(),
+        restore: 0,
+        inc_update: 0,
+        reserved: [0; 32],
+    };
+    // SAFETY: BeginPaint returns a valid HDC for the paint cycle.
+    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+    if hdc.is_null() {
+        return;
+    }
+    WINDOW_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(state) = borrow.as_mut() {
+            paint_state(hdc, hwnd, state);
+        }
+    });
+    unsafe {
+        EndPaint(hwnd, &paint);
+    }
+}
+
+fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState) {
+    let background = rgb_ref(state.theme.background);
+    let cursor_color = rgb_ref(state.theme.cursor);
+    let mut client = Rect::default();
+    // SAFETY: client is a valid out pointer.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+        let brush = CreateSolidBrush(background);
+        FillRect(hdc, &client, brush);
+        DeleteObject(brush);
+        SetBkMode(hdc, TRANSPARENT);
+    }
+    let spans: Vec<(u16, u16, u16)> = state.selection.map(selection::spans).unwrap_or_default();
+    let cell_w = state.cell_w.max(1);
+    let cell_h = state.cell_h.max(1);
+    let cols = state.grid.cols;
+    let rows = state.grid.rows;
+    for row in 0..rows {
+        for col in 0..cols {
+            let Some(cell) = state.grid.cell(row, col).cloned() else {
+                continue;
+            };
+            if cell.width == 0 {
+                continue;
+            }
+            let mut fg = resolve_color(cell.fg, &state.theme.palette, state.theme.foreground);
+            let mut bg = resolve_color(cell.bg, &state.theme.palette, state.theme.background);
+            if cell.attrs & termina_proto::attrs::REVERSE != 0 {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let selected = spans
+                .iter()
+                .any(|(span_row, start, end)| *span_row == row && col >= *start && col <= *end);
+            let bg_color = if selected { state.theme.selection } else { bg };
+            let x = i32::from(col) * cell_w;
+            let y = i32::from(row) * cell_h;
+            let rect = Rect {
+                left: x,
+                top: y,
+                right: x + cell_w,
+                bottom: y + cell_h,
+            };
+            // SAFETY: GDI handles and rect are valid for the paint cycle.
+            unsafe {
+                let brush = CreateSolidBrush(rgb_ref(bg_color));
+                FillRect(hdc, &rect, brush);
+                DeleteObject(brush);
+                SetTextColor(hdc, rgb_ref(fg));
+            }
+            if !cell.text.is_empty() && cell.text != " " {
+                let font = state.font_for(hdc, &cell.text);
+                let units: Vec<u16> = cell.text.encode_utf16().collect();
+                // SAFETY: font and wide text buffer are valid; TextOutW uses the UTF-16 length.
+                unsafe {
+                    let previous = if font.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        SelectObject(hdc, font)
+                    };
+                    TextOutW(hdc, x, y, units.as_ptr(), units.len() as i32);
+                    if !previous.is_null() {
+                        SelectObject(hdc, previous);
+                    }
+                }
+            }
+        }
+    }
+    // Kitty graphics composited at cell coordinates, clipped to each pane rectangle.
+    let panes = state.panes();
+    let content = state.content_rect();
+    let visible = state.graphics.visible_placements(&panes, content);
+    for image in visible {
+        let Some(stored) = state.graphics.images.get(&image.image_id) else {
+            continue;
+        };
+        let width = stored.width_px as usize;
+        let height = stored.height_px as usize;
+        if width == 0
+            || height == 0
+            || stored.rgba.len() < width.saturating_mul(height).saturating_mul(4)
+        {
+            continue;
+        }
+        let mut bgra = vec![0u8; width * height * 4];
+        for (index, pixel) in stored
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(width * height)
+            .enumerate()
+        {
+            let [r, g, b, a] = *pixel;
+            let offset = index * 4;
+            bgra[offset] = b;
+            bgra[offset + 1] = g;
+            bgra[offset + 2] = r;
+            bgra[offset + 3] = a;
+        }
+        let dest_x = i32::from(image.col) * cell_w + image.off_x_px.max(0);
+        let dest_y = i32::from(image.row) * cell_h + image.off_y_px.max(0);
+        let dest_w = (image.cols as i32 * cell_w - image.off_x_px.max(0)).max(1);
+        let dest_h = (image.rows as i32 * cell_h - image.off_y_px.max(0)).max(1);
+        let info = BitmapInfo {
+            header: BitmapInfoHeader {
+                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                width: width as i32,
+                height: -(height as i32),
+                planes: 1,
+                bit_count: 32,
+                compression: 0,
+                size_image: 0,
+                x_pels_per_meter: 0,
+                y_pels_per_meter: 0,
+                clr_used: 0,
+                clr_important: 0,
+            },
+            colors: [0],
+        };
+        // SAFETY: bgra matches the DIB dimensions and source crop is within the image.
+        unsafe {
+            StretchDIBits(
+                hdc,
+                dest_x,
+                dest_y,
+                dest_w,
+                dest_h,
+                image.source.x as i32,
+                image.source.y as i32,
+                image.source.width as i32,
+                image.source.height as i32,
+                bgra.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+    if let Some(cursor) = state.grid.cursor.as_ref()
+        && cursor.visible
+        && cursor.row < rows
+        && cursor.col < cols
+    {
+        let x = i32::from(cursor.col) * cell_w;
+        let y = i32::from(cursor.row) * cell_h;
+        let rect = match cursor.shape {
+            termina_proto::CursorShape::Block => Rect {
+                left: x,
+                top: y,
+                right: x + cell_w,
+                bottom: y + cell_h,
+            },
+            termina_proto::CursorShape::Bar => Rect {
+                left: x,
+                top: y,
+                right: x + 2.min(cell_w),
+                bottom: y + cell_h,
+            },
+            termina_proto::CursorShape::Underline => Rect {
+                left: x,
+                top: y + cell_h - 2,
+                right: x + cell_w,
+                bottom: y + cell_h,
+            },
+        };
+        // SAFETY: GDI brush is created and deleted in the same paint cycle.
+        unsafe {
+            let brush = CreateSolidBrush(cursor_color);
+            FillRect(hdc, &rect, brush);
+            DeleteObject(brush);
+        }
+    }
+}
