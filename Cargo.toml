@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/termina-core", "crates/termina-proto", "crates/termina-ghostty-sys"]
+members = ["crates/termina-core", "crates/termina-proto", "crates/termina-ghostty-sys", "crates/termina-tui"]
 
 [workspace.dependencies]
 tokio = "1"
