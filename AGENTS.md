@@ -81,6 +81,47 @@ commit. Order: the code, then this file, then `docs/`, then `.agents/skills/`, t
 under `specs/` are contracts while they execute; memory is recalled by similarity and supplements
 the pages, never replaces one.
 
+## Product Stance — Simple but Capable, Not Agentic
+
+`termina` is deliberately simple in surface and capable in what a terminal user needs: tabs, panes,
+a cell-rendered tab bar, config, Kitty graphics and remote upload. Keep the interface and codebase
+small; every feature must justify its screen space and complexity against a concrete terminal-user
+need.
+
+- **Never call it agentic.** `termina` is not an "agentic terminal multiplexer". Do not describe
+  it that way in docs, strings or comments, and do not add AI agents, agent orchestration,
+  prompt/chat panes, workflow dashboards, plugin marketplaces or cloud accounts.
+- **Capable also means headless CLI control.** Sessions, panes and the processes inside them are
+  drivable from `termina session ...`, `termina tab ...` and `termina pane ...` without a GUI, TUI
+  or TTY. Output is plain line-oriented text; headless control adds no dashboards, status bars,
+  spinners or chrome. A control connection is not an attached viewer and does not consume the
+  one-attached-client slot.
+- **BSP-style panes.** One new-pane action splits the focused pane: the new pane opens to its right
+  when the focused pane is at least as wide as tall, otherwise below it. No manual split-direction
+  or ratio-layout commands; pane ids are stable, never reused.
+- **libghostty only.** `termina` uses libghostty, built from the pinned vendored source with the
+  pinned Zig toolchain, as its only terminal engine. No runtime library loader, no hand-written ABI,
+  no fallback or alternative terminal emulator.
+- **Kitty-like native window.** The native client is a plain OS window with only the platform's
+  standard title bar; `chrome.enabled = false` hides the title bar, border and controls. No custom
+  header bars, toolbars, sidebars or client-drawn window chrome. TUI has no upload capability.
+- **v0.1 scope.** First ship the daemon, pinned libghostty, tabs with BSP panes, TUI (including
+  Kitty rendering clipped per pane), headless CLI and a minimal Windows native client (Win32 title
+  bar, Kitty compositing, drop/paste uploads). Linux GTK4 and macOS AppKit native clients follow
+  later using the same plain-window rule.
+- **Uploads and keymap stay small.** Uploads accept any regular file (documents, images, plaintext)
+  up to `upload.max_mb` (default 20, configurable 1…4096), created exclusively and never injected on
+  failure. Keybinding modifiers are `ctrl`/`alt`/`shift` only with letters, digits and named keys;
+  no `super` or punctuation chords.
+- **Resume is normal while the server lives.** If the daemon/session owner still holds the
+  session's processes, reattaching resumes it normally: the same tabs, live panes, scrollback and
+  terminal contents are there. Detaching never kills them.
+- **No resurrect once the processes are gone.** After a daemon/server restart or a machine reboot,
+  the processes are gone. Never restore exited processes, tabs, layouts or scrollback from disk;
+  attaching to that session name starts a fresh session.
+- **No clutter.** No sidebars, status widgets, session lists, badges, dashboards or custom window
+  chrome; terminal behaviour lives in the cell grid and config.
+
 ## Code Generation Rules — Ponytail
 
 Take the `ponytail` skill's ladder before writing code; read every place the change must reach
@@ -149,6 +190,8 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
 ## Code Review Checklist
 
 - [ ] No TODO or placeholder code; no dead-code suppression, no underscore variables; everything used.
+- [ ] Product stance respected: simple but capable, never described as agentic, no dead-session
+      resurrection.
 - [ ] Assumptions stated, tradeoffs surfaced, success criteria verified, changes surgical.
 - [ ] Memory consulted (`bun run memread`) and updated if durable; matching skill read; every skill
       or docs page made stale updated; touched `SKILL.md` ≤ 4,500 chars (`wc -m`).
