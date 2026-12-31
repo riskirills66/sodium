@@ -1,0 +1,7 @@
+/target
+
+# closed-loop local state and secrets
+.env
+.env.*
+!.env.example
+/.agents/live/
