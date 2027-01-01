@@ -114,10 +114,13 @@ status/tab row.
 
 THE SYSTEM SHALL NOT collect or transmit telemetry or usage data.
 
-### R12 — One attached client per session
+### R12 — Multiple attached viewers per session
 
-IF a client attempts to attach to a session that already has an attached client
-THEN THE SYSTEM SHALL reject the attach with a clear message and leave the session unchanged.
+WHEN a viewer attaches to a session that already has attached viewers
+THE SYSTEM SHALL attach it to the same session alongside them and keep every existing viewer
+attached, sharing tabs, active tab, panes, focus and terminal contents; the grid follows the most
+recently active viewer's window size and each viewer has its own scrollback view (see
+`specs/multi-client-attach`).
 
 ### R13 — TUI attach
 
@@ -329,9 +332,9 @@ TUI or raw mode, or requiring a TTY, and print only plain result text or errors.
 
 ### R49 — Control while attached
 
-WHILE a client is attached to a session
+WHILE one or more viewers are attached to a session
 THE SYSTEM SHALL accept headless control commands for that session, and control connections SHALL
-NOT count as attached clients for R12.
+NOT count as attached viewers for R12.
 
 ### R50 — Session new
 
@@ -341,8 +344,8 @@ THE SYSTEM SHALL create a session with one running pane and no attached client.
 ### R51 — Session list
 
 WHEN the user runs `sodium session list`
-THE SYSTEM SHALL print one line per live session with its name, pane count and whether a client is
-attached, and print nothing when no session exists.
+THE SYSTEM SHALL print one line per live session with its name, pane count and whether at least one
+viewer is attached, and print nothing when no session exists.
 
 ### R52 — Session kill
 
@@ -600,7 +603,7 @@ leave all running settings unchanged.
 | describing or marketing sodium as an agentic terminal multiplexer | the product is simple and capable, not an agent harness |
 | sidebars, drawers, separate status bars/HUD, dashboards, session badges, a persistent session list | the brief requires zero session indicators; sessions are addressed by name; configured widgets live only in the single cell status/tab row |
 | local file upload or copy | local drops and file-list pastes insert shell-quoted paths (R88); only remote SSH targets upload (R21) |
-| multiple attached viewers on one session | not requested; one attached client keeps keymap and viewport state unambiguous, but headless control connections are allowed and do not count as attached |
+| independent per-viewer active tab/window (grouped sessions) | viewers of one session share its state; separate views are separate sessions. Multiple viewers of one session are supported per `specs/multi-client-attach` |
 | session resurrection after a daemon/server restart or machine reboot | that restart or reboot ends the processes; no tabs, processes, layouts, scrollback or terminal contents are restored from disk (R47) |
 | manual split-direction commands | panes auto-split BSP-style from the single new-pane action; tiled pane `resize-pane`/`swap-pane` are specified in `specs/pane-resize-swap`, and zoom/floating panes in `specs/pane-zoom-floating` |
 | starting a pane without its shell (`pane new -- command`) | panes run the resolved shell; commands are sent with `pane run` |

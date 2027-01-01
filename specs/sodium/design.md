@@ -112,9 +112,9 @@ all defaults apply (R29). Ownership when the client is remote (R26):
 
 `reload-config` (aliases `reload`, `source-file`) re-runs the strict loader in the daemon and
 applies daemon-owned settings to live sessions, then sends `ReloadConfig` (protocol v5; current
-wire version is 8) so each
-attached client re-runs its own local loader and applies client-owned settings live; clients reply
-`TabsPosition` when `tabs.position` changed so the daemon follows the client edge (R90). The
+wire version is 10) so each
+attached viewer re-runs its own local loader and applies client-owned settings live; a viewer whose
+`tabs.position` changed sends `TabsPosition`, which applies session-wide to every viewer (R90). The
 reload is atomic: an invalid config or Lua fails the command with the loader message before any
 state changes, and a remote daemon never reads the client's config file.
 
@@ -294,8 +294,8 @@ the first; closing the last pane closes the tab (R7/R8 apply). Kitty placements 
 their pane's rect and offset by the pane origin + tab-bar row.
 
 **Control and lifecycle.** `sodium session`, `sodium tab` and `sodium pane` are short-lived
-control connections (not attached viewers): they work with or without an attached client and never
-consume the attached slot (R48, R49). They run the same core operations as key actions: session
+control connections (not attached viewers): they work with or without attached viewers and never
+consume a viewer slot (R48, R49). They run the same core operations as key actions: session
 new/list/kill (R50–R52), tab list/new/select/close (R70–R73), pane list/new/select/close
 (R53–R56), literal input, key encoding, run and capture (R57–R60). All pane targets use stable
 pane ids; omitted `--pane` means the focused pane of the active tab; tabs are targeted by 1-based
@@ -303,7 +303,7 @@ index. `tab new` prints `<tab-index>\t<pane-id>`; `pane new` prints `<pane-id>`;
 `tab close` closes its panes and if it was the last tab ends the session; `session kill` and
 closing the last pane terminate each pane's process (SIGTERM/SIGHUP to its process group on Unix
 where supported, ConPTY/process close on Windows; detached descendants may survive), send
-`Error { code: 7, message: "session ended" }` to an attached client and close it. Session names
+`Error { code: 7, message: "session ended" }` to every attached viewer and close it. Session names
 must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; invalid names fail before any state change (R74).
 Control limits: `capture --lines` is 1..=10,000 (R79); uploads are capped at `upload.max_mb`
 (default 20 MiB, configurable 1..=4096) (R80); Kitty
@@ -324,9 +324,16 @@ and transient upload temp files; upload temps are unlinked on failure/abort and 
 owned by the remote user.
 
 Session model: `HashMap<session_name, Session>`; a `Session` owns ordered `Tab`s, each with its
-pane tree, focused pane, and tab-bar edge; it also stores the active tab index, an optional
-attached client slot, and the control lock. Control connections are not stored in the attached
-slot. A session starts with one tab/one pane unless the shell cannot start (R39).
+pane tree, focused pane, and tab-bar edge; it also stores the active tab index, a list of attached
+viewers (each with an id, wake handle, reported window size, activity stamp and graphics removal
+sequence; see `specs/multi-client-attach`), and the control lock. The composed grid and pane PTYs
+are sized to the most recently active viewer's reported size (`latest`-activity policy; attach,
+keys, paste, mouse input or a command make a viewer active, scrolling does not, resize updates only
+that viewer's size, and the most recently active remaining viewer takes over when the active one
+leaves). Each viewer has its own scrollback view of the focused pane, pinned to content while
+output arrives and reset to the bottom on view changes and grid resizes; outer viewers letterbox
+or clip the shared grid without distortion. Control connections are not stored as viewers. A
+session starts with one tab/one pane unless the shell cannot start (R39).
 
 ## API
 
@@ -346,7 +353,7 @@ They load and validate config, auto-start the local daemon if no socket is liste
 over the local socket/named pipe or `--ssh <target>` (R62), send `ControlHello` then
 `ControlRequest`/`ControlResult`, and print plain stdout with no window, raw mode, TTY requirement
 or decoration (R48). They are independent of attached viewers: any number of control connections
-may run, including while a client is attached, and they never consume the attached slot (R49).
+may run, including while viewers are attached, and they never count as attached viewers (R49).
 Exit codes: `0` success, `1` target/daemon/protocol failure, `2` usage/config/invalid argument.
 Errors go to stderr as ordinary text; output is plain text/TSV, never JSON (non-goal). A `--pane`
 target is a stable pane id and defaults to the focused pane of the active tab; tabs are addressed
@@ -356,15 +363,15 @@ by 1-based index; session names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (R7
 |---|---|
 | `sodium session new <name>` | Create a session with one tab/one pane running the resolved shell and no attached client; print nothing (R50). |
 | `sodium session list` | Lines `<name>\t<panes>\t<attached 0|1>`, sorted by name; print nothing and succeed when no session exists (R51). |
-| `sodium session kill <name>` | Close every pane (process and process group where supported), remove the session, and disconnect any attached client with `session ended` (R52). |
+| `sodium session kill <name>` | Close every pane (process and process group where supported), remove the session, and disconnect every attached viewer with `session ended` (R52). |
 | `sodium tab list <session>` | Lines `<index>\t<active|inactive>\t<panes>`, sorted by index (R70). |
 | `sodium tab new <session>` | Create a tab with one pane running the resolved shell, make it active, print `<index>\t<pane-id>` (R71). |
-| `sodium tab select <session> <index>` | Make that tab active and show its focused pane to any attached client (R72). |
-| `sodium tab close <session> <index>` | Close all panes in the tab, remove it; last tab ends the session and disconnects any client (R73). |
+| `sodium tab select <session> <index>` | Make that tab active and show its focused pane to every attached viewer (R72). |
+| `sodium tab close <session> <index>` | Close all panes in the tab, remove it; last tab ends the session and disconnects every attached viewer (R73). |
 | `sodium pane list <session>` | Lines `<pane-id>\t<tab-index>\t<focused|unfocused>\t<pid>`, sorted by pane id (R53, R65). |
 | `sodium pane new <session>` | Auto-split the focused pane of the active tab per R66, focus the new pane, print its stable pane id (R54, R66). |
-| `sodium pane select <session> <pane-id>` | Select the tab containing that pane and focus it; an attached client follows (R55, R65). |
-| `sodium pane close <session> <pane-id>` | End that pane's process and collapse its layout; closing the last pane closes the tab; closing the last tab ends the session and disconnects any client (R56). |
+| `sodium pane select <session> <pane-id>` | Select the tab containing that pane and focus it; every attached viewer follows (R55, R65). |
+| `sodium pane close <session> <pane-id>` | End that pane's process and collapse its layout; closing the last pane closes the tab; closing the last tab ends the session and disconnects every attached viewer (R56). |
 | `sodium pane run <session> [--pane <pane-id>] -- <command>` | Write the single `<command>` argument verbatim followed by CR (`\r`) to the target pane and return immediately without waiting; print nothing (R57). |
 | `sodium pane send <session> [--pane <pane-id>] <text>` | Write the single `<text>` argument literally as UTF-8, no newline, keymap bypassed; print nothing (R58). |
 | `sodium pane key <session> [--pane <pane-id>] <key>` | Parse one key/chord (plain key or modifiers, e.g. `enter`, `ctrl+c`, `up`), encode it with the active terminal modes, write keymap-bypassed; print nothing (R59). |
@@ -445,7 +452,7 @@ Server → client:
 | `MouseTracking` | `enabled: bool`, `row`, `col`, `rows`, `cols`; focused pane reporting state and composed-grid pane rectangle, sent when it changes | R85, R86 |
 | `UploadResult` | `id: u32`, `ok: bool`, `message: String` | R22, R23 |
 
-Control connections (not attached viewers; no attached slot, no `Full`/`Cells` stream):
+Control connections (not attached viewers; never counted or stored as viewers; no `Full`/`Cells` stream):
 
 | Message | Direction | Payload | Requirements |
 |---|---|---|---|
@@ -468,11 +475,12 @@ Sessions(Vec<SessionInfo>) | Tabs(Vec<TabInfo>) | Panes(Vec<PaneInfo>) | Text(St
 `PaneInfo { id: u32, tab_index: u16, focused: bool, pid: u32 }`. `PaneInput` with trailing `\r`
 is `pane run`; without it, `pane send`. Control requests are serialized per session with the
 session lock; a mutation (tab/pane new/select/close, session kill, input) sends updated
-`Full`/`Cells`/cursor/placement frames to the attached client, while the control connection
-receives no view stream. `PaneCapture` reads the pane's viewport/scrollback without moving the
-attached client's scroll offset. `session kill`, `tab close` of the last tab and closing the last
-pane send `Error { code: 7, message: "session ended" }` to the attached client before closing it
-(R52, R56, R73). Pane creation/session caps errors use the visible-string table (R69, R82).
+`Full`/`Cells`/cursor/placement frames to every attached viewer, while the control connection
+receives no view stream. `PaneCapture` reads the pane's viewport/scrollback without moving any
+viewer's scroll offset (the shared pane terminal always stays at the live bottom). `session kill`,
+`tab close` of the last tab and closing the last pane send `Error { code: 7, message: "session
+ended" }` to every attached viewer before closing it (R52, R56, R73). Pane creation/session caps
+errors use the visible-string table (R69, R82).
 
 `Cell = { text: String (empty for a wide-char spacer), width: u8 (0, 1 or 2), fg: Color, bg: Color,
 attrs: u16 }` with attributes bold/italic/underline/reverse/strikethrough/blink/dim.
@@ -602,7 +610,7 @@ Visible strings (English only; no translations exist in this repository):
 | `capture lines must be between 1 and 10000` | invalid `--lines` (R79) |
 | `upload too large` | upload cap (R80) |
 | `usage error: <detail>` | invalid CLI argument (R61) |
-| `session ended` | attached client when the session is killed or its last pane closes (R52, R56, R73) |
+| `session ended` | every attached viewer when the session is killed or its last pane closes (R52, R56, R73) |
 
 ### Upload flow (R21–R25, R34)
 
@@ -636,17 +644,23 @@ failure and nothing is injected. An upload temp is removed when the final file i
 
 There is no web event bus. Realtime is the protocol above: after `HelloOk` the daemon sends a
 `Full` frame, then row-level `Cells` diffs plus `Cursor`, `GraphicsImage`/`GraphicsPlace`/
-`GraphicsRemove`, and `UploadResult`. Typing (`Input`/`Key`) resets the viewport to the bottom;
-`Scroll` moves the focused pane into scrollback and causes the daemon to resend changed rows and the
-visible graphics placements (R18, R67). Tab/pane changes replace the composed grid with a
-`Full`/diff and new visible placements. Only the single attached client of a session receives these
-events (R12); control connections do not receive view streams and do not count as attached (R49).
-Frame delivery is coalesced (R83): each attached client has one pending frame built from the latest
-composed state; dirty rows merge into that pending `Cells`, and if the pending change cannot be
-represented compactly or the client remains behind, it is replaced by a `Full` snapshot. The
-outbound queue is bounded and never blocks PTY reads. A detached session updates its in-memory
-terminal states and sends nothing until a client attaches; control mutations are reflected in the
-next frame/view an attached client receives.
+`GraphicsRemove`, and `UploadResult`. Every attached viewer receives these events (R12); control
+connections do not receive view streams and do not count as attached viewers (R49). `Input`/`Key`/
+paste/mouse input from a viewer resets only that viewer's scrollback view to the bottom (R15);
+`Scroll` moves only the sender's per-viewer view of the focused pane and causes the daemon to
+resend that viewer's changed rows and visible graphics placements (R13, R14, R17, R18, R67).
+Tab/pane changes replace the composed grid with a `Full`/diff and new visible placements and
+return every viewer to the bottom (R16). Each viewer receives complete Kitty graphics state
+(including stored images when it attaches later; a viewer without graphics support gets cells
+only) and its own image-send/removal sequence so no viewer starves another (R18). Grid size follows
+the most recently active viewer (`latest`); attaching a viewer makes it active, and when it leaves
+the most recently active remaining viewer becomes the size owner (R4–R8). Frame delivery is
+coalesced (R83): each attached viewer has one pending frame built from the latest composed state;
+dirty rows merge into that pending `Cells`, and if the pending change cannot be represented
+compactly or the viewer remains behind, it is replaced by a `Full` snapshot. The outbound queue is
+bounded and never blocks PTY reads. A session with no attached viewers updates its in-memory
+terminal states and sends nothing until a viewer attaches; control mutations are reflected in the
+next frame/view attached viewers receive.
 
 ## Style
 
@@ -687,7 +701,7 @@ switching are std + small cfg-gated OS declarations, not new crates. No `serde`,
 `wgpu`, image crate, runtime FFI loader or alternate terminal engine is added; headless output is
 plain tab-separated lines/raw text with no JSON or ANSI-colour dependencies. Explicit non-goals are
 in `requirements.md`; deliberate shortcuts are recorded as `shortcut:` lines (hand-written
-CLI/TOML/key parsing and TUI mode glue, one attached client per session, in-memory sessions, no
+CLI/TOML/key parsing and TUI mode glue, in-memory sessions, no
 local upload, shell-prompt-independent non-blocking `pane run`).
 
 ## Repository invariants
@@ -717,7 +731,7 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | product stance | simple but capable; never described as agentic; no AI/agent/workflow/cloud surfaces or clutter | agentic terminal multiplexer framing, prompt/chat panes, workflow dashboards, plugin marketplace | the product is a focused terminal multiplexer; agentic surfaces and clutter are the thing it deliberately avoids |
 | session resume | normal reattach while the daemon still holds the processes (tabs, live panes, scrollback, terminal contents); after a daemon/server restart or machine reboot, fresh session only; in-memory state only | resurrect/snapshot persistence restoring tabs, processes, layouts or scrollback from disk | while the server lives, resume is ordinary reattach; after restart/reboot the processes are gone, and restoring dead state adds persistence, stale snapshots and failure modes the user explicitly rejected (R47) |
 | headless CLI control | `sodium session`/`sodium tab`/`sodium pane` control commands over a short-lived control connection; plain text/TSV output; no UI/TTY; local auto-start and `--ssh` | attach-only control, GUI/TUI-required operations, dashboard CLI | sessions, panes and processes must be scriptable like rex while staying simple and headless (R48–R63, R70–R73) |
-| control vs attached viewers | separate control role; any number of control connections; control never consumes the attached slot | counting control as an attached client; daemon that rejects commands while attached | scripts must inspect and drive a live session without kicking the user off (R49) |
+| control vs attached viewers | separate control role; any number of control connections; control never counts as an attached viewer | counting control as an attached viewer; daemon that rejects commands while viewers are attached | scripts must inspect and drive a live session without kicking viewers off (R49) |
 | pane identity | stable daemon-unique `PaneId(u32)`, never reused; tab position is separate display data | reusing tab indexes as pane identity | closing earlier panes otherwise retargets scripts at the wrong process (R65) |
 | pane layout | one BSP binary tree per tab; new pane splits the focused pane equally by visual pixel size (`width*cell_w >= height*cell_h`), right or below otherwise; new pane focused; one-cell dividers in the grid; no manual split/layout commands | one pane per tab; manual split directions; largest-leaf placement | this is the user's BSPWM-style single-bind behavior; deterministic, balanced, no layout command surface (R66, R67, R68) |
 | pane close/focus | close collapses to sibling; focus moves to previous leaf or first; next-pane cycles wrapping; directional focus picks the nearest overlapping pane or no-ops at an edge; focus remembered per tab; cursor only in focused pane | closing to another tab; multiple visible cursors | simple, predictable keyboard model; unfocused pane dimming makes focus visible without extra chrome (R56, R67) |
@@ -736,10 +750,10 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | tab navigation commands | add `Command::NextTab` and `Command::PrevTab` and map the default `next-tab`/`prev-tab` actions to them | client guessing tab count from the grid; dropping the default bindings | R43 requires `n`/`p` to act; the wire protocol had only direct `SelectTab` |
 | PTY implementation | `portable-pty` for Unix PTY/Windows ConPTY plus `nix` process-group signals on Unix | hand-written fork/ptsname/ioctl/ConPTY FFI | removes the highest-risk unsafe platform code while keeping the dependency list small (R7, R52, R56) |
 | session state | in-memory daemon map, no persistence | SQLite/files | nothing in the brief asks for restart survival; in-memory is simpler and matches detach semantics |
-| clients per session | one attached client | multiple clients | avoids viewport/keymap/scrollback conflicts; second attach gets a clear error (R12) |
+| clients per session | multiple attached viewers share the session; grid/Pty size follows the most recently active viewer (`latest`), each viewer has its own pinned scrollback view; attaching never kicks anyone | one attached client with a busy error; take-over/kick; per-viewer active tab; configurable size policy | the user asked for tmux-style multi-viewer attach without kicking the previous viewer (R12, R1–R22 in `specs/multi-client-attach`) |
 | tabs/status row | always one cell-rendered row: configured `status.left`, `N:title` tabs with auto (OSC title else shell name) or renamed titles (active reversed), right-aligned `status.right` with `#{token}` widgets; scroll window keeps active visible | tab row only when >1 tab; separate status HUD; titles hidden | deterministic layout with tmux-like configured widgets inside the grid only |
 | unfocused panes | compositor marks unfocused pane cells DIM; native blends fg/bg toward background by `colors.unfocused_dim` (default 0.45); TUI forwards SGR 2 | focus border/sidebar; rewriting colors in the compositor | focus readable at a glance while sharing compose logic and honoring client theme |
-| tab-bar edge | client `tabs.position`, sent in `Hello` | daemon config | the client renders the grid; a remote attach uses the local user's preference |
+| tab-bar edge | viewer `tabs.position`, sent in `Hello` and on reload, applied session-wide (last reporter wins) | daemon config; per-viewer edge | the status row is inside the composed grid, so per-viewer edges would give viewers different pane geometry; last reporter lets a remote attach use the local user's preference |
 | keymap | client-side shared state machine; per-action direct chord or `leader <key>`; default leader `ctrl+b`; `leader :` opens the local command prompt | daemon-side keymap; global-only style | local config works on remote attach; both styles allowed per action; tmux-compatible prompt default |
 | keymap safety | direct chords require ctrl/alt, an F-key, or shift + navigation key (e.g. `shift+left`); leader second token is one plain key (single punctuation allowed, e.g. `:`) or a modified chord (e.g. `leader ctrl+left`); unbound leader chords discarded; no `super` | bare-letter single-stroke; `super`/direct punctuation chords; forward unknown leader chords | never steal plain typing; keep parser small for TUI parity and allow tmux prompt, shift-arrow tab switching and modified-arrow resize (R41–R46) |
 | command prompt | client-local one-line prompt rendered on the status row; Enter sends `CommandLine`; daemon dispatcher supports rename/new/close/select/detach and Lua plugin commands; `CommandResult` shows errors as notice without disconnect; GUI updates switch spec on `SessionRenamed` | client-only rename; disconnect on prompt error; daemon prompt state | daemon owns names/layout so GUI/TUI/CLI stay consistent; prompt is a client editing surface |
