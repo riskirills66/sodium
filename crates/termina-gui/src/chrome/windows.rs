@@ -543,7 +543,6 @@ impl WindowState {
         }));
     }
 
-
     fn ensure_backbuffer(&mut self, reference: Hdc, width: i32, height: i32) -> bool {
         if self
             .backbuffer
@@ -1537,7 +1536,182 @@ fn paint_window(hwnd: Hwnd) {
     }
 }
 
-fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState) {
+fn glyph_font(
+    theme: &Theme,
+    fonts: &mut BTreeMap<String, Hfont>,
+    glyph_fonts: &mut [Hfont],
+    hdc: Hdc,
+    first: u16,
+) -> Hfont {
+    if let Some(cached) = glyph_fonts.get(first as usize).copied()
+        && !cached.is_null()
+    {
+        return cached;
+    }
+    let families = effective_font_families(theme);
+    let font_height = -i32::from(theme.font_px());
+    let mut resolved: Hfont = std::ptr::null_mut();
+    for family in &families {
+        let font = *fonts
+            .entry(family.clone())
+            .or_insert_with(|| create_named_font(family, font_height));
+        if font.is_null() {
+            continue;
+        }
+        // SAFETY: font and hdc are valid GDI handles; first is a single UTF-16 unit.
+        unsafe {
+            let previous = SelectObject(hdc, font);
+            let mut glyph = 0u16;
+            let result = if face_matches(hdc, family) {
+                GetGlyphIndicesW(hdc, &first, 1, &mut glyph, GGI_MARK_NONEXISTING_GLYPH)
+            } else {
+                u32::MAX
+            };
+            SelectObject(hdc, previous);
+            if result != u32::MAX && glyph != 0xFFFF {
+                resolved = font;
+                break;
+            }
+        }
+    }
+    glyph_fonts[first as usize] = resolved;
+    resolved
+}
+
+fn rgb_dib(color: Rgb) -> u32 {
+    u32::from(color.b) | (u32::from(color.g) << 8) | (u32::from(color.r) << 16)
+}
+
+fn fill_dib_rect(
+    bits: *mut u32,
+    pitch_pixels: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    color: u32,
+) {
+    // SAFETY: callers keep each rectangle inside the backbuffer bounds.
+    unsafe {
+        for row in y..y + height {
+            let start = row * pitch_pixels + x;
+            std::slice::from_raw_parts_mut(bits.add(start), width).fill(color);
+        }
+    }
+}
+
+fn copy_glyph_bitmap(bits: *mut u32, pitch_pixels: usize, x: usize, y: usize, glyph: &GlyphBitmap) {
+    // SAFETY: callers keep the glyph rectangle inside the backbuffer bounds.
+    unsafe {
+        for row in 0..glyph.height {
+            let source = &glyph.pixels[row * glyph.width..(row + 1) * glyph.width];
+            let start = (y + row) * pitch_pixels + x;
+            std::slice::from_raw_parts_mut(bits.add(start), glyph.width).copy_from_slice(source);
+        }
+    }
+}
+
+fn render_glyph_bitmap(
+    hdc: Hdc,
+    font: Hfont,
+    ch: char,
+    width: i32,
+    height: i32,
+    fg: u32,
+    bg: u32,
+) -> Option<GlyphBitmap> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    // SAFETY: hdc is a valid DC for CreateCompatibleDC.
+    let dc = unsafe { CreateCompatibleDC(hdc) };
+    if dc.is_null() {
+        return None;
+    }
+    let info = BitmapInfo {
+        header: BitmapInfoHeader {
+            size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            width,
+            height: -height,
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            size_image: 0,
+            x_pels_per_meter: 0,
+            y_pels_per_meter: 0,
+            clr_used: 0,
+            clr_important: 0,
+        },
+        colors: [0],
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    // SAFETY: dc is a memory DC and info describes a valid top-down DIB.
+    let bitmap = unsafe {
+        CreateDIBSection(
+            hdc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if bitmap.is_null() || bits.is_null() {
+        // SAFETY: dc was created above; bitmap is null.
+        unsafe {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            DeleteDC(dc);
+        }
+        return None;
+    }
+    let mut encoded = [0u16; 2];
+    let units = ch.encode_utf16(&mut encoded);
+    // SAFETY: dc, bitmap, font and encoded text are valid GDI inputs for this render.
+    let result = unsafe {
+        let previous_bitmap = SelectObject(dc, bitmap);
+        let brush = CreateSolidBrush(bg);
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, fg);
+        let previous_font = SelectObject(dc, font);
+        TextOutW(dc, 0, 0, units.as_ptr(), units.len() as i32);
+        GdiFlush();
+        let pixels =
+            std::slice::from_raw_parts(bits.cast::<u32>(), width as usize * height as usize)
+                .to_vec();
+        if !previous_font.is_null() {
+            SelectObject(dc, previous_font);
+        }
+        if !previous_bitmap.is_null() {
+            SelectObject(dc, previous_bitmap);
+        }
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        pixels
+    };
+    Some(GlyphBitmap {
+        width: width as usize,
+        height: height as usize,
+        pixels: result,
+    })
+}
+
+fn paint_state(
+    hdc: Hdc,
+    hwnd: Hwnd,
+    state: &mut WindowState,
+    dib_bits: *mut u32,
+    dib_pitch_pixels: usize,
+) {
     let background = rgb_ref(state.theme.background);
     let cursor_color = rgb_ref(state.theme.cursor);
     let mut client = Rect::default();
@@ -1579,18 +1753,29 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState) {
                 if cell.width == 0 {
                     continue;
                 }
-            }
-            // SAFETY: hdc is valid for the paint cycle.
-            unsafe {
-                SetTextColor(hdc, rgb_ref(fg));
-            }
-            if !cell.text.is_empty() && cell.text != " " {
-                let font = state.font_for(hdc, &cell.text);
-                let units: Vec<u16> = cell.text.encode_utf16().collect();
-                // SAFETY: font and wide text buffer are valid; TextOutW uses the UTF-16 length.
-                unsafe {
-                    let previous = if font.is_null() {
-                        std::ptr::null_mut()
+                let mut fg = resolve_color(cell.fg, &theme.palette, theme.foreground);
+                let mut bg = resolve_color(cell.bg, &theme.palette, theme.background);
+                if cell.attrs & termina_proto::attrs::REVERSE != 0 {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let selected = !spans.is_empty()
+                    && spans.iter().any(|(span_row, start, end)| {
+                        *span_row == row && col >= *start && col <= *end
+                    });
+                let bg_color = if selected { theme.selection } else { bg };
+                let x = i32::from(col) * cell_w;
+                let y = i32::from(row) * cell_h;
+                if selected || bg_color != theme.background {
+                    if has_dib {
+                        fill_dib_rect(
+                            dib_bits,
+                            dib_pitch_pixels,
+                            x as usize,
+                            y as usize,
+                            cell_w as usize * usize::from(cell.width.max(1)),
+                            cell_h as usize,
+                            rgb_dib(bg_color),
+                        );
                     } else {
                         let rect = Rect {
                             left: x,
