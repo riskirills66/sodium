@@ -26,8 +26,10 @@ which one to load. Facts that can go stale carry the date they were recorded.
 ## Workspace
 
 Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.1.0` for
-the v0.1 release. Binaries `sodium` and `sodiumd` are built from `crates/sodium-cli` (`src/main.rs`
-and `src/bin/sodiumd.rs`).
+the v0.1 release. Binaries `sodium`, `sodium-gui` and `sodiumd` are built from `crates/sodium-cli`
+(`src/main.rs`, `src/bin/sodium_gui.rs` and `src/bin/sodiumd.rs`). `sodium-gui` is the
+Windows GUI-subsystem entry point for desktop launches; `sodium` stays console-subsystem for
+CLI/TUI use.
 
 |Crate|Owns|
 |---|---|
@@ -36,7 +38,7 @@ and `src/bin/sodiumd.rs`).
 |`crates/sodium-core`|Config (plus Lua overrides/plugins), shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, status row, command dispatch, compositor, keymap, Kitty store, upload sink, headless control, coalescing server and transports.|
 |`crates/sodium-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
 |`crates/sodium-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, selection/copy, drop and clipboard upload capture.|
-|`crates/sodium-cli`|Bins `sodium` and `sodiumd`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, client mode selection (terminal TUI default, `--tui`/`--gui`, in-GUI switch request), headless `session`/`tab`/`pane` control and plain output.|
+|`crates/sodium-cli`|Bins `sodium`, `sodium-gui` and `sodiumd`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, client mode selection (terminal TUI default, `--tui`/`--gui`, in-GUI switch request), Windows no-console GUI entry point, headless `session`/`tab`/`pane` control and plain output.|
 
 `sodium-proto` stays std-only so every client and the daemon share one codec. `sodium-core` never
 imports a GUI toolkit, and only `sodium-ghostty-sys` calls libghostty.
@@ -45,8 +47,8 @@ imports a GUI toolkit, and only `sodium-ghostty-sys` calls libghostty.
 
 - **Rust:** `cargo` / `rustc` 1.99, edition 2024. Common workspace commands from the repository
   root:
-  - `cargo build` / `cargo build --release` (release binaries in `target/release/sodium` and
-    `target/release/sodiumd`, `.exe` on Windows)
+  - `cargo build` / `cargo build --release` (release binaries in `target/release/sodium`,
+    `target/release/sodium-gui` and `target/release/sodiumd`, `.exe` on Windows)
   - `cargo test --workspace` (or `cargo test -p sodium-core` for one crate)
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo fmt --check` (apply with `cargo fmt`)

@@ -617,15 +617,23 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   pushes the old connection onto a return stack, and the CLI exits immediately. `--tui` inside a
   pane starts a nested TUI; `--gui` opens a new window. Target failure leaves the current
   attachment untouched; session exit, connection close or `ctrl+b d` returns to the previous
-  session.
+  session. Desktop launches (Start Menu/Explorer) use the Windows GUI-subsystem `sodium-gui.exe`
+  entry point so Windows never allocates a console window before the native window appears;
+  `sodium.exe` stays console-subsystem for CLI/TUI use in cmd/PowerShell, with `sodium --gui`
+  available from an existing terminal.
 - **Why** — running the multiplexer inside another terminal should stay in that terminal by
   default, while an existing sodium window should switch sessions (including over SSH) instead
   of spawning surprise windows. Keeping the return stack in the GUI preserves the local session
   and its pane shells, and the local switch endpoint is scoped to the user's runtime directory.
+  A console-subsystem binary launched from a desktop shortcut always gets a console window before
+  `main` runs, and cmd waits for console-subsystem programs but not GUI-subsystem ones, so a
+  separate GUI-subsystem entry point is the only way to have neither a console flash nor broken
+  CLI sequencing.
 - **Trap** — defaulting to GUI inside an ordinary terminal, spawning a second window for nested
   `sodium`, detaching before proving the target handshake succeeds, losing the previous session
-  when the target exits, or letting a target handle remote/file-drop uploads while locally
-  attached.
+  when the target exits, letting a target handle remote/file-drop uploads while locally
+  attached, or marking the console `sodium` binary GUI-subsystem (which breaks interactive cmd
+  waiting).
 
 ### Backpressure and frame coalescing
 

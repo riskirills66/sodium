@@ -57,29 +57,33 @@ git submodule update --init --recursive
 cargo build --release
 ```
 
-Outputs: `target/release/sodium` and `target/release/sodiumd` (`.exe` on Windows).
+Outputs: `target/release/sodium` and `target/release/sodiumd` (`.exe` on Windows); Windows also
+builds `target/release/sodium-gui.exe`, the no-console GUI entry point.
 
 ### 3. Install
 
-Put **both** binaries in one directory on `PATH`; `sodium` launches its sibling daemon `sodiumd`
-from its own executable directory.
+Put the binaries in one directory on `PATH`; `sodium` and `sodium-gui` launch their sibling daemon
+`sodiumd` from their own executable directory.
 
 ```sh
 # Linux / macOS
 install -m 0755 target/release/sodium target/release/sodiumd ~/.local/bin/
 
 # Windows (Git Bash)
-cp target/release/sodium.exe target/release/sodiumd.exe ~/.local/bin/
+cp target/release/sodium.exe target/release/sodium-gui.exe target/release/sodiumd.exe ~/.local/bin/
 ```
 
-On Windows you can pin it to the Start Menu with a shortcut to `sodium.exe --gui`.
+On Windows you can pin it to the Start Menu with a shortcut to `sodium-gui.exe` (or
+`sodium.exe --gui`). `sodium-gui.exe` uses the Windows GUI subsystem, so launching it from the
+Start Menu or Explorer creates no console window.
 
 ### 4. Run
 
 ```sh
 sodium              # attach `default` (TUI in an existing terminal)
 sodium work         # attach or create session `work`
-sodium --gui        # native Windows window
+sodium --gui        # native Windows window from a terminal
+sodium-gui          # native Windows window without a console
 sodiumd             # run the daemon in the foreground yourself
 ```
 

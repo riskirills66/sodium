@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "sodiumd"
 path = "src/bin/sodiumd.rs"
 
+[[bin]]
+name = "sodium-gui"
+path = "src/bin/sodium_gui.rs"
+
 [dependencies]
 sodium-core = { path = "../sodium-core" }
 sodium-proto = { path = "../sodium-proto" }

@@ -84,7 +84,8 @@ the pages, never replaces one.
 ## Workspace Crate Map
 
 Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at version
-`0.1.0` for the v0.1 release. Binaries `sodium` and `sodiumd` live in `crates/sodium-cli`.
+`0.1.0` for the v0.1 release. Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
+and `sodiumd` live in `crates/sodium-cli`.
 
 |Crate|Owns|
 |---|---|
@@ -93,7 +94,7 @@ Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`,
 |`crates/sodium-core`|Config load/validation (including Lua overrides/plugins via `lua.rs`), shell resolution, session names, PTY/ConPTY with process-group signals, session/tab/BSP state, status row (`status.rs`), tmux-like command dispatch (`command.rs`), compositor, keymap, Kitty image store, upload sink, headless control, coalescing server and transports.|
 |`crates/sodium-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
 |`crates/sodium-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, drag selection and copy, drop/clipboard upload capture.|
-|`crates/sodium-cli`|Bins `sodium` and `sodiumd`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, headless `session`/`tab`/`pane` control and plain output.|
+|`crates/sodium-cli`|Bins `sodium`, `sodium-gui` and `sodiumd`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, no-console Windows desktop entry, headless `session`/`tab`/`pane` control and plain output.|
 
 ## Dependencies
 

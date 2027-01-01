@@ -334,6 +334,7 @@ slot. A session starts with one tab/one pane unless the shell cannot start (R39)
 | Command | Contract |
 |---|---|
 | `sodium [attach] [--tui\|--gui] [--ssh <target>] [<session>]` | Attach to `<session>` (default `default`, created if absent) locally, or on `<target>` when `--ssh` is given (R1, R2, R26). Inside a pane of the current native GUI it switches that GUI in place and exits immediately after acceptance; outside sodium an existing terminal defaults to TUI, while `--gui` or launching without an existing terminal opens the native GUI on Windows; `--tui` forces TUI (R13), including nested inside a sodium pane; invalid config exits non-zero before starting anything (R28–R30). |
+| `sodium-gui [--ssh <target>] [<session>]` | Windows GUI-subsystem entry point for desktop launches (Start Menu/Explorer), forcing the native GUI without allocating a console window; accepts `--ssh` and a session name and rejects `--tui`. The console `sodium` binary remains for CLI/TUI work and `sodium --gui` from an existing terminal. |
 | `sodiumd` | Run the daemon in the foreground; loads config, then serves the local socket/named pipe. |
 | `sodium bridge` | Internal hidden subcommand for remote use: ensure the local daemon is running and copy stdin/stdout to/from the daemon socket byte-for-byte. |
 
@@ -374,9 +375,11 @@ HUD (R10). Unknown session/tab/pane id, `session new` for an existing name, no r
 start all print the matching error, exit non-zero and change nothing (R61, R39). No control command
 opens a GUI/TUI or attaches to the session.
 
-Local auto-start: if the local socket is missing, `sodium` (including every headless control
-command) performs singleton startup (R75): only one `sodiumd` binds the socket; other starters
-wait up to 5 s and connect to it. A stale socket is removed only if it is a Unix socket owned by
+Local auto-start: if the local socket is missing, `sodium`/`sodium-gui` (including every headless
+control command) performs singleton startup (R75): only one `sodiumd` binds the socket; other
+starters wait up to 5 s and connect to it. On Windows, `sodium-gui.exe` is built with the GUI
+subsystem so desktop launches never create a console; both `sodium` and `sodium-gui` start the
+sibling `sodiumd` next to their own executable. A stale socket is removed only if it is a Unix socket owned by
 the current user, otherwise startup fails without touching it (R76). The daemon exits when the
 last session closes and removes its socket (R77). Failure prints `daemon did not start: <detail>`.
 The same `--ssh <target>` bridge serves remote attach and remote control (R62).

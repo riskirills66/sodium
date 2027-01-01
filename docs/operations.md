@@ -58,13 +58,14 @@ Versioning is `0.1.0` across the workspace crates for v0.1. Version lives in eac
 |---|---|
 |`sodiumd`|Run the daemon in the foreground. Loads and validates config first, binds the local endpoint, serves sessions, and exits when the last session closes (removing its socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
 |`sodium [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI on Windows. `--tui` forces TUI (nested inside a sodium pane); `--gui` forces the native GUI. `-h`/`--help` prints CLI help and exits 0 without contacting a daemon. Config is loaded before parsing/spawning anything (help is the exception). Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
+|`sodium-gui [--ssh <target>] [<session>]`|Windows GUI-subsystem entry point for the native client; used by the Start Menu/Explorer shortcut. Forces `--gui` and accepts `--ssh` and a session name; `--tui` is a usage error. Launching it creates no console window. The console `sodium` binary remains available for CLI/TUI work and `sodium --gui`.|
 |`sodium bridge`|Internal hidden subcommand used as the remote side of `ssh -T <target> sodium bridge`: ensures the local daemon is running and copies stdin/stdout to/from the daemon socket byte-for-byte. Takes no arguments.|
 
-`sodium` auto-starts `sodiumd` when no local listener can be connected (attach and headless
-control both do this). The auto-starter runs the sibling `sodiumd` binary next to `sodium`,
-waits up to 5 seconds retrying the connection, and prints `daemon did not start: <detail>` on
-failure. A missing config file is not an error: all defaults apply. On Windows the daemon is
-started without a console window, so closing a client window or its terminal does not stop the
+`sodium` and `sodium-gui` auto-start `sodiumd` when no local listener can be connected (attach
+and headless control both do this). The auto-starter runs the sibling `sodiumd` binary next to
+the running executable, waits up to 5 seconds retrying the connection, and prints `daemon did
+not start: <detail>` on failure. A missing config file is not an error: all defaults apply. On
+Windows the daemon is started without a console window, so closing a client window or its terminal does not stop the
 daemon or its sessions; the daemon's ConPTY children retain normal Ctrl+C handling.
 
 Local endpoint:
@@ -78,7 +79,8 @@ Local endpoint:
 - **Launch mode:** from an existing terminal outside sodium, `sodium [attach]` defaults to TUI on
   every OS (including Windows). `--gui` forces the native Windows GUI; launching without an
   existing terminal (Explorer/shortcut) also opens the native GUI. `--tui` and `--gui` are mutually
-  exclusive.
+  exclusive. On Windows, desktop shortcuts launch `sodium-gui.exe`, a GUI-subsystem binary, so no
+  console window is created at all; `sodium --gui` remains the entry point from a terminal.
 - **Inside a native GUI:** every pane shell receives `SODIUM=1`, `SODIUM_SESSION=<session>` and
   `SODIUM_PANE=<pane-id>`. Running `sodium [attach] [--ssh <target>] [<session>]` in that pane
   from the same machine sends a local switch request to the GUI attached to `SODIUM_SESSION`;
@@ -581,9 +583,11 @@ single attached client receives view frames; control connections receive results
   insets the rendered grid from the client edges by that many pixels (background colour fills the
   gap; grid size, mouse mapping, selection, cursor and Kitty images shift with it); the TUI ignores
   this client-only setting;
-  `chrome.enabled = false` removes title bar, border and controls. When the process owns its
-  console exclusively (for example launched from Explorer), the GUI hides and detaches that
-  console before showing the window; launched from an existing terminal, the terminal stays.
+  `chrome.enabled = false` removes title bar, border and controls. Desktop launches use
+  `sodium-gui.exe`, built with the Windows GUI subsystem, so Windows never allocates a console
+  before the window opens. `sodium --gui` from an existing terminal keeps that terminal; if the
+  console binary `sodium` is launched without one (for example directly from Explorer), the GUI
+  hides and detaches its exclusive console before showing the window.
   Cell width and line height are measured from the selected font's DPI-aware GDI metrics
   (fractional ABC advances included) so glyphs and descenders are not clipped and the daemon gets
   accurate rendered pane pixel dimensions before the first split. `Resize` also carries the padded
@@ -701,10 +705,11 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
    alt+arrow` resizes the focused pane, `ctrl+b {` / `ctrl+b }` swaps positions, `ctrl+b :` opens
    the `:` prompt (try
    `rename-tab build` and `rename-session work`), `ctrl+b d` detaches and restores terminal
-   modes/cursor, and attaching again resumes the same tabs and panes. `sodium --gui` still opens
-   the native window on Windows.
-4. **Native (Windows):** `sodium --gui` (or launching `sodium.exe` from Explorer) opens the
-   minimal Win32 window with standard title bar; `chrome.enabled = false` hides decorations;
+   modes/cursor, and attaching again resumes the same tabs and panes. `sodium-gui` (or
+   `sodium --gui` from a terminal) still opens the native window on Windows.
+4. **Native (Windows):** `sodium-gui` (or `sodium --gui` from a terminal, or the Start Menu
+   shortcut) opens the minimal Win32 window with standard title bar; `chrome.enabled = false`
+   hides decorations;
    verify configured colours/font/opacity, drag selection with `ctrl+shift+c`/`ctrl+insert`,
    click-to-focus between panes, wheel scrollback, mouse reporting to an app that enables mode
    1002/1006, `ctrl+v`/`shift+insert` bracketed paste, local file drop/file-list paste inserting
@@ -724,9 +729,10 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
 
 ## Rollback, backups and destructive commands
 
-- **Rollback:** keep the previous release's `sodium` and `sodiumd` binaries; restore both by
-  copying them back. There are no migrations or persisted session formats; a daemon restart loses
-  all sessions, tabs, layouts, scrollback and processes (no resurrect). Remote uploaded files are
+- **Rollback:** keep the previous release's `sodium`, `sodium-gui` and `sodiumd` binaries;
+  restore all three by copying them back. There are no migrations or persisted session formats; a
+  daemon restart loses all sessions, tabs, layouts, scrollback and processes (no resurrect).
+  Remote uploaded files are
   the only side effect and remain on the remote host; delete them there if needed. A code-level
   rollback is a git revert of the workspace commits.
 - **Backups:** none needed for sodium state; no data files or databases exist. Config is
