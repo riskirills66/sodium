@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_CELL_TEXT_LEN: usize = 16 * 1024;
 pub const MAX_UPLOAD_CHUNK_LEN: usize = 64 * 1024;
@@ -240,6 +240,34 @@ pub struct GraphicsImage {
     pub done: bool,
 }
 
+/// Kitty graphics draw layer, mirroring libghostty's render-state image layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphicsLayer {
+    #[default]
+    BelowBackground,
+    BelowText,
+    AboveText,
+}
+
+impl GraphicsLayer {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::BelowBackground => 0,
+            Self::BelowText => 1,
+            Self::AboveText => 2,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::BelowBackground),
+            1 => Some(Self::BelowText),
+            2 => Some(Self::AboveText),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphicsPlace {
     pub image_id: u32,
@@ -250,13 +278,21 @@ pub struct GraphicsPlace {
     pub rows: u32,
     pub off_x_px: i32,
     pub off_y_px: i32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
     pub z: i32,
+    pub layer: GraphicsLayer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphicsRemove {
     pub image_id: u32,
     pub placement_id: Option<u32>,
+    pub remove_image: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,11 +669,19 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
             writer.u32(place.rows);
             writer.i32(place.off_x_px);
             writer.i32(place.off_y_px);
+            writer.u32(place.pixel_width);
+            writer.u32(place.pixel_height);
+            writer.u32(place.source_x);
+            writer.u32(place.source_y);
+            writer.u32(place.source_width);
+            writer.u32(place.source_height);
             writer.i32(place.z);
+            writer.u8(place.layer.as_u8());
         }
         Message::GraphicsRemove(remove) => {
             writer.u32(remove.image_id);
             writer.opt_u32(remove.placement_id);
+            writer.bool(remove.remove_image);
         }
         Message::UploadResult(result) => {
             writer.u32(result.id);
@@ -827,11 +871,20 @@ pub fn decode_body(body: &[u8]) -> Result<Message, ProtoError> {
             rows: reader.u32()?,
             off_x_px: reader.i32()?,
             off_y_px: reader.i32()?,
+            pixel_width: reader.u32()?,
+            pixel_height: reader.u32()?,
+            source_x: reader.u32()?,
+            source_y: reader.u32()?,
+            source_width: reader.u32()?,
+            source_height: reader.u32()?,
             z: reader.i32()?,
+            layer: GraphicsLayer::from_u8(reader.u8()?)
+                .ok_or_else(|| ProtoError::InvalidPayload("unknown graphics layer".to_string()))?,
         }),
         16 => Message::GraphicsRemove(GraphicsRemove {
             image_id: reader.u32()?,
             placement_id: reader.opt_u32()?,
+            remove_image: reader.bool()?,
         }),
         17 => Message::UploadResult(UploadResult {
             id: reader.u32()?,
@@ -1700,15 +1753,24 @@ mod tests {
             rows: 7,
             off_x_px: -3,
             off_y_px: 12,
+            pixel_width: 200,
+            pixel_height: 70,
+            source_x: 5,
+            source_y: 6,
+            source_width: 180,
+            source_height: 60,
             z: -1,
+            layer: GraphicsLayer::BelowText,
         }));
         roundtrip(Message::GraphicsRemove(GraphicsRemove {
             image_id: 3,
             placement_id: Some(8),
+            remove_image: false,
         }));
         roundtrip(Message::GraphicsRemove(GraphicsRemove {
             image_id: 3,
             placement_id: None,
+            remove_image: true,
         }));
         roundtrip(Message::UploadResult(UploadResult {
             id: 42,

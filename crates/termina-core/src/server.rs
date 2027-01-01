@@ -450,6 +450,7 @@ fn build_view_messages(update: &ViewUpdate<'_>) -> Vec<Message> {
                 messages.push(Message::GraphicsRemove(GraphicsRemove {
                     image_id: *id,
                     placement_id: None,
+                    remove_image: false,
                 }));
             }
         }
@@ -2369,7 +2370,14 @@ mod tests {
             rows: 2,
             off_x_px: 0,
             off_y_px: 0,
+            pixel_width: 20,
+            pixel_height: 32,
+            source_x: 0,
+            source_y: 0,
+            source_width: 20,
+            source_height: 32,
             z: 0,
+            layer: termina_proto::GraphicsLayer::BelowText,
         }];
         let moved = vec![GraphicsPlace {
             image_id: 7,
@@ -2380,7 +2388,14 @@ mod tests {
             rows: 2,
             off_x_px: 0,
             off_y_px: 0,
+            pixel_width: 20,
+            pixel_height: 32,
+            source_x: 0,
+            source_y: 0,
+            source_width: 20,
+            source_height: 32,
             z: 0,
+            layer: termina_proto::GraphicsLayer::BelowText,
         }];
         let messages = build_view_messages(&ViewUpdate {
             kitty_graphics: true,
@@ -2397,7 +2412,8 @@ mod tests {
             m,
             Message::GraphicsRemove(GraphicsRemove {
                 image_id: 7,
-                placement_id: None
+                placement_id: None,
+                remove_image: false
             })
         )));
         assert!(

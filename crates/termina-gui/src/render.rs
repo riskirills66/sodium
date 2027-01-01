@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use termina_core::config::{Config, FontConfig, Rgb};
 use termina_proto::{
-    Cell, Cells, Color, Cursor, CursorShape, Full, GraphicsImage, GraphicsPlace, GraphicsRemove,
+    Cell, Cells, Color, Cursor, CursorShape, Full, GraphicsImage, GraphicsLayer, GraphicsPlace,
+    GraphicsRemove,
 };
 
 /// Client-side copy of the composed grid and focused cursor.
@@ -265,39 +266,91 @@ pub struct SourceCrop {
     pub height: u32,
 }
 
-/// An image placement clipped to its pane and the visible grid.
+/// An image placement clipped to its pane and the visible grid, in composed-grid pixels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClippedImage {
     pub image_id: u32,
     pub placement_id: u32,
-    pub col: u16,
-    pub row: u16,
-    pub cols: u32,
-    pub rows: u32,
-    pub off_x_px: i32,
-    pub off_y_px: i32,
+    pub x_px: i32,
+    pub y_px: i32,
+    pub width_px: u32,
+    pub height_px: u32,
     pub z: i32,
+    pub layer: GraphicsLayer,
     pub source: SourceCrop,
 }
 
-/// Clip one placement to the pane containing its origin and to the grid content rectangle.
+#[derive(Debug, Clone, Copy)]
+struct PixelRect {
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+}
+
+impl PixelRect {
+    fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.width).min(other.x + other.width);
+        let y1 = (self.y + self.height).min(other.y + other.height);
+        (x1 > x0 && y1 > y0).then_some(Self {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+
+    fn area(self) -> i64 {
+        self.width.max(0) * self.height.max(0)
+    }
+}
+
+/// Clip one placement to its pane and the visible grid in composed-grid pixels.
 /// Placements outside the visible viewport are dropped; partial placements are source-cropped.
 pub fn clip_placement(
     place: &GraphicsPlace,
     panes: &[CellRect],
     grid: CellRect,
     image_px: (u32, u32),
+    cell_w: i32,
+    cell_h: i32,
 ) -> Option<ClippedImage> {
-    if place.cols == 0 || place.rows == 0 || grid.width == 0 || grid.height == 0 {
+    if place.cols == 0
+        || place.rows == 0
+        || grid.width == 0
+        || grid.height == 0
+        || cell_w <= 0
+        || cell_h <= 0
+    {
         return None;
     }
-    let raw = CellRect {
-        x: place.col.clamp(0, i32::from(u16::MAX)) as u16,
-        y: place.row.clamp(0, i32::from(u16::MAX)) as u16,
-        width: place.cols.min(u32::from(u16::MAX)) as u16,
-        height: place.rows.min(u32::from(u16::MAX)) as u16,
+    let cell_w = i64::from(cell_w);
+    let cell_h = i64::from(cell_h);
+    let raw_width = if place.pixel_width > 0 {
+        i64::from(place.pixel_width)
+    } else {
+        (i64::from(place.cols) * cell_w - i64::from(place.off_x_px)).max(1)
     };
-    let pane = panes
+    let raw_height = if place.pixel_height > 0 {
+        i64::from(place.pixel_height)
+    } else {
+        (i64::from(place.rows) * cell_h - i64::from(place.off_y_px)).max(1)
+    };
+    let raw = PixelRect {
+        x: i64::from(place.col) * cell_w + i64::from(place.off_x_px),
+        y: i64::from(place.row) * cell_h + i64::from(place.off_y_px),
+        width: raw_width,
+        height: raw_height,
+    };
+    let pane_px = |pane: CellRect| PixelRect {
+        x: i64::from(pane.x) * cell_w,
+        y: i64::from(pane.y) * cell_h,
+        width: i64::from(pane.width) * cell_w,
+        height: i64::from(pane.height) * cell_h,
+    };
+    let allowed = panes
         .iter()
         .filter(|pane| pane.contains(raw.x, raw.y))
         .max_by_key(|pane| u32::from(pane.width) * u32::from(pane.height))
@@ -319,13 +372,12 @@ pub fn clip_placement(
     Some(ClippedImage {
         image_id: place.image_id,
         placement_id: place.placement_id,
-        col: clip.x,
-        row: clip.y,
-        cols: u32::from(clip.width),
-        rows: u32::from(clip.height),
-        off_x_px: if left == 0 { place.off_x_px } else { 0 },
-        off_y_px: if top == 0 { place.off_y_px } else { 0 },
+        x_px: i32::try_from(clip.x).unwrap_or(i32::MAX),
+        y_px: i32::try_from(clip.y).unwrap_or(i32::MAX),
+        width_px: u32::try_from(clip.width).unwrap_or(1).max(1),
+        height_px: u32::try_from(clip.height).unwrap_or(1).max(1),
         z: place.z,
+        layer: place.layer,
         source: SourceCrop {
             x: crop_x,
             y: crop_y,
@@ -335,19 +387,12 @@ pub fn clip_placement(
     })
 }
 
-fn scale_dimension(total: u32, part: u32, divisions: u32) -> u32 {
-    if divisions == 0 {
-        return 0;
-    }
-    ((u64::from(total) * u64::from(part)) / u64::from(divisions)) as u32
-}
-
 /// Decoded RGBA image stored for compositing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageData {
     pub width_px: u32,
     pub height_px: u32,
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
 }
 
 /// Persistent client-side graphics store updated from `GraphicsImage`/`Place`/`Remove`.
@@ -355,7 +400,7 @@ pub struct ImageData {
 pub struct GraphicsState {
     pub images: BTreeMap<u32, ImageData>,
     pending: BTreeMap<u32, PendingImage>,
-    pub placements: BTreeMap<(u32, u32), GraphicsPlace>,
+    pub placements: Vec<GraphicsPlace>,
 }
 
 #[derive(Debug)]
@@ -407,12 +452,16 @@ impl GraphicsState {
             return false;
         }
         if let Some(done) = self.pending.remove(&image.id) {
+            let mut bgra = done.rgba;
+            for pixel in bgra.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
             self.images.insert(
                 image.id,
                 ImageData {
                     width_px: done.width_px,
                     height_px: done.height_px,
-                    rgba: done.rgba,
+                    bgra,
                 },
             );
             return true;
@@ -421,38 +470,63 @@ impl GraphicsState {
     }
 
     pub fn apply_place(&mut self, place: GraphicsPlace) {
-        self.placements
-            .insert((place.image_id, place.placement_id), place);
+        if !self.placements.contains(&place) {
+            self.placements.push(place);
+        }
     }
 
     pub fn apply_remove(&mut self, remove: &GraphicsRemove) {
         match remove.placement_id {
             Some(placement_id) => {
-                self.placements.remove(&(remove.image_id, placement_id));
+                self.placements.retain(|place| {
+                    place.image_id != remove.image_id || place.placement_id != placement_id
+                });
             }
             None => {
                 self.placements
-                    .retain(|(image_id, _), _| *image_id != remove.image_id);
-                self.images.remove(&remove.image_id);
-                self.pending.remove(&remove.image_id);
+                    .retain(|place| place.image_id != remove.image_id);
             }
+        }
+        if remove.remove_image {
+            self.images.remove(&remove.image_id);
+            self.pending.remove(&remove.image_id);
         }
     }
 
     /// Current visible placements clipped to their pane rectangles and the grid.
-    pub fn visible_placements(&self, panes: &[CellRect], content: CellRect) -> Vec<ClippedImage> {
+    pub fn visible_placements(
+        &self,
+        panes: &[CellRect],
+        content: CellRect,
+        cell_w: i32,
+        cell_h: i32,
+    ) -> Vec<ClippedImage> {
         let mut images = Vec::new();
-        for place in self.placements.values() {
+        for place in &self.placements {
             let Some(image) = self.images.get(&place.image_id) else {
                 continue;
             };
-            if let Some(clipped) =
-                clip_placement(place, panes, content, (image.width_px, image.height_px))
-            {
+            if let Some(clipped) = clip_placement(
+                place,
+                panes,
+                content,
+                (image.width_px, image.height_px),
+                cell_w,
+                cell_h,
+            ) {
                 images.push(clipped);
             }
         }
-        images.sort_by_key(|image| (image.z, image.image_id, image.placement_id));
+        images.sort_by_key(|image| {
+            (
+                image.layer.as_u8(),
+                image.z,
+                image.image_id,
+                image.placement_id,
+                image.y_px,
+                image.x_px,
+            )
+        });
         images
     }
 }
@@ -611,11 +685,18 @@ mod tests {
             placement_id: 6,
             row: 1,
             col: 2,
-            cols: 4,
+            cols: 2,
             rows: 1,
-            off_x_px: 4,
+            off_x_px: 0,
             off_y_px: 0,
+            pixel_width: 200,
+            pixel_height: 100,
+            source_x: 0,
+            source_y: 0,
+            source_width: 400,
+            source_height: 100,
             z: 2,
+            layer: GraphicsLayer::AboveText,
         };
         let clipped = clip_placement(&place, &panes, content, (400, 100)).expect("clipped");
         assert_eq!(clipped.col, 2);
@@ -626,21 +707,74 @@ mod tests {
         let mut graphics = GraphicsState::default();
         graphics.apply_image(&GraphicsImage {
             id: 5,
-            width_px: 4,
-            height_px: 1,
-            total_len: 16,
+            width_px: 400,
+            height_px: 100,
+            total_len: 160_000,
             offset: 0,
-            bytes: vec![255; 16],
+            bytes: vec![255; 160_000],
             done: true,
         });
         graphics.apply_place(place);
-        let visible = graphics.visible_placements(&panes, content);
+        let visible = graphics.visible_placements(&panes, content, 100, 100);
         assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].cols, 1);
+        assert_eq!(visible[0].width_px, 100);
         graphics.apply_remove(&GraphicsRemove {
             image_id: 5,
             placement_id: None,
+            remove_image: false,
         });
         assert!(graphics.visible_placements(&panes, content).is_empty());
+    }
+
+    #[test]
+    fn virtual_placeholder_rows_share_placement_id_and_crop_full_width() {
+        let panes = [CellRect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 10,
+        }];
+        let content = panes[0];
+        let row = |row: i32, source_y: u32| GraphicsPlace {
+            image_id: 9,
+            placement_id: 1,
+            row,
+            col: 4,
+            cols: 10,
+            rows: 1,
+            off_x_px: 0,
+            off_y_px: 0,
+            pixel_width: 100,
+            pixel_height: 20,
+            source_x: 0,
+            source_y,
+            source_width: 100,
+            source_height: 10,
+            z: -1,
+            layer: GraphicsLayer::BelowText,
+        };
+        let mut graphics = GraphicsState::default();
+        graphics.apply_image(&GraphicsImage {
+            id: 9,
+            width_px: 100,
+            height_px: 20,
+            total_len: 100 * 20 * 4,
+            offset: 0,
+            bytes: vec![255; 100 * 20 * 4],
+            done: true,
+        });
+        graphics.apply_place(row(1, 0));
+        graphics.apply_place(row(2, 10));
+        let visible = graphics.visible_placements(&panes, content, 10, 20);
+        assert_eq!(visible.len(), 2);
+        assert_eq!((visible[0].y_px, visible[0].source.y), (20, 0));
+        assert_eq!((visible[1].y_px, visible[1].source.y), (40, 10));
+        graphics.apply_remove(&GraphicsRemove {
+            image_id: 9,
+            placement_id: None,
+            remove_image: false,
+        });
+        assert!(graphics.placements.is_empty());
+        assert!(graphics.images.contains_key(&9));
     }
 }

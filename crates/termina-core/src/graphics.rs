@@ -50,7 +50,14 @@ pub struct PlacementSource {
     pub rows: u32,
     pub off_x_px: u32,
     pub off_y_px: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
     pub z: i32,
+    pub layer: proto::GraphicsLayer,
 }
 
 impl PlacementSource {
@@ -64,7 +71,20 @@ impl PlacementSource {
             rows: placement.grid_rows,
             off_x_px: placement.offset_x_px,
             off_y_px: placement.offset_y_px,
+            pixel_width: placement.pixel_width,
+            pixel_height: placement.pixel_height,
+            source_x: placement.source_x,
+            source_y: placement.source_y,
+            source_width: placement.source_width,
+            source_height: placement.source_height,
             z: placement.z,
+            layer: match placement.layer {
+                termina_ghostty_sys::ImageLayer::BelowBackground => {
+                    proto::GraphicsLayer::BelowBackground
+                }
+                termina_ghostty_sys::ImageLayer::BelowText => proto::GraphicsLayer::BelowText,
+                termina_ghostty_sys::ImageLayer::AboveText => proto::GraphicsLayer::AboveText,
+            },
         }
     }
 }
@@ -81,7 +101,14 @@ pub struct MappedPlacement {
     pub rows: u32,
     pub off_x_px: u32,
     pub off_y_px: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
     pub z: i32,
+    pub layer: proto::GraphicsLayer,
     /// Intersection of the placement's cells with its pane rectangle, in composed cells.
     pub clip: Rect,
 }
@@ -137,7 +164,14 @@ pub fn map_pane_placements(
             rows: source.rows,
             off_x_px: source.off_x_px,
             off_y_px: source.off_y_px,
+            pixel_width: source.pixel_width,
+            pixel_height: source.pixel_height,
+            source_x: source.source_x,
+            source_y: source.source_y,
+            source_width: source.source_width,
+            source_height: source.source_height,
             z: source.z,
+            layer: source.layer,
             clip,
         });
     }
@@ -250,6 +284,7 @@ impl GraphicsStore {
             removes.push(proto::GraphicsRemove {
                 image_id: oldest_id,
                 placement_id: None,
+                remove_image: true,
             });
         }
         removes
@@ -266,6 +301,7 @@ impl GraphicsStore {
         Some(proto::GraphicsRemove {
             image_id,
             placement_id: None,
+            remove_image: true,
         })
     }
 
@@ -353,7 +389,14 @@ impl GraphicsStore {
                 rows: placement.rows,
                 off_x_px: placement.off_x_px.min(i32::MAX as u32) as i32,
                 off_y_px: placement.off_y_px.min(i32::MAX as u32) as i32,
+                pixel_width: placement.pixel_width,
+                pixel_height: placement.pixel_height,
+                source_x: placement.source_x,
+                source_y: placement.source_y,
+                source_width: placement.source_width,
+                source_height: placement.source_height,
                 z: placement.z,
+                layer: placement.layer,
             })
             .collect()
     }
@@ -414,7 +457,14 @@ mod tests {
             rows: 1,
             off_x_px: 0,
             off_y_px: 0,
+            pixel_width: 16,
+            pixel_height: 16,
+            source_x: 0,
+            source_y: 0,
+            source_width: 16,
+            source_height: 16,
             z: 0,
+            layer: proto::GraphicsLayer::BelowText,
         }
     }
 
@@ -440,7 +490,14 @@ mod tests {
             rows: 1,
             off_x_px: 0,
             off_y_px: 0,
+            pixel_width: 8,
+            pixel_height: 16,
+            source_x: 0,
+            source_y: 0,
+            source_width: 8,
+            source_height: 16,
             z: 0,
+            layer: proto::GraphicsLayer::BelowText,
             clip: Rect::new(0, 1, 1, 1),
         }
     }
@@ -635,7 +692,8 @@ mod tests {
             removes,
             vec![proto::GraphicsRemove {
                 image_id: 1,
-                placement_id: None
+                placement_id: None,
+                remove_image: true,
             }]
         );
         assert_eq!(store.image_count(), MAX_IMAGES_PER_SESSION);
@@ -658,7 +716,8 @@ mod tests {
             removes,
             vec![proto::GraphicsRemove {
                 image_id: 1,
-                placement_id: None
+                placement_id: None,
+                remove_image: true,
             }]
         );
         assert_eq!(store.image_count(), 1);
@@ -689,7 +748,8 @@ mod tests {
             removes,
             vec![proto::GraphicsRemove {
                 image_id: 1,
-                placement_id: None
+                placement_id: None,
+                remove_image: true,
             }]
         );
         assert_eq!(store.image_count(), 1);
@@ -701,7 +761,8 @@ mod tests {
             removed,
             proto::GraphicsRemove {
                 image_id: 2,
-                placement_id: None
+                placement_id: None,
+                remove_image: true,
             }
         );
         assert_eq!(store.image_count(), 0);
@@ -740,7 +801,14 @@ mod tests {
                 rows: 1,
                 off_x_px: 0,
                 off_y_px: 0,
-                z: 0
+                pixel_width: 8,
+                pixel_height: 16,
+                source_x: 0,
+                source_y: 0,
+                source_width: 8,
+                source_height: 16,
+                z: 0,
+                layer: proto::GraphicsLayer::AboveText,
             }
         );
 

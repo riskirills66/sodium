@@ -142,9 +142,11 @@ THE SYSTEM SHALL create the native window without title bar, border or window co
 
 ### R18 — Native Kitty graphics
 
-WHEN the active terminal emits Kitty graphics placements
-THE SYSTEM SHALL composite the images at their cell coordinates in the native client and keep
-them aligned as the viewport scrolls through scrollback.
+WHEN the active terminal emits Kitty graphics placements, including per-row virtual placements
+created for Kitty unicode placeholder cells (`U+10EEEE`)
+THE SYSTEM SHALL composite the images at their cell/pixel coordinates and source crops in the
+native client, suppress placeholder glyph cells, and keep them aligned as the viewport scrolls
+through scrollback.
 
 ### R19 — TUI Kitty forwarding
 

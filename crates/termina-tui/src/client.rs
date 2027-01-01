@@ -584,7 +584,7 @@ struct SessionView {
     screen: Screen,
     images: BTreeMap<u32, ImageData>,
     pending_images: BTreeMap<u32, PendingImage>,
-    placements: BTreeMap<(u32, u32), GraphicsPlace>,
+    placements: Vec<GraphicsPlace>,
     uploaded: HashSet<u32>,
     removed_images: Vec<u32>,
     rendered_placements: Vec<(u32, u32)>,
@@ -597,7 +597,7 @@ impl SessionView {
             screen: Screen::new(),
             images: BTreeMap::new(),
             pending_images: BTreeMap::new(),
-            placements: BTreeMap::new(),
+            placements: Vec::new(),
             uploaded: HashSet::new(),
             removed_images: Vec::new(),
             rendered_placements: Vec::new(),
@@ -632,21 +632,27 @@ impl SessionView {
             let bar_row = tab_bar_row(&self.screen, position);
             let panes = kitty::pane_rects(&self.screen, bar_row);
             let grid = content_grid(&self.screen, bar_row);
-            for place in self.placements.values() {
+            let mut next_placement_ids: BTreeMap<u32, u32> = BTreeMap::new();
+            for place in &self.placements {
                 let Some(image) = self.images.get(&place.image_id) else {
                     continue;
                 };
                 if !self.uploaded.contains(&place.image_id) {
                     continue;
                 }
-                let Some(clipped) =
+                let Some(mut clipped) =
                     kitty::clip_placement(place, &panes, grid, (image.width_px, image.height_px))
                 else {
                     continue;
                 };
+                // Kitty placement ids are unique per image; virtual placeholder rows share the
+                // daemon placement id, so assign a fresh local id to each rendered row.
+                let next = next_placement_ids.entry(place.image_id).or_insert(1);
+                clipped.placement_id = *next;
+                *next = next.saturating_add(1);
                 output.extend_from_slice(&kitty::place_sequence(&clipped));
                 self.rendered_placements
-                    .push((place.image_id, place.placement_id));
+                    .push((place.image_id, clipped.placement_id));
             }
         }
         output.extend_from_slice(&render::cursor_sequence(&self.screen));
@@ -698,8 +704,9 @@ impl SessionView {
             }
             Message::GraphicsPlace(place) => {
                 if kitty_supported {
-                    self.placements
-                        .insert((place.image_id, place.placement_id), place);
+                    if !self.placements.contains(&place) {
+                        self.placements.push(place);
+                    }
                     Ok(true)
                 } else {
                     Ok(false)
@@ -725,6 +732,14 @@ impl SessionView {
                         Ok(true)
                     }
                 }
+                if remove.remove_image {
+                    self.images.remove(&remove.image_id);
+                    self.pending_images.remove(&remove.image_id);
+                    if self.uploaded.remove(&remove.image_id) {
+                        self.removed_images.push(remove.image_id);
+                    }
+                }
+                Ok(true)
             }
             Message::Error(Error { message, .. }) => Err(TuiError::Server(message)),
             _ => Ok(false),

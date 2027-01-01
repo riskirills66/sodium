@@ -1205,6 +1205,7 @@ fn read_cell(cells: ffi::GhosttyRenderStateRowCells) -> Result<SnapshotCell, Ini
         )
     };
     let mut text = String::new();
+    let mut kitty_placeholder = false;
     if grapheme_len > 0 {
         let mut codepoints = vec![0u32; grapheme_len as usize];
         let result = unsafe {
@@ -1216,11 +1217,24 @@ fn read_cell(cells: ffi::GhosttyRenderStateRowCells) -> Result<SnapshotCell, Ini
         };
         if result == ffi::GHOSTTY_SUCCESS {
             for codepoint in codepoints {
+                if codepoint == 0x10EEEE {
+                    kitty_placeholder = true;
+                }
                 if let Some(ch) = char::from_u32(codepoint) {
                     text.push(ch);
                 }
             }
         }
+    }
+    if kitty_placeholder {
+        // Kitty virtual placeholders are drawn by Kitty graphics placements, not as glyphs.
+        return Ok(SnapshotCell {
+            text: String::new(),
+            width,
+            fg: Color::Default,
+            bg,
+            attrs: 0,
+        });
     }
 
     Ok(SnapshotCell {

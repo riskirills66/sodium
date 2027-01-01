@@ -383,8 +383,8 @@ Server → client:
 | `Cells` | `updates: Vec<RowUpdate { row, col, cells }>` | R4, R9 |
 | `Cursor` | `visible`, `row`, `col`, `shape: Block \| Bar \| Underline` | R32 |
 | `GraphicsImage` | `id: u32`, `width_px: u32`, `height_px: u32`, `total_len: u32`, `offset: u32`, `bytes` (≤ 64 KiB), `done: bool`; pixels are RGBA8 | R18, R19 |
-| `GraphicsPlace` | `image_id`, `placement_id`, `row`, `col`, `cols`, `rows`, `off_x_px`, `off_y_px`, `z`; `row`/`col` are 0-based composed-grid cells including the tab row | R18, R19 |
-| `GraphicsRemove` | `image_id: u32`, `placement_id: Option<u32>` (None = all placements of the image) | R18, R19 |
+| `GraphicsPlace` | `image_id`, `placement_id`, `row`, `col`, `cols`, `rows`, `off_x_px`, `off_y_px`, `pixel_width`, `pixel_height`, `source_x`, `source_y`, `source_width`, `source_height`, `z`, `layer: BelowBackground \| BelowText \| AboveText`; `row`/`col` are 0-based composed-grid cells including the tab row; Kitty unicode-placeholder virtual placements arrive as one row-rectangle placement per row sharing `image_id`/`placement_id` with their own source crop | R18, R19 |
+| `GraphicsRemove` | `image_id: u32`, `placement_id: Option<u32>`, `remove_image: bool` (None = all placements of the image; `remove_image` also drops the client-side image pixels) | R18, R19, R81 |
 | `MouseTracking` | `enabled: bool`, `row`, `col`, `rows`, `cols`; focused pane reporting state and composed-grid pane rectangle, sent when it changes | R85, R86 |
 | `UploadResult` | `id: u32`, `ok: bool`, `message: String` | R22, R23 |
 
@@ -482,6 +482,11 @@ font so glyphs are not clipped; `ctrl++`/`ctrl+-` temporarily change the client'
 font family/size and fallback glyphs (R31), foreground/background/palette/
 cursor colours (R32), and composites RGBA images at `GraphicsPlace` coordinates including
 scrollback, clipped to each pane rect, hiding placements outside the viewport (R18, R66, R68).
+Kitty unicode-placeholder virtual placements are supported: the daemon maps each placeholder row
+run from libghostty with its source crop and pixel size, the renderer suppresses the placeholder
+glyph cells, draws every row placement of the same image/placement id, clips in composed-grid
+pixels before source-cropping, and sorts placements by layer then z (so Yazi and other
+Unicode-placeholder apps preview images inline).
 Native drag selection spans visible terminal cells inside one pane (not tab bar or dividers) and
 highlights them with `colors.selection` (R40); `ctrl+shift+c` and `ctrl+insert` copy the selected
 text to the system clipboard via the platform clipboard (R64, R89). Clicking any pane sends

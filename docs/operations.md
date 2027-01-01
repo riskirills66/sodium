@@ -285,7 +285,7 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
 |Upload size|`upload.max_mb`, default 20 MiB, valid `1..=4096`; enforced on declared and received bytes by the daemon|
 |Upload chunk|≤ 64 KiB per protocol `UploadChunk`; streamed to disk, never buffered whole|
 |Frame payload|≤ 16 MiB|
-|Session Kitty image store|256 images / 64 MiB per session; oldest-image eviction sends `GraphicsRemove`|
+|Session Kitty image store|256 images / 64 MiB per session; oldest-image eviction sends `GraphicsRemove { remove_image: true }`|
 |Kitty image chunk|≤ 64 KiB per `GraphicsImage` message|
 |Composed grid|handshake and resize dimensions over 500,000 cells are rejected|
 |Name / upload name parts|session names 1–64 chars; upload stem ≤ 100 bytes, extension ≤ 32 bytes on UTF-8 boundaries|
@@ -307,8 +307,11 @@ single attached client receives view frames; control connections receive results
   1-based host coordinates translated from composed-grid cells (the grid already includes the tab
   row), deletes placements on `GraphicsRemove`/replacement, and re-places on scroll. Placements
   are offset by their pane origin and clipped to the pane rect with Kitty source-crop parameters
-  so one pane's image never covers a divider or another pane. TUI uses the host terminal's font,
-  theme and cursor/selection appearance; cells are drawn with SGR/truecolor.
+  so one pane's image never covers a divider or another pane. Kitty unicode-placeholder virtual
+  placements expand to one row placement per placeholder run with the daemon-computed source
+  crop; both clients draw every row and TUI assigns each rendered row a unique host placement id.
+  TUI uses the host terminal's font, theme and cursor/selection appearance; cells are drawn with
+  SGR/truecolor.
  - **Native (v0.1 Windows):** handshake completes before the window opens. A minimal Win32 window
   with only the standard title bar is drawn with Win32 GDI from the daemon's composed cell frames;
   `chrome.enabled = false` removes title bar, border and controls. When the process owns its
@@ -321,8 +324,11 @@ single attached client receives view frames; control connections receive results
   font family/size and fallback glyphs, configured foreground/background/palette/cursor colours,
   and window-level alpha for `background.opacity`. RGBA Kitty images are composited at
   `GraphicsPlace` cells through scrollback, clipped to each pane rect, and placements outside the
-  viewport are hidden. Linux GTK4 and macOS AppKit backends are later milestones using the same
-  plain-window rule.
+  viewport are hidden. Virtual Kitty unicode placeholders (`U=1`) render their per-row placements
+  using the supplied pixel rectangle and source crop; placeholder `U+10EEEE` glyph cells are
+  suppressed. `GraphicsRemove` with `remove_image = false` clears placements only (scroll,
+  move); `remove_image = true` also releases the stored image pixels (eviction/pane close).
+  Linux GTK4 and macOS AppKit backends are later milestones using the same plain-window rule.
 
 ## Input, selection and copy
 

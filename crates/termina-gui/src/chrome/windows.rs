@@ -2181,7 +2181,9 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
     }
     let panes = state.panes();
     let content = state.content_rect();
-    let visible = state.graphics.visible_placements(&panes, content);
+    let visible = state
+        .graphics
+        .visible_placements(&panes, content, cell_w, cell_h);
     for image in visible {
         let Some(stored) = state.graphics.images.get(&image.image_id) else {
             continue;
@@ -2190,30 +2192,14 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
         let height = stored.height_px as usize;
         if width == 0
             || height == 0
-            || stored.rgba.len() < width.saturating_mul(height).saturating_mul(4)
+            || stored.bgra.len() < width.saturating_mul(height).saturating_mul(4)
         {
             continue;
         }
-        let mut bgra = vec![0u8; width * height * 4];
-        for (index, pixel) in stored
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(width * height)
-            .enumerate()
-        {
-            let [r, g, b, a] = *pixel;
-            let offset = index * 4;
-            bgra[offset] = b;
-            bgra[offset + 1] = g;
-            bgra[offset + 2] = r;
-            bgra[offset + 3] = a;
-        }
-        let dest_x = i32::from(image.col) * cell_w + image.off_x_px.max(0);
-        let dest_y = i32::from(image.row) * cell_h + image.off_y_px.max(0);
-        let dest_w = (image.cols as i32 * cell_w - image.off_x_px.max(0)).max(1);
-        let dest_h = (image.rows as i32 * cell_h - image.off_y_px.max(0)).max(1);
+        let dest_x = image.x_px;
+        let dest_y = image.y_px;
+        let dest_w = image.width_px as i32;
+        let dest_h = image.height_px as i32;
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -2242,7 +2228,7 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
                 image.source.y as i32,
                 image.source.width as i32,
                 image.source.height as i32,
-                bgra.as_ptr().cast(),
+                stored.bgra.as_ptr().cast(),
                 &info,
                 DIB_RGB_COLORS,
                 SRCCOPY,

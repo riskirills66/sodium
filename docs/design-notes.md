@@ -385,6 +385,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Decision** — the daemon stores decoded RGBA images and placement maps (bounded store, oldest
   eviction), sends `GraphicsImage`/`GraphicsPlace`/`GraphicsRemove`, and both clients use that
   single source: TUI forwards Kitty `a=t`/`a=p`, native Windows composites RGBA images with GDI.
+  Kitty unicode-placeholder virtual placements are expanded by libghostty into per-row
+  placements; the wire carries pixel size, source crop and layer so both clients draw the same
+  rows without collapsing placements that share an image/placement id.
 - **Why** — libghostty in the daemon is the one tracking source, so both clients stay aligned
   with the composed grid and scrollback, including clipping per pane.
 - **Trap** — forwarding raw PTY escape bytes to clients or letting each client parse graphics

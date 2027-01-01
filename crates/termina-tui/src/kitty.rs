@@ -270,12 +270,20 @@ pub fn clip_placement(
         .copied()
         .unwrap_or(grid);
     let clip = raw.intersect(pane)?.intersect(grid)?;
-    let width_px = image_px.0.max(1);
-    let height_px = image_px.1.max(1);
+    let width_px = if place.source_width > 0 {
+        place.source_width
+    } else {
+        image_px.0.max(1)
+    };
+    let height_px = if place.source_height > 0 {
+        place.source_height
+    } else {
+        image_px.1.max(1)
+    };
     let left = u32::from(clip.x) - u32::from(raw.x);
     let top = u32::from(clip.y) - u32::from(raw.y);
-    let crop_x = scale_dimension(width_px, left, place.cols);
-    let crop_y = scale_dimension(height_px, top, place.rows);
+    let crop_x = place.source_x + scale_dimension(width_px, left, place.cols);
+    let crop_y = place.source_y + scale_dimension(height_px, top, place.rows);
     let crop_w = scale_dimension(width_px, u32::from(clip.width), place.cols)
         .max(1)
         .min(width_px.saturating_sub(crop_x).max(1));
@@ -332,12 +340,12 @@ pub fn place_sequence(placement: &ClippedPlacement) -> Vec<u8> {
 
 /// Kitty deletion of one placement.
 pub fn delete_placement_sequence(image_id: u32, placement_id: u32) -> Vec<u8> {
-    format!("\x1b_Ga=d,d=p,i={image_id},p={placement_id},q=2\x1b\\").into_bytes()
+    format!("\x1b_Ga=d,d=i,i={image_id},p={placement_id},q=2\x1b\\").into_bytes()
 }
 
 /// Kitty deletion of an image and every placement of it.
 pub fn delete_image_sequence(image_id: u32) -> Vec<u8> {
-    format!("\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\").into_bytes()
+    format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\").into_bytes()
 }
 
 /// Whether an incoming `GraphicsImage` chunk completes the image payload.
@@ -492,7 +500,14 @@ mod tests {
             rows: 2,
             off_x_px: 3,
             off_y_px: 4,
+            pixel_width: 600,
+            pixel_height: 200,
+            source_x: 0,
+            source_y: 0,
+            source_width: 600,
+            source_height: 200,
             z: 1,
+            layer: termina_proto::GraphicsLayer::BelowText,
         };
         let clipped = clip_placement(&place, &panes, grid, (600, 200)).expect("clipped");
         assert_eq!(clipped.col, 2);
@@ -520,7 +535,14 @@ mod tests {
             rows: 2,
             off_x_px: 0,
             off_y_px: 0,
+            pixel_width: 200,
+            pixel_height: 200,
+            source_x: 0,
+            source_y: 0,
+            source_width: 200,
+            source_height: 200,
             z: 0,
+            layer: termina_proto::GraphicsLayer::BelowText,
         };
         let clipped = clip_placement(&inside, &panes, grid, (200, 200)).expect("inside");
         assert_eq!(
@@ -545,9 +567,58 @@ mod tests {
             rows: 2,
             off_x_px: 0,
             off_y_px: 0,
+            pixel_width: 20,
+            pixel_height: 20,
+            source_x: 0,
+            source_y: 0,
+            source_width: 20,
+            source_height: 20,
             z: 0,
+            layer: termina_proto::GraphicsLayer::BelowText,
         };
         assert!(clip_placement(&hidden, &panes, grid, (20, 20)).is_none());
+    }
+
+    #[test]
+    fn virtual_row_placement_keeps_daemon_source_crop() {
+        let panes = [CellRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 5,
+        }];
+        let grid = panes[0];
+        let place = GraphicsPlace {
+            image_id: 4,
+            placement_id: 1,
+            row: 2,
+            col: 1,
+            cols: 4,
+            rows: 1,
+            off_x_px: 0,
+            off_y_px: 0,
+            pixel_width: 40,
+            pixel_height: 20,
+            source_x: 0,
+            source_y: 60,
+            source_width: 80,
+            source_height: 20,
+            z: -1,
+            layer: termina_proto::GraphicsLayer::BelowText,
+        };
+        let clipped = clip_placement(&place, &panes, grid, (80, 100)).expect("clipped");
+        assert_eq!(
+            clipped.source,
+            SourceCrop {
+                x: 0,
+                y: 60,
+                width: 80,
+                height: 20
+            }
+        );
+        let sequence = String::from_utf8(place_sequence(&clipped)).expect("utf8");
+        assert!(sequence.contains("x=0,y=60,w=80,h=20"));
+        assert!(sequence.contains("c=4,r=1"));
     }
 
     #[test]
