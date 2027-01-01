@@ -63,13 +63,41 @@ impl Tab {
 
     /// Check whether splitting the focused pane fits and report the new pane rectangle.
     pub fn split_preview(&self, new_pane: u32, area: Rect) -> Result<(Axis, Rect), LayoutError> {
+        self.split_preview_with_cell_size(new_pane, area, 1, 1)
+    }
+
+    /// Like [`Tab::split_preview`] using the client's visual cell dimensions.
+    pub fn split_preview_with_cell_size(
+        &self,
+        new_pane: u32,
+        area: Rect,
+        cell_w_px: u16,
+        cell_h_px: u16,
+    ) -> Result<(Axis, Rect), LayoutError> {
         let mut preview = self.layout.clone();
         preview.split_focused(self.focused, new_pane, area)
     }
 
     /// Split the focused pane and focus the new pane (R66).
     pub fn add_pane(&mut self, new_pane: u32, area: Rect) -> Result<Rect, LayoutError> {
-        let (_, rect) = self.layout.split_focused(self.focused, new_pane, area)?;
+        self.add_pane_with_cell_size(new_pane, area, 1, 1)
+    }
+
+    /// Like [`Tab::add_pane`] using the client's visual cell dimensions.
+    pub fn add_pane_with_cell_size(
+        &mut self,
+        new_pane: u32,
+        area: Rect,
+        cell_w_px: u16,
+        cell_h_px: u16,
+    ) -> Result<Rect, LayoutError> {
+        let (_, rect) = self.layout.split_focused_with_cell_size(
+            self.focused,
+            new_pane,
+            area,
+            cell_w_px,
+            cell_h_px,
+        )?;
         self.focused = new_pane;
         Ok(rect)
     }

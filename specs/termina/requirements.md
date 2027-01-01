@@ -422,9 +422,10 @@ and stays valid until the pane closes, independent of its tab position.
 ### R66 — BSP-style auto-tiled new pane
 
 WHEN a new pane is created in a tab
-THE SYSTEM SHALL split the focused pane along its longer side into two equal parts, placing the
-new pane to the right when the focused pane is at least as wide as tall and below it otherwise,
-give the new pane focus, and separate panes with one-cell dividers inside the terminal grid.
+THE SYSTEM SHALL split the focused pane along its longer visual side into two equal parts,
+placing the new pane to the right when the focused pane's rendered pixel width is at least its
+rendered pixel height and below it otherwise, give the new pane focus, and separate panes with
+one-cell dividers inside the terminal grid.
 
 ### R67 — Pane focus and cycling
 

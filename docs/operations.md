@@ -242,9 +242,10 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
   (BSP) tree: `Split { axis: LeftRight | TopBottom, first, second }`, equal shares, with one
   separator cell reserved between children.
 - **Auto-placement:** `new-pane`/`pane new` splits the focused pane into equal halves and puts the
-  new pane in the second half: when the focused pane's inner rect has `width >= height`, the split
-  is `LeftRight` (new pane to the right); otherwise `TopBottom` (new pane below). The new pane
-  becomes focused. No manual split-direction or ratio commands exist.
+  new pane in the second half. Orientation uses visual size: `LeftRight` when the focused pane's
+  cell width × client cell width is at least cell height × client cell height (falling back to a
+  1:2 cell when pixel metrics are unavailable), so a tall right-hand pane splits below; otherwise
+  `TopBottom`. The new pane becomes focused. No manual split-direction or ratio commands exist.
 - **Room check:** each child needs at least a 1×1 inner rect (`LeftRight` needs width ≥ 3,
   `TopBottom` needs height ≥ 3); otherwise creation fails with `no room for a new pane` and no
   state changes.

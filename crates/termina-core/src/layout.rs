@@ -163,15 +163,28 @@ impl Layout {
         }
     }
 
-    /// Split the focused leaf, placing `new_pane` to the right or below (R66, R69).
-    ///
-    /// Returns the chosen split axis and the new pane's inner rectangle. On failure
-    /// the layout is unchanged.
+    /// Split the focused leaf using square cells, placing `new_pane` to the right or below.
     pub fn split_focused(
         &mut self,
         focused: u32,
         new_pane: u32,
         area: Rect,
+    ) -> Result<(Axis, Rect), LayoutError> {
+        self.split_focused_with_cell_size(focused, new_pane, area, 1, 1)
+    }
+
+    /// Split the focused leaf, placing `new_pane` to the right when its visual pixel
+    /// width is at least its pixel height, otherwise below (R66, R69).
+    ///
+    /// Returns the chosen split axis and the new pane's inner rectangle. On failure
+    /// the layout is unchanged.
+    pub fn split_focused_with_cell_size(
+        &mut self,
+        focused: u32,
+        new_pane: u32,
+        area: Rect,
+        cell_w_px: u16,
+        cell_h_px: u16,
     ) -> Result<(Axis, Rect), LayoutError> {
         if !self.contains_pane(focused) {
             return Err(LayoutError::PaneNotFound(focused));
@@ -183,7 +196,11 @@ impl Layout {
         let focused_rect = geometry
             .pane(focused)
             .ok_or(LayoutError::PaneNotFound(focused))?;
-        let axis = if focused_rect.width >= focused_rect.height {
+        let cell_w = u32::from(cell_w_px.max(1));
+        let cell_h = u32::from(cell_h_px.max(1));
+        let width_px = u32::from(focused_rect.width) * cell_w;
+        let height_px = u32::from(focused_rect.height) * cell_h;
+        let axis = if width_px >= height_px {
             Axis::LeftRight
         } else {
             Axis::TopBottom

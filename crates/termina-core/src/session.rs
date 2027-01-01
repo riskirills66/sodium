@@ -376,6 +376,15 @@ impl Session {
         content_rect(self.grid_cols, self.grid_rows, self.tabs_position)
     }
 
+    fn cell_metrics(&self) -> (u16, u16) {
+        match (self.cell_w_px, self.cell_h_px) {
+            (0, 0) => (1, 2),
+            (0, height) => (1, height),
+            (width, 0) => (width, 1),
+            (width, height) => (width, height),
+        }
+    }
+
     pub fn graphics(&self) -> &GraphicsStore {
         &self.graphics
     }
@@ -596,8 +605,9 @@ impl Session {
             return Err(SessionError::Limit(limit));
         }
         let area = self.content_rect();
+        let (cell_w_px, cell_h_px) = self.cell_metrics();
         let (_, new_rect) = self.tabs[self.active_tab]
-            .split_preview(placeholder_pane_id(), area)
+            .split_preview_with_cell_size(placeholder_pane_id(), area, cell_w_px, cell_h_px)
             .map_err(SessionError::Layout)?;
         if new_rect.is_empty() {
             return Err(SessionError::Layout(LayoutError::NoRoom));
@@ -611,7 +621,7 @@ impl Session {
             self.cell_h_px,
         )?;
         self.tabs[self.active_tab]
-            .add_pane(pane_id, area)
+            .add_pane_with_cell_size(pane_id, area, cell_w_px, cell_h_px)
             .map_err(SessionError::Layout)?;
         self.panes.insert(pane_id, pane);
         self.sync_active_tab_sizes()?;
@@ -1221,6 +1231,11 @@ mod tests {
     async fn layout_pane_new_splits_and_resizes_each_pty() {
         let mut manager = SessionManager::new(None);
         manager.attach("work", 80, 24).expect("attach");
+        manager
+            .session_mut("work")
+            .unwrap()
+            .resize_px(80, 24, 10, 22)
+            .expect("cell metrics");
         let pane2 = manager.new_pane("work").expect("new pane");
         assert_eq!(pane2, 2);
         let session = manager.session_mut("work").unwrap();
@@ -1244,22 +1259,21 @@ mod tests {
         assert_eq!((snap2.cols, snap2.rows), (40, 23));
         assert_eq!(session.active_pane_id(), 2);
 
-        // Split pane 2 (40x23): left 19x23, right 20x23.
+        // Pane 2 is 40x23 cells = 400x506 px: portrait, so pane 3 goes below.
         let pane3 = manager.new_pane("work").expect("third pane");
         assert_eq!(pane3, 3);
         let session = manager.session_mut("work").unwrap();
         assert_eq!(session.pane(1).unwrap().pty().size().unwrap(), (39, 23));
-        assert_eq!(session.pane(2).unwrap().pty().size().unwrap(), (19, 23));
-        assert_eq!(session.pane(3).unwrap().pty().size().unwrap(), (20, 23));
+        assert_eq!(session.pane(2).unwrap().pty().size().unwrap(), (40, 11));
+        assert_eq!(session.pane(3).unwrap().pty().size().unwrap(), (40, 11));
         assert_eq!(session.active_pane_id(), 3);
 
-        // Resize grid: all panes in the active tab follow.
+        // Resize grid: left column 29x13, right column split into two 30x6 panes.
         session.resize(60, 14).expect("resize");
         let sizes: Vec<(u16, u16)> = (1..=3)
             .map(|id| session.pane(id).unwrap().pty().size().unwrap())
             .collect();
-        assert!(sizes.iter().all(|(_, rows)| *rows == 13));
-        assert_eq!(sizes[0].0 + 1 + sizes[1].0 + 1 + sizes[2].0, 60);
+        assert_eq!(sizes, vec![(29, 13), (30, 6), (30, 6)]);
         manager.close_session("work").expect("close");
     }
 

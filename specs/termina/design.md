@@ -10,8 +10,8 @@ Simple but capable, not cluttered: the shipped surface is tabs, auto-tiled panes
 tab bar, config, Kitty graphics, remote upload and headless CLI control of sessions, panes and
 their processes, and every added feature must pay for its screen space and code against a
 concrete terminal-user need. Capability adds CLI commands, not UI. Panes tile BSP-style from the
-single new-pane action: split the focused pane, new pane right when it is at least as wide as tall,
-below otherwise; no manual layout commands (R66). Never describe `termina` as an "agentic terminal
+single new-pane action: split the focused pane, new pane right when it is visually at least as
+wide as tall, below otherwise; no manual layout commands (R66). Never describe `termina` as an "agentic terminal
 multiplexer"; there are no agent/AI/workflow/plugin/cloud crates or surfaces, no prompt/chat panes
 and no sidebars, status widgets, session lists or badges (R10, R48). While the daemon still holds a
 session's processes, resume is a normal reattach: the same tabs, live panes, scrollback and
@@ -232,9 +232,12 @@ the pane closes (R65). Each `Tab` holds a binary space-partition tree whose leav
 reserved between children.
 
 Auto-placement (R66): creating a pane splits the focused pane into equal halves and puts the new
-pane in the second half: when the focused pane's inner rect has `width >= height` the split is
-`LeftRight` (new pane to the right); otherwise `TopBottom` (new pane below). The new pane becomes
-the tab's focused pane. No directional split commands exist. Separators occupy one composed-grid
+pane in the second half. Orientation uses the focused pane's rendered pixels: with client cell
+metrics `cell_w_px × cell_h_px` (falling back to a 1:2 cell when unavailable), the split is
+`LeftRight` when `width × cell_w_px >= height × cell_h_px`, so the portrait right-hand pane in a
+typical 10×22 cell grid splits below rather than producing a third narrow column; otherwise
+`TopBottom` (new pane below). The new pane becomes the tab's focused pane. No directional split
+commands exist. Separators occupy one composed-grid
 cell (`│` for `LeftRight`, `─` for `TopBottom`, box junctions where they meet), belong to the
 composed grid, and are excluded from terminal text/capture. A split requires each child to have at
 least 1×1 inner cells (so `LeftRight` needs width ≥ 3, `TopBottom` needs height ≥ 3); otherwise
@@ -627,7 +630,7 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | headless CLI control | `termina session`/`termina tab`/`termina pane` control commands over a short-lived control connection; plain text/TSV output; no UI/TTY; local auto-start and `--ssh` | attach-only control, GUI/TUI-required operations, dashboard CLI | sessions, panes and processes must be scriptable like rex while staying simple and headless (R48–R63, R70–R73) |
 | control vs attached viewers | separate control role; any number of control connections; control never consumes the attached slot | counting control as an attached client; daemon that rejects commands while attached | scripts must inspect and drive a live session without kicking the user off (R49) |
 | pane identity | stable daemon-unique `PaneId(u32)`, never reused; tab position is separate display data | reusing tab indexes as pane identity | closing earlier panes otherwise retargets scripts at the wrong process (R65) |
-| pane layout | one BSP binary tree per tab; new pane splits the focused pane equally, right when `width >= height`, below otherwise; new pane focused; one-cell dividers in the grid; no manual split/layout commands | one pane per tab; manual split directions; largest-leaf placement | this is the user's BSPWM-style single-bind behavior; deterministic, balanced, no layout command surface (R66, R67, R68) |
+| pane layout | one BSP binary tree per tab; new pane splits the focused pane equally by visual pixel size (`width*cell_w >= height*cell_h`), right or below otherwise; new pane focused; one-cell dividers in the grid; no manual split/layout commands | one pane per tab; manual split directions; largest-leaf placement | this is the user's BSPWM-style single-bind behavior; deterministic, balanced, no layout command surface (R66, R67, R68) |
 | pane close/focus | close collapses to sibling; focus moves to previous leaf or first; next-pane cycles wrapping; focus remembered per tab; cursor only in focused pane | closing to another tab; multiple visible cursors | simple, predictable keyboard model without status widgets (R56, R67) |
 | run/send/key semantics | `pane run` takes one verbatim `<command>` argument after `--`, appends CR and returns; `send` writes literal text; `key` encodes one chord via terminal modes; all bypass keymap | argv joining with spaces; blocking on shell prompts; sending through keymap | preserves shell syntax exactly, avoids lossy argument joining, and shell prompts are not machine-readable (R57–R59) |
 | pane capture | pane viewport by default; `--lines` 1..=10000 including scrollback; tab bar/dividers/other panes excluded; strip trailing blank cells/lines | capturing composed UI cells; unbounded line counts | scripts need one pane's terminal text, not chrome or padding; bounded memory (R60, R79) |
