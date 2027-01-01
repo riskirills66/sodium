@@ -4,14 +4,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sodium_proto::{
-    Cell, Cells, Command, ControlResult, ControlValue, Cursor, Error, Full, GraphicsImage,
-    GraphicsPlace, GraphicsRemove, Hello, HelloOk, MAX_FRAME_LEN, MAX_UPLOAD_CHUNK_LEN, Message,
-    MouseTracking, PROTOCOL_VERSION, ProtoError, RowUpdate, UploadResult, decode_frame,
-    encode_frame, error_code, tabs_position,
+    Cell, Cells, CellMetrics, Command, ControlResult, ControlValue, Cursor, Error, Full,
+    GraphicsImage, GraphicsPlace, GraphicsRemove, Hello, HelloOk, MAX_FRAME_LEN,
+    MAX_UPLOAD_CHUNK_LEN, Message, MouseTracking, PROTOCOL_VERSION, ProtoError, RowUpdate,
+    UploadResult, ViewportMetrics, decode_frame, encode_frame, error_code, tabs_position,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{Mutex, Notify};
@@ -29,6 +29,8 @@ use crate::upload::{self, UploadError, UploadSink};
 
 const MAX_GRID_CELLS: u32 = 500_000;
 const VIEW_FULL_ROW_FALLBACK: usize = 4096;
+
+static NEXT_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
 
 type SharedWriter = Arc<Mutex<WriteHalf<Stream>>>;
 
@@ -147,73 +149,166 @@ impl Server {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewerSize {
+    cols: u16,
+    rows: u16,
+    cell_metrics: CellMetrics,
+    viewport: ViewportMetrics,
+}
+
+struct Viewer {
+    id: u64,
+    wake: Arc<ClientWake>,
+    size: std::sync::Mutex<ViewerSize>,
+    activity: u64,
+}
+
+struct UnregisteredViewer {
+    was_active: bool,
+    fallback: Option<ViewerSize>,
+    wakes: Vec<Arc<ClientWake>>,
+}
+
 #[derive(Clone)]
 struct Shared {
     sessions: ControlCore,
     upload: Arc<std::sync::Mutex<UploadConfig>>,
     reload: Arc<dyn Fn() -> Result<Config, ConfigError> + Send + Sync>,
-    attached: Arc<std::sync::Mutex<HashMap<String, Arc<ClientWake>>>>,
+    attached: Arc<std::sync::Mutex<HashMap<String, Vec<Viewer>>>>,
     shutdown: Arc<Notify>,
     had_session: Arc<AtomicBool>,
     status_tick: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl Shared {
-    fn register_attached(&self, name: String, wake: Arc<ClientWake>) {
+    fn register_attached(&self, name: String, wake: Arc<ClientWake>, size: ViewerSize) -> u64 {
         wake.set_session_name(&name);
+        let seq = NEXT_VIEWER_ID.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut map) = self.attached.lock() {
-            map.insert(name, wake);
+            map.entry(name).or_default().push(Viewer {
+                id: seq,
+                wake,
+                size: std::sync::Mutex::new(size),
+                activity: seq,
+            });
         }
+        seq
     }
 
-    async fn rename_attached(&self, old: &str, new: &str) -> Option<Arc<ClientWake>> {
-        let wake = if let Ok(mut map) = self.attached.lock() {
-            let wake = map.remove(old);
-            if let Some(wake) = &wake {
-                wake.set_session_name(new);
-                map.insert(new.to_string(), wake.clone());
+    async fn rename_attached(&self, old: &str, new: &str) {
+        let wakes: Vec<Arc<ClientWake>> = if let Ok(mut map) = self.attached.lock() {
+            match map.remove(old) {
+                Some(viewers) => {
+                    for viewer in &viewers {
+                        viewer.wake.set_session_name(new);
+                    }
+                    let wakes = viewers.iter().map(|viewer| viewer.wake.clone()).collect();
+                    map.insert(new.to_string(), viewers);
+                    wakes
+                }
+                None => Vec::new(),
             }
-            wake
         } else {
-            None
+            Vec::new()
         };
-        if let Some(wake) = &wake {
+        for wake in wakes {
             let _ = wake
                 .write_messages(&[Message::SessionRenamed {
                     name: new.to_string(),
                 }])
                 .await;
         }
-        wake
     }
 
-    fn unregister_attached(&self, name: &str, wake: &Arc<ClientWake>) {
-        if let Ok(mut map) = self.attached.lock()
-            && let Some(existing) = map.get(name)
-            && Arc::ptr_eq(existing, wake)
-        {
+    fn unregister_attached(&self, name: &str, viewer_id: u64) -> Option<UnregisteredViewer> {
+        let mut map = self.attached.lock().ok()?;
+        let viewers = map.get_mut(name)?;
+        let index = viewers.iter().position(|viewer| viewer.id == viewer_id)?;
+        let active_id = viewers
+            .iter()
+            .max_by_key(|viewer| viewer.activity)
+            .map(|viewer| viewer.id);
+        let was_active = active_id == Some(viewer_id);
+        viewers.remove(index);
+        let fallback = if was_active {
+            viewers
+                .iter()
+                .max_by_key(|viewer| viewer.activity)
+                .and_then(|viewer| viewer.size.lock().ok().map(|size| *size))
+        } else {
+            None
+        };
+        let wakes: Vec<Arc<ClientWake>> =
+            viewers.iter().map(|viewer| viewer.wake.clone()).collect();
+        if viewers.is_empty() {
             map.remove(name);
         }
+        Some(UnregisteredViewer {
+            was_active,
+            fallback,
+            wakes,
+        })
+    }
+
+    fn touch_viewer(&self, name: &str, viewer_id: u64) {
+        let Ok(mut map) = self.attached.lock() else {
+            return;
+        };
+        let Some(viewers) = map.get_mut(name) else {
+            return;
+        };
+        let Some(viewer) = viewers.iter_mut().find(|viewer| viewer.id == viewer_id) else {
+            return;
+        };
+        viewer.activity = NEXT_VIEWER_ID.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Update a viewer's stored window size; returns whether that viewer is the active one.
+    fn update_viewer_size(&self, name: &str, viewer_id: u64, size: ViewerSize) -> bool {
+        let Ok(mut map) = self.attached.lock() else {
+            return false;
+        };
+        let Some(viewers) = map.get_mut(name) else {
+            return false;
+        };
+        if let Some(viewer) = viewers.iter().find(|viewer| viewer.id == viewer_id)
+            && let Ok(mut stored) = viewer.size.lock()
+        {
+            *stored = size;
+        }
+        viewers
+            .iter()
+            .max_by_key(|viewer| viewer.activity)
+            .is_some_and(|viewer| viewer.id == viewer_id)
     }
 
     fn notify_session(&self, name: &str) {
-        let wake = self
+        let wakes: Vec<Arc<ClientWake>> = self
             .attached
             .lock()
             .ok()
-            .and_then(|map| map.get(name).cloned());
-        if let Some(wake) = wake {
+            .and_then(|map| {
+                map.get(name)
+                    .map(|viewers| viewers.iter().map(|viewer| viewer.wake.clone()).collect())
+            })
+            .unwrap_or_default();
+        for wake in wakes {
             wake.wake();
         }
     }
 
     async fn disconnect_session(&self, name: &str) {
-        let wake = self
+        let wakes: Vec<Arc<ClientWake>> = self
             .attached
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(name));
-        if let Some(wake) = wake {
+            .and_then(|mut map| {
+                map.remove(name)
+                    .map(|viewers| viewers.into_iter().map(|viewer| viewer.wake).collect())
+            })
+            .unwrap_or_default();
+        for wake in wakes {
             wake.terminate(Message::Error(Error::new(
                 error_code::SESSION_ENDED,
                 "session ended",
@@ -236,7 +331,11 @@ impl Shared {
         let wakes: Vec<Arc<ClientWake>> = self
             .attached
             .lock()
-            .map(|map| map.values().cloned().collect())
+            .map(|map| {
+                map.values()
+                    .flat_map(|viewers| viewers.iter().map(|viewer| viewer.wake.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         for wake in wakes {
             let _ = wake.write_messages(&[Message::ReloadConfig]).await;
@@ -412,6 +511,8 @@ impl ClientWake {
 struct ClientState {
     name: String,
     wake: Arc<ClientWake>,
+    viewer_id: u64,
+    size: ViewerSize,
     kitty_graphics: bool,
     last_grid: Option<ComposedGrid>,
     last_cursor: Option<Cursor>,
@@ -424,12 +525,16 @@ impl ClientState {
     fn new(
         name: String,
         wake: Arc<ClientWake>,
+        viewer_id: u64,
+        size: ViewerSize,
         kitty_graphics: bool,
         upload: &UploadConfig,
     ) -> Self {
         Self {
             name,
             wake,
+            viewer_id,
+            size,
             kitty_graphics,
             last_grid: None,
             last_cursor: None,
@@ -858,6 +963,12 @@ async fn handle_attach(
     }
 
     let wake = Arc::new(ClientWake::new(writer));
+    let viewer_size = ViewerSize {
+        cols: hello.cols,
+        rows: hello.rows,
+        cell_metrics: hello.cell_metrics,
+        viewport: hello.viewport,
+    };
     let initial = {
         let mut manager = shared.sessions.manager().lock().await;
         let attached = manager.attach(&hello.session, hello.cols, hello.rows);
@@ -883,9 +994,19 @@ async fn handle_attach(
                 };
                 match prepared {
                     Ok((grid, removes, images, places, mouse_tracking)) => {
-                        shared.register_attached(hello.session.clone(), wake.clone());
+                        let viewer_id =
+                            shared.register_attached(hello.session.clone(), wake.clone(), viewer_size);
+                        shared.notify_session(&hello.session);
                         shared.had_session.store(true, Ordering::SeqCst);
-                        Ok((info.created, grid, removes, images, places, mouse_tracking))
+                        Ok((
+                            info.created,
+                            viewer_id,
+                            grid,
+                            removes,
+                            images,
+                            places,
+                            mouse_tracking,
+                        ))
                     }
                     Err(error) => {
                         if info.created {
@@ -900,7 +1021,7 @@ async fn handle_attach(
             Err(error) => Err(error),
         }
     };
-    let (created, grid, removes, images, places, mouse_tracking) = match initial {
+    let (created, viewer_id, grid, removes, images, places, mouse_tracking) = match initial {
         Ok(value) => value,
         Err(error) => {
             let (code, message) = session_error_to_proto(&error);
@@ -918,6 +1039,8 @@ async fn handle_attach(
     let mut state = ClientState::new(
         hello.session.clone(),
         wake.clone(),
+        viewer_id,
+        viewer_size,
         hello.kitty_graphics,
         &upload,
     );
@@ -927,7 +1050,7 @@ async fn handle_attach(
     })];
     messages.extend(state.build_messages(&grid, removes, images, places.clone(), mouse_tracking));
     if !wake.write_messages(&messages).await.unwrap_or(false) {
-        cleanup_attached(&state.name, &state.wake, &shared).await;
+        cleanup_attached(&state.name, state.viewer_id, &shared).await;
         return Ok(());
     }
     state.apply_state(grid, places, mouse_tracking);
@@ -993,18 +1116,81 @@ async fn handle_attach(
             }
         }
     }
-    cleanup_attached(&state.name, &state.wake, &shared).await;
+    let cleanup_name = {
+        let live = state.wake.session_name();
+        if live.is_empty() {
+            state.name.clone()
+        } else {
+            live
+        }
+    };
+    cleanup_attached(&cleanup_name, state.viewer_id, &shared).await;
     if wake.stopped.load(Ordering::SeqCst) {
         shared.maybe_shutdown().await;
     }
     Ok(())
 }
 
-async fn cleanup_attached(name: &str, wake: &Arc<ClientWake>, shared: &Shared) {
-    shared.unregister_attached(name, wake);
-    let mut manager = shared.sessions.manager().lock().await;
-    if manager.session(name).is_some() {
+async fn cleanup_attached(name: &str, viewer_id: u64, shared: &Shared) {
+    remove_viewer(name, viewer_id, shared).await;
+}
+
+async fn remove_viewer(name: &str, viewer_id: u64, shared: &Shared) {
+    let Some(leaving) = shared.unregister_attached(name, viewer_id) else {
+        return;
+    };
+    {
+        let mut manager = shared.sessions.manager().lock().await;
+        if let Some(session) = manager.session_mut(name)
+            && leaving.was_active
+            && let Some(size) = leaving.fallback
+        {
+            let _ = session.resize_client_metrics(
+                size.cols,
+                size.rows,
+                size.cell_metrics,
+                size.viewport,
+            );
+        }
         let _ = manager.detach(name);
+    }
+    if leaving.was_active && leaving.fallback.is_some() {
+        for wake in leaving.wakes {
+            wake.wake();
+        }
+    }
+}
+
+fn counts_as_activity(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Input { .. }
+            | Message::Key { .. }
+            | Message::Paste { .. }
+            | Message::PastePaths { .. }
+            | Message::Mouse { .. }
+            | Message::FocusPane { .. }
+            | Message::Command(_)
+            | Message::CommandLine { .. }
+    )
+}
+
+fn apply_viewer_size(session: &mut Session, size: ViewerSize) -> Result<(), SessionError> {
+    if session.grid_size() == (size.cols, size.rows) {
+        return Ok(());
+    }
+    session.resize_client_metrics(size.cols, size.rows, size.cell_metrics, size.viewport)
+}
+
+async fn resize_to_viewer(
+    shared: &Shared,
+    name: &str,
+    size: ViewerSize,
+) -> Result<(), SessionError> {
+    let mut manager = shared.sessions.manager().lock().await;
+    match manager.session_mut(name) {
+        Some(session) => apply_viewer_size(session, size),
+        None => Ok(()),
     }
 }
 
@@ -1049,6 +1235,13 @@ async fn process_attached(
     if !live_name.is_empty() {
         state.name = live_name;
     }
+    if counts_as_activity(&message) {
+        shared.touch_viewer(&state.name, state.viewer_id);
+        if let Err(error) = resize_to_viewer(shared, &state.name, state.size).await {
+            let (code, message) = session_error_to_proto(&error);
+            return AttachedAction::Error(code, message);
+        }
+    }
     match message {
         Message::Input { bytes } => {
             let result = {
@@ -1068,7 +1261,7 @@ async fn process_attached(
             };
             match result {
                 Ok(()) => {
-                    state.wake.wake();
+                    shared.notify_session(&state.name);
                     AttachedAction::Continue
                 }
                 Err(error) => {
@@ -1098,7 +1291,7 @@ async fn process_attached(
             };
             match result {
                 Ok(()) => {
-                    state.wake.wake();
+                    shared.notify_session(&state.name);
                     AttachedAction::Continue
                 }
                 Err(error) => {
@@ -1119,6 +1312,16 @@ async fn process_attached(
                     "invalid terminal dimensions".to_string(),
                 );
             }
+            let size = ViewerSize {
+                cols: resize.cols,
+                rows: resize.rows,
+                cell_metrics: resize.cell_metrics,
+                viewport: resize.viewport,
+            };
+            state.size = size;
+            if !shared.update_viewer_size(&state.name, state.viewer_id, size) {
+                return AttachedAction::Continue;
+            }
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 manager
@@ -1126,16 +1329,16 @@ async fn process_attached(
                     .ok_or_else(|| SessionError::NotFound(state.name.clone()))
                     .and_then(|session| {
                         session.resize_client_metrics(
-                            resize.cols,
-                            resize.rows,
-                            resize.cell_metrics,
-                            resize.viewport,
+                            size.cols,
+                            size.rows,
+                            size.cell_metrics,
+                            size.viewport,
                         )
                     })
             };
             match result {
                 Ok(()) => {
-                    state.wake.wake();
+                    shared.notify_session(&state.name);
                     AttachedAction::Continue
                 }
                 Err(error) => {
@@ -1204,7 +1407,7 @@ async fn process_attached(
             };
             match result {
                 Ok(()) => {
-                    state.wake.wake();
+                    shared.notify_session(&state.name);
                     AttachedAction::Continue
                 }
                 Err(error) => {
@@ -1228,7 +1431,7 @@ async fn process_attached(
             };
             match result {
                 Ok(()) => {
-                    state.wake.wake();
+                    shared.notify_session(&state.name);
                     AttachedAction::Continue
                 }
                 Err(error) => {
@@ -1253,7 +1456,7 @@ async fn process_attached(
             match result {
                 Ok(changed) => {
                     if changed {
-                        state.wake.wake();
+                        shared.notify_session(&state.name);
                     }
                     AttachedAction::Continue
                 }
@@ -1284,7 +1487,7 @@ async fn process_attached(
             };
             match result {
                 Ok(()) => {
-                    state.wake.wake();
+                    shared.notify_session(&state.name);
                     AttachedAction::Continue
                 }
                 Err(error) => {
@@ -1385,7 +1588,7 @@ async fn process_attached(
                     .await,
                 Ok(true)
             ) {
-                state.wake.wake();
+                shared.notify_session(&state.name);
                 AttachedAction::Continue
             } else {
                 AttachedAction::Close
@@ -1406,11 +1609,7 @@ async fn handle_command(state: &ClientState, shared: &Shared, command: Command) 
     let name = state.name.clone();
     match command {
         Command::Detach => {
-            shared.unregister_attached(&name, &state.wake);
-            let mut manager = shared.sessions.manager().lock().await;
-            if manager.session(&name).is_some() {
-                let _ = manager.detach(&name);
-            }
+            remove_viewer(&name, state.viewer_id, shared).await;
             AttachedAction::Close
         }
         Command::NewTab => {
@@ -1673,7 +1872,7 @@ async fn handle_command_line(
         return AttachedAction::Continue;
     }
     if let Some((old, new)) = &reply.renamed_session {
-        let _ = shared.rename_attached(old, new).await;
+        shared.rename_attached(old, new).await;
         state.name = new.clone();
     }
     {
@@ -1691,27 +1890,15 @@ async fn handle_command_line(
         }])
         .await;
     if let Some(ended) = reply.ended_session {
-        shared.unregister_attached(&ended, &state.wake);
-        shared.unregister_attached(&state.name, &state.wake);
-        state
-            .wake
-            .terminate(Message::Error(Error::new(
-                error_code::SESSION_ENDED,
-                "session ended",
-            )))
-            .await;
+        shared.disconnect_session(&ended).await;
+        remove_viewer(&state.name, state.viewer_id, shared).await;
         return AttachedAction::Close;
     }
     if reply.detach {
-        shared.unregister_attached(&state.name, &state.wake);
-        let mut manager = shared.sessions.manager().lock().await;
-        if manager.session(&state.name).is_some() {
-            let _ = manager.detach(&state.name);
-        }
+        remove_viewer(&state.name, state.viewer_id, shared).await;
         return AttachedAction::Close;
     }
     shared.notify_session(&state.name);
-    state.wake.wake();
     AttachedAction::Continue
 }
 
@@ -1722,14 +1909,7 @@ async fn finish_close(
 ) -> AttachedAction {
     match result {
         Ok(CloseOutcome::SessionEnded) => {
-            shared.unregister_attached(&state.name, &state.wake);
-            state
-                .wake
-                .terminate(Message::Error(Error::new(
-                    error_code::SESSION_ENDED,
-                    "session ended",
-                )))
-                .await;
+            shared.disconnect_session(&state.name).await;
             AttachedAction::Close
         }
         Ok(_) => {
@@ -1815,7 +1995,7 @@ async fn handle_control(
                 }
                 let mut notify_name = target.clone();
                 if let Some((old, new)) = &outcome.renamed_session {
-                    let _ = shared.rename_attached(old, new).await;
+                    shared.rename_attached(old, new).await;
                     notify_name = Some(new.clone());
                 }
                 if let Some(name) = &outcome.ended_session {
@@ -2012,6 +2192,66 @@ mod tests {
         }
         let full = recv_until(stream, |m| matches!(m, Message::Full(_))).await;
         assert!(matches!(full, Message::Full(_)));
+    }
+
+    struct ViewerClient {
+        writer: tokio::io::WriteHalf<Stream>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    impl ViewerClient {
+        async fn connect(
+            endpoint: &Path,
+            session: &str,
+            cols: u16,
+            rows: u16,
+            kitty_graphics: bool,
+        ) -> Self {
+            let mut stream = connect(endpoint).await;
+            attach(&mut stream, session, cols, rows, kitty_graphics).await;
+            let (mut read_half, write_half) = tokio::io::split(stream);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(async move {
+                while let Ok(Some(message)) = read_client_message(&mut read_half).await {
+                    if tx.send(message).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self {
+                writer: write_half,
+                rx,
+                _task: task,
+            }
+        }
+
+        async fn send(&mut self, message: Message) {
+            write_client_message(&mut self.writer, &message)
+                .await
+                .expect("send frame");
+        }
+
+        async fn recv(&mut self) -> Option<Message> {
+            tokio::time::timeout(Duration::from_secs(15), self.rx.recv())
+                .await
+                .expect("recv timeout")
+        }
+
+        async fn recv_until<F: Fn(&Message) -> bool>(&mut self, predicate: F) -> Message {
+            loop {
+                let message = self.recv().await.expect("connection closed");
+                if predicate(&message) {
+                    return message;
+                }
+            }
+        }
+    }
+
+    impl Drop for ViewerClient {
+        fn drop(&mut self) {
+            self._task.abort();
+        }
     }
 
     async fn open_control(endpoint: &Path) -> Stream {
@@ -2427,12 +2667,25 @@ mod tests {
         drop(first);
         wait_session_attached(&endpoint, "default", false).await;
 
-        let mut busy = connect(&endpoint).await;
-        attach(&mut busy, "default", 60, 12, false).await;
+        // A second viewer attaches alongside the first and both stay attached (R1).
+        let mut first = connect(&endpoint).await;
+        attach(&mut first, "default", 60, 12, false).await;
         let mut second = connect(&endpoint).await;
-        attach(&mut second, "default", 60, 12, false).await;
+        attach(&mut second, "default", 80, 20, false).await;
+        send(&mut first, Message::Command(Command::Detach)).await;
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("default")
+                .unwrap()
+                .is_attached()
+        );
         drop(second);
-        drop(busy);
         wait_session_attached(&endpoint, "default", false).await;
 
         // Detach leaves the session running; reattach resumes its output unchanged (R3).
@@ -2480,6 +2733,208 @@ mod tests {
             .expect("server task");
         #[cfg(unix)]
         assert!(!endpoint.exists(), "daemon removes its socket");
+    }
+
+    async fn wait_grid_size(shared: &Shared, name: &str, cols: u16, rows: u16) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let size = {
+                let manager = shared.sessions.manager().lock().await;
+                manager.session(name).map(|session| session.grid_size())
+            };
+            if size == Some((cols, rows)) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for grid {:?} on '{name}', got {size:?}",
+                (cols, rows)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn server_viewer_registry_latest_activity_and_owner_fallback() {
+        let endpoint = unique_endpoint("viewer-sizing");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+
+        let mut a = ViewerClient::connect(&endpoint, "multi", 80, 24, false).await;
+        let mut b = ViewerClient::connect(&endpoint, "multi", 100, 30, false).await;
+        wait_grid_size(&shared, "multi", 100, 30).await;
+
+        // The active viewer's resize applies immediately (R6).
+        b.send(Message::Resize(sodium_proto::Resize {
+            cols: 120,
+            rows: 40,
+            cell_metrics: CellMetrics::default(),
+            viewport: ViewportMetrics::default(),
+        }))
+        .await;
+        wait_grid_size(&shared, "multi", 120, 40).await;
+
+        // An inactive viewer's resize only updates its stored size (R5).
+        a.send(Message::Resize(sodium_proto::Resize {
+            cols: 90,
+            rows: 20,
+            cell_metrics: CellMetrics::default(),
+            viewport: ViewportMetrics::default(),
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("multi")
+                .unwrap()
+                .grid_size(),
+            (120, 40)
+        );
+
+        // Activity makes A active and applies A's stored size (R5, R6).
+        a.send(Message::Input { bytes: Vec::new() }).await;
+        wait_grid_size(&shared, "multi", 90, 20).await;
+
+        let c = ViewerClient::connect(&endpoint, "multi", 70, 18, false).await;
+        wait_grid_size(&shared, "multi", 70, 18).await;
+
+        // A non-active viewer leaving leaves the size untouched (R8).
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("multi")
+                .unwrap()
+                .grid_size(),
+            (70, 18)
+        );
+
+        // The active viewer leaving hands size to the most recently active remaining viewer (R7).
+        drop(c);
+        wait_grid_size(&shared, "multi", 120, 40).await;
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "multi".to_string(),
+            },
+        )
+        .await;
+        drop(b);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_viewer_rename_reload_and_tabs_position_reach_all() {
+        let dir = std::env::temp_dir().join(format!(
+            "sodium-viewer-reload-{}-{}",
+            std::process::id(),
+            next_id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, reload_config_text("Z", 3)).expect("write config");
+        let initial = Config::load_from(&config_path).expect("initial config");
+        let endpoint = unique_endpoint("viewer-reload");
+        let loader_path = config_path.clone();
+        let (handle, shared) =
+            start_server_with_reload(&endpoint, initial, move || Config::load_from(&loader_path))
+                .await;
+
+        let mut a = ViewerClient::connect(&endpoint, "alpha", 40, 8, false).await;
+        let mut b = ViewerClient::connect(&endpoint, "alpha", 50, 10, false).await;
+
+        // Rename reaches every viewer and keeps both attached (R11).
+        a.send(Message::CommandLine {
+            line: "rename-session beta".to_string(),
+        })
+        .await;
+        match a
+            .recv_until(|m| matches!(m, Message::SessionRenamed { .. }))
+            .await
+        {
+            Message::SessionRenamed { name } => assert_eq!(name, "beta"),
+            other => panic!("expected SessionRenamed, got {other:?}"),
+        }
+        match b
+            .recv_until(|m| matches!(m, Message::SessionRenamed { .. }))
+            .await
+        {
+            Message::SessionRenamed { name } => assert_eq!(name, "beta"),
+            other => panic!("expected SessionRenamed, got {other:?}"),
+        }
+        assert!(
+            shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("beta")
+                .unwrap()
+                .is_attached()
+        );
+
+        // Config reload reaches every viewer (R12).
+        std::fs::write(&config_path, reload_config_text("Y", 2)).expect("write config");
+        a.send(Message::CommandLine {
+            line: "reload-config".to_string(),
+        })
+        .await;
+        a.recv_until(|m| matches!(m, Message::ReloadConfig)).await;
+        b.recv_until(|m| matches!(m, Message::ReloadConfig)).await;
+
+        // Tabs position is session-global and wakes every viewer (R19).
+        b.send(Message::TabsPosition {
+            position: tabs_position::BOTTOM,
+        })
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let position = shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("beta")
+                .unwrap()
+                .tabs_position();
+            if position == TabsPosition::Bottom {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "tabs position not applied");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        a.recv_until(|m| matches!(m, Message::Cells(_) | Message::Full(_)))
+            .await;
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "beta".to_string(),
+            },
+        )
+        .await;
+        drop(a);
+        drop(b);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
