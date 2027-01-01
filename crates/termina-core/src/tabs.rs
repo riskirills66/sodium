@@ -75,7 +75,7 @@ impl Tab {
         cell_h_px: u16,
     ) -> Result<(Axis, Rect), LayoutError> {
         let mut preview = self.layout.clone();
-        preview.split_focused(self.focused, new_pane, area)
+        preview.split_focused_with_cell_size(self.focused, new_pane, area, cell_w_px, cell_h_px)
     }
 
     /// Split the focused pane and focus the new pane (R66).

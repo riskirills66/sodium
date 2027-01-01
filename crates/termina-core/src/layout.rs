@@ -352,6 +352,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layout_split_uses_visual_cell_aspect_not_cell_counts() {
+        let mut layout = Layout::leaf(1);
+        let area = Rect::new(0, 0, 156, 36);
+        let (axis, new_rect) = layout
+            .split_focused_with_cell_size(1, 2, area, 10, 22)
+            .expect("first split");
+        assert_eq!(axis, Axis::LeftRight);
+        assert_eq!(new_rect, Rect::new(78, 0, 78, 36));
+
+        // 78x36 cells is 780x792 pixels: visually taller than wide, so split below.
+        let (axis, new_rect) = layout
+            .split_focused_with_cell_size(2, 3, area, 10, 22)
+            .expect("second split");
+        assert_eq!(axis, Axis::TopBottom);
+        assert_eq!(new_rect, Rect::new(78, 18, 78, 18));
+    }
+
+    #[test]
     fn layout_splits_landscape_to_the_right() {
         let mut layout = Layout::leaf(1);
         let area = Rect::new(0, 1, 21, 10);
