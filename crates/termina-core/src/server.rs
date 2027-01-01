@@ -1425,7 +1425,13 @@ mod tests {
     }
 
     fn default_config() -> Config {
-        Config::default()
+        let mut config = Config::default();
+        // Server tests need a fast, deterministic shell; shell resolution has its own tests.
+        #[cfg(windows)]
+        {
+            config.shell = Some("cmd.exe".to_string());
+        }
+        config
     }
 
     async fn start_server(
