@@ -51,6 +51,13 @@ struct Rect {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
 struct Msg {
     hwnd: Hwnd,
     message: u32,
@@ -143,6 +150,10 @@ const VK_F1: i32 = 0x70;
 const VK_F12: i32 = 0x7B;
 const VK_C: i32 = 0x43;
 const VK_V: i32 = 0x56;
+const VK_OEM_PLUS: i32 = 0xBB;
+const VK_OEM_MINUS: i32 = 0xBD;
+const VK_ADD: i32 = 0x6B;
+const VK_SUBTRACT: i32 = 0x6D;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
@@ -162,6 +173,9 @@ const FF_MODERN: u32 = 0x30;
 const CLEARTYPE_QUALITY: u32 = 5;
 const WINDOWS_MONOSPACE_FAMILIES: [&str; 4] =
     ["Cascadia Mono", "Consolas", "Lucida Console", "Courier New"];
+const ZOOM_STEP: f64 = 1.0;
+const MIN_FONT_SIZE: f64 = 4.0;
+const MAX_FONT_SIZE: f64 = 72.0;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -313,7 +327,7 @@ impl WindowState {
         updates_rx: Receiver<ModelUpdate>,
     ) -> Self {
         let theme = Theme::from_config(&config);
-        let (cw, ch) = theme.cell_size_px();
+        let (cw, ch) = measure_cell_px(&theme).unwrap_or_else(|| theme.cell_size_px());
         Self {
             grid: Grid::default(),
             graphics: GraphicsState::default(),
@@ -429,7 +443,8 @@ impl WindowState {
         }
         let cols = ((rect.right - rect.left).max(1) / self.cell_w.max(1)).max(1) as u16;
         let rows = ((rect.bottom - rect.top).max(1) / self.cell_h.max(1)).max(1) as u16;
-        let (cw, ch) = self.theme.cell_size_px();
+        let cw = self.cell_w.clamp(1, i32::from(u16::MAX)) as u16;
+        let ch = self.cell_h.clamp(1, i32::from(u16::MAX)) as u16;
         self.send(Message::Resize(Resize {
             cols,
             rows,
@@ -472,17 +487,8 @@ impl WindowState {
             // SAFETY: font and hdc are valid GDI handles; first is a single UTF-16 unit.
             unsafe {
                 let previous = SelectObject(hdc, font);
-                let mut actual = [0u16; 64];
-                let face_len = GetTextFaceW(hdc, actual.len() as i32, actual.as_mut_ptr());
-                let matched_face = face_len > 0 && {
-                    let end = actual
-                        .iter()
-                        .position(|&unit| unit == 0)
-                        .unwrap_or(actual.len());
-                    String::from_utf16_lossy(&actual[..end]).eq_ignore_ascii_case(family)
-                };
                 let mut glyph = 0u16;
-                let result = if matched_face {
+                let result = if face_matches(hdc, family) {
                     GetGlyphIndicesW(hdc, &first, 1, &mut glyph, GGI_MARK_NONEXISTING_GLYPH)
                 } else {
                     u32::MAX
@@ -497,6 +503,18 @@ impl WindowState {
             .fonts
             .entry(families[0].clone())
             .or_insert(std::ptr::null_mut())
+    }
+
+    fn clear_fonts(&mut self) {
+        for font in self.fonts.values().copied() {
+            if !font.is_null() {
+                // SAFETY: every cached font handle came from CreateFontW and is not selected.
+                unsafe {
+                    DeleteObject(font);
+                }
+            }
+        }
+        self.fonts.clear();
     }
 
     fn upload_paths(&mut self, paths: Vec<PathBuf>) {
@@ -538,6 +556,117 @@ thread_local! {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn create_named_font(family: &str, font_height: i32) -> Hfont {
+    let face = wide(family);
+    // SAFETY: face is a NUL-terminated wide string valid for the call.
+    unsafe {
+        CreateFontW(
+            font_height,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            CLEARTYPE_QUALITY,
+            FIXED_PITCH | FF_MODERN,
+            face.as_ptr(),
+        )
+    }
+}
+
+fn face_matches(hdc: Hdc, family: &str) -> bool {
+    let mut actual = [0u16; 64];
+    // SAFETY: actual is a valid buffer for 64 UTF-16 units.
+    let face_len = unsafe { GetTextFaceW(hdc, actual.len() as i32, actual.as_mut_ptr()) };
+    if face_len <= 0 {
+        return false;
+    }
+    let end = actual
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(actual.len());
+    String::from_utf16_lossy(&actual[..end]).eq_ignore_ascii_case(family)
+}
+
+fn measure_cell_px(theme: &Theme) -> Option<(u16, u16)> {
+    let families = effective_font_families(theme);
+    let font_height = -i32::from(theme.font_px());
+    // SAFETY: CreateCompatibleDC returns a memory DC or null.
+    let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+    if dc.is_null() {
+        return None;
+    }
+    let mut measured = None;
+    for family in &families {
+        let font = create_named_font(family, font_height);
+        if font.is_null() {
+            continue;
+        }
+        // SAFETY: dc and font are valid GDI handles; previous is restored before deletion.
+        unsafe {
+            let previous = SelectObject(dc, font);
+            if face_matches(dc, family) {
+                let sample = b'M' as u16;
+                let mut size = Size::default();
+                if GetTextExtentPoint32W(dc, &sample, 1, &mut size) != 0
+                    && size.cx > 0
+                    && size.cy > 0
+                {
+                    measured = Some((
+                        size.cx.clamp(1, i32::from(u16::MAX)) as u16,
+                        size.cy.clamp(1, i32::from(u16::MAX)) as u16,
+                    ));
+                }
+            }
+            SelectObject(dc, previous);
+            DeleteObject(font);
+        }
+        if measured.is_some() {
+            break;
+        }
+    }
+    // SAFETY: dc is owned by this function.
+    unsafe {
+        DeleteDC(dc);
+    }
+    measured
+}
+
+fn zoomed_font_size(current: f64, delta: f64) -> f64 {
+    (current + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
+fn zoom_font(hwnd: Hwnd, delta: f64) {
+    let changed = WINDOW_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return false;
+        };
+        let next = zoomed_font_size(state.theme.font.size, delta);
+        if (next - state.theme.font.size).abs() <= f64::EPSILON {
+            return false;
+        }
+        state.theme.font.size = next;
+        let (cw, ch) = measure_cell_px(&state.theme).unwrap_or_else(|| state.theme.cell_size_px());
+        state.cell_w = i32::from(cw).max(1);
+        state.cell_h = i32::from(ch).max(1);
+        state.clear_fonts();
+        true
+    });
+    if changed {
+        resize_and_send(hwnd);
+        // SAFETY: hwnd is a valid window while handling input.
+        unsafe {
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+    }
 }
 
 fn detach_exclusive_console() {
@@ -654,7 +783,7 @@ fn run_window_loop(
     updates_rx: Receiver<ModelUpdate>,
 ) -> Result<(), GuiError> {
     let state = WindowState::new(config, keymap, remote_ssh, writer_tx, updates_rx);
-    let (cw, ch) = state.theme.cell_size_px();
+    let (cw, ch) = (state.cell_w, state.cell_h);
     WINDOW_STATE.with(|cell| *cell.borrow_mut() = Some(state));
 
     let class_name = wide("TerminaNativeWindow");
@@ -968,6 +1097,14 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     }
     if ctrl && !alt && vk == VK_V {
         paste_clipboard(hwnd);
+        return true;
+    }
+    if ctrl && !alt && (vk == VK_OEM_PLUS || vk == VK_ADD) {
+        zoom_font(hwnd, ZOOM_STEP);
+        return true;
+    }
+    if ctrl && !alt && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+        zoom_font(hwnd, -ZOOM_STEP);
         return true;
     }
     let Some(key) = vk_to_key(vk) else {
@@ -1354,6 +1491,14 @@ mod tests {
                 .iter()
                 .all(|family| !family.eq_ignore_ascii_case("monospace"))
         );
+    }
+
+    #[test]
+    fn measured_cell_height_fits_the_default_font() {
+        let theme = Theme::from_config(&Config::default());
+        let (width, height) = measure_cell_px(&theme).expect("GDI font measurement");
+        assert!(width > 0);
+        assert!(height >= theme.font_px());
     }
 
     #[test]

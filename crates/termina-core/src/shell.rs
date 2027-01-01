@@ -158,15 +158,15 @@ where
             is_executable(&fallback).then_some(fallback)
         }
         ShellPlatform::Windows => {
-            if let Some(comspec) = lookup.comspec
-                && let Some(path) = resolve_candidate(comspec, lookup, is_executable)
-            {
-                return Some(path);
-            }
             for name in ["pwsh.exe", "powershell.exe", "cmd.exe"] {
                 if let Some(path) = search_path(name, lookup, is_executable) {
                     return Some(path);
                 }
+            }
+            if let Some(comspec) = lookup.comspec
+                && let Some(path) = resolve_candidate(comspec, lookup, is_executable)
+            {
+                return Some(path);
             }
             let root = lookup.system_root?;
             let fallback =
@@ -372,15 +372,22 @@ mod tests {
         let mut env = lookup(ShellPlatform::Windows);
         env.path = Some("C:\\Windows\\System32;C:\\Program Files\\PowerShell\\7");
         env.pathext = Some(".COM;.EXE;.BAT;.CMD");
+        env.comspec = Some("C:\\Windows\\System32\\cmd.exe");
 
-        let is_exec = exists_set(&["C:/Program Files/PowerShell/7/pwsh.exe"]);
+        let is_exec = exists_set(&[
+            "C:/Program Files/PowerShell/7/pwsh.exe",
+            "C:/Windows/System32/cmd.exe",
+        ]);
         let resolved = resolve_with(None, &env, &is_exec).expect("pwsh");
         assert_eq!(
             resolved.path,
             PathBuf::from("C:\\Program Files\\PowerShell\\7\\pwsh.exe")
         );
 
-        let is_exec = exists_set(&["C:/Windows/System32/powershell.exe"]);
+        let is_exec = exists_set(&[
+            "C:/Windows/System32/powershell.exe",
+            "C:/Windows/System32/cmd.exe",
+        ]);
         let resolved = resolve_with(None, &env, &is_exec).expect("powershell");
         assert_eq!(
             resolved.path,
@@ -395,6 +402,7 @@ mod tests {
         );
 
         let mut with_comspec = env;
+        with_comspec.path = None;
         with_comspec.comspec = Some("C:\\Windows\\System32\\cmd.exe");
         let is_exec = exists_set(&["C:/Windows/System32/cmd.exe"]);
         let resolved = resolve_with(None, &with_comspec, &is_exec).expect("comspec");

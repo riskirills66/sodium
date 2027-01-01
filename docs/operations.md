@@ -134,7 +134,7 @@ Windows). If it resolves, it is used. If absent or unresolvable, fallback order:
 |OS|Fallback order|
 |---|---|
 |Unix|`$SHELL` if executable, then `sh`, `bash`, `zsh`, `fish` on `PATH`, then `/bin/sh` if executable.|
-|Windows|`%COMSPEC%`, then `pwsh.exe`, `powershell.exe`, `cmd.exe` on `PATH` (PATHEXT), then `%SystemRoot%\System32\cmd.exe`.|
+|Windows|`pwsh.exe`, `powershell.exe`, then `cmd.exe` on `PATH` (PATHEXT), then `%COMSPEC%`, then `%SystemRoot%\System32\cmd.exe`.|
 
 A configured shell that falls back logs `warning: configured shell '<value>' not found; using
 '<path>'` on daemon stderr and new terminals start normally. If no candidate exists, terminal
@@ -312,7 +312,10 @@ single attached client receives view frames; control connections receive results
   with only the standard title bar is drawn with Win32 GDI from the daemon's composed cell frames;
   `chrome.enabled = false` removes title bar, border and controls. When the process owns its
   console exclusively (for example launched from Explorer), the GUI hides and detaches that
-  console before showing the window; launched from an existing terminal, the terminal stays. The
+  console before showing the window; launched from an existing terminal, the terminal stays.
+  Cell width and line height are measured from the selected font's GDI metrics so glyphs and
+  descenders are not clipped. `ctrl++` zooms in and `ctrl+-` zooms out temporarily (1 pt steps,
+  4..=72 pt, client-process lifetime only; `config.toml` is not rewritten). The
   renderer uses configured
   font family/size and fallback glyphs, configured foreground/background/palette/cursor colours,
   and window-level alpha for `background.opacity`. RGBA Kitty images are composited at

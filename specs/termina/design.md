@@ -141,7 +141,7 @@ resolves, it is used (R36). Otherwise fallback order (R37, R38):
 | OS | Order |
 |---|---|
 | Unix | `$SHELL` if executable, then `sh`, `bash`, `zsh`, `fish` on `PATH`, then `/bin/sh` if executable |
-| Windows | `%COMSPEC%`, then `pwsh.exe`, `powershell.exe`, `cmd.exe` on `PATH` (PATHEXT), then `%SystemRoot%\System32\cmd.exe` |
+| Windows | `pwsh.exe`, `powershell.exe`, then `cmd.exe` on `PATH` (PATHEXT), then `%COMSPEC%`, then `%SystemRoot%\System32\cmd.exe` |
 
 The fallback is logged on daemon stderr; new terminals start without failing (R38). If no candidate
 exists, tab/session creation returns `no usable shell found`, injects no bytes, and leaves the
@@ -468,8 +468,10 @@ window/compositor level (layered-window alpha on Win32, GTK widget opacity, NSWi
 with 0.0 fully transparent and 1.0 opaque (R17, R33). The v0.1 Windows renderer draws the composed
 cell grid with Win32 GDI (`TextOutW`/`StretchDIBits`) from daemon frames because libghostty-vt
 exposes render-state snapshots, not a GPU renderer C API; the terminal engine remains pinned
-libghostty (R78). It uses the configured font family/size and fallback glyphs (R31),
-foreground/background/palette/
+libghostty (R78). Cell width and line height come from GDI metrics of the selected fixed-pitch
+font so glyphs are not clipped; `ctrl++`/`ctrl+-` temporarily change the client's font size
+(not persisted to config) and resend `Resize` with the new cell metrics. It uses the configured
+font family/size and fallback glyphs (R31), foreground/background/palette/
 cursor colours (R32), and composites RGBA images at `GraphicsPlace` coordinates including
 scrollback, clipped to each pane rect, hiding placements outside the viewport (R18, R66, R68).
 Native drag selection spans visible terminal cells inside one pane (not tab bar or dividers) and
@@ -648,7 +650,7 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | keymap | client-side shared state machine; per-action direct chord or `leader <key>`; default leader `ctrl+b` | daemon-side keymap; global-only style | local config works on remote attach; both styles allowed per action; simple default |
 | keymap safety | direct chords require ctrl/alt or F-key; leader second key is a plain key; unbound leader chords discarded; no `super` or punctuation chords | bare-letter single-stroke; `super`/punctuation chords; forward unknown leader chords | never steal plain typing; keep the parser small for TUI parity (R41–R46) |
 | keymap conflicts | reject duplicates and direct chord equal to leader | last binding wins | deterministic config errors (R30) |
-| default shell | `$SHELL`/`%COMSPEC%` then platform order | `execvp("sh")` only | respects user env, works on Windows/Linux/macOS |
+| default shell | `$SHELL` on Unix; `pwsh`, `powershell`, `cmd` on Windows; then platform fallbacks | `execvp("sh")` only | respects user env, prefers PowerShell on Windows, works on Linux/macOS |
 | missing configured shell | fallback order, no failure | fail startup | user asked for fallback to any available shell (R38); only zero shells is an error (R39) |
 | config strictness | unknown keys/types/ranges/bindings fail startup | ignore unknown keys | silent typos are harder to debug than an error (R30) |
 | config scope | client owns appearance/keys/tab edge; daemon owns shell/upload dir | all-config-on-remote or all-config-on-client | each process applies values it can enforce; local keys/appearance work over SSH |
