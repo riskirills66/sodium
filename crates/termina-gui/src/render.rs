@@ -352,23 +352,36 @@ pub fn clip_placement(
     };
     let allowed = panes
         .iter()
-        .filter(|pane| pane.contains(raw.x, raw.y))
-        .max_by_key(|pane| u32::from(pane.width) * u32::from(pane.height))
-        .copied()
-        .unwrap_or(grid);
-    let clip = raw.intersect(pane)?.intersect(grid)?;
-    let image_w = image_px.0.max(1);
-    let image_h = image_px.1.max(1);
-    let left = u32::from(clip.x) - u32::from(raw.x);
-    let top = u32::from(clip.y) - u32::from(raw.y);
-    let crop_x = scale_dimension(image_w, left, place.cols);
-    let crop_y = scale_dimension(image_h, top, place.rows);
-    let crop_w = scale_dimension(image_w, u32::from(clip.width), place.cols)
-        .max(1)
-        .min(image_w.saturating_sub(crop_x).max(1));
-    let crop_h = scale_dimension(image_h, u32::from(clip.height), place.rows)
-        .max(1)
-        .min(image_h.saturating_sub(crop_y).max(1));
+        .filter_map(|pane| {
+            let rect = pane_px(*pane);
+            raw.intersect(rect)
+                .map(|intersection| (intersection.area(), rect))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, rect)| rect)
+        .unwrap_or_else(|| pane_px(grid));
+    let content_px = pane_px(grid);
+    let clip = raw.intersect(allowed)?.intersect(content_px)?;
+    let source_w = if place.source_width > 0 {
+        place.source_width
+    } else {
+        image_px.0.max(1)
+    };
+    let source_h = if place.source_height > 0 {
+        place.source_height
+    } else {
+        image_px.1.max(1)
+    };
+    let crop_x = place.source_x
+        + u32::try_from((clip.x - raw.x) * i64::from(source_w) / raw.width).unwrap_or(0);
+    let crop_y = place.source_y
+        + u32::try_from((clip.y - raw.y) * i64::from(source_h) / raw.height).unwrap_or(0);
+    let crop_w = u32::try_from(clip.width * i64::from(source_w) / raw.width)
+        .unwrap_or(source_w)
+        .max(1);
+    let crop_h = u32::try_from(clip.height * i64::from(source_h) / raw.height)
+        .unwrap_or(source_h)
+        .max(1);
     Some(ClippedImage {
         image_id: place.image_id,
         placement_id: place.placement_id,
@@ -698,11 +711,14 @@ mod tests {
             z: 2,
             layer: GraphicsLayer::AboveText,
         };
-        let clipped = clip_placement(&place, &panes, content, (400, 100)).expect("clipped");
-        assert_eq!(clipped.col, 2);
-        assert_eq!(clipped.cols, 1);
-        assert_eq!(clipped.source.width, 100);
-        assert_eq!(clipped.off_x_px, 4);
+        let clipped =
+            clip_placement(&place, &panes, content, (400, 100), 100, 100).expect("clipped");
+        assert_eq!(clipped.x_px, 200);
+        assert_eq!(clipped.y_px, 100);
+        assert_eq!(clipped.width_px, 100);
+        assert_eq!(clipped.height_px, 100);
+        assert_eq!(clipped.source.x, 0);
+        assert_eq!(clipped.source.width, 200);
 
         let mut graphics = GraphicsState::default();
         graphics.apply_image(&GraphicsImage {
@@ -723,7 +739,18 @@ mod tests {
             placement_id: None,
             remove_image: false,
         });
-        assert!(graphics.visible_placements(&panes, content).is_empty());
+        assert!(
+            graphics
+                .visible_placements(&panes, content, 100, 100)
+                .is_empty()
+        );
+        assert!(graphics.images.contains_key(&5));
+        graphics.apply_remove(&GraphicsRemove {
+            image_id: 5,
+            placement_id: Some(6),
+            remove_image: true,
+        });
+        assert!(!graphics.images.contains_key(&5));
     }
 
     #[test]

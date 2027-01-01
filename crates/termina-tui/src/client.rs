@@ -718,18 +718,13 @@ impl SessionView {
                 }
                 match remove.placement_id {
                     Some(placement_id) => {
-                        self.placements.remove(&(remove.image_id, placement_id));
-                        Ok(true)
+                        self.placements.retain(|place| {
+                            place.image_id != remove.image_id || place.placement_id != placement_id
+                        });
                     }
                     None => {
                         self.placements
-                            .retain(|(image_id, _), _| *image_id != remove.image_id);
-                        self.images.remove(&remove.image_id);
-                        self.pending_images.remove(&remove.image_id);
-                        if self.uploaded.remove(&remove.image_id) {
-                            self.removed_images.push(remove.image_id);
-                        }
-                        Ok(true)
+                            .retain(|place| place.image_id != remove.image_id);
                     }
                 }
                 if remove.remove_image {

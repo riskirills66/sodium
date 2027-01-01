@@ -1385,6 +1385,31 @@ mod tests {
     }
 
     #[test]
+    fn observes_kitty_virtual_placeholders_without_rendering_placeholder_glyphs() {
+        let mut terminal = Terminal::new(10, 5).expect("terminal");
+        terminal.resize(10, 5, 10, 10).expect("resize");
+        terminal.feed(b"\x1b_Ga=T,t=d,f=24,i=1,p=1,s=1,v=2,U=1,c=2,r=1,q=2;////////\x1b\\");
+        terminal.feed("\x1b[2;4H\x1b[38;5;1;58;5;1m\u{10EEEE}\u{10EEEE}".as_bytes());
+        let snapshot = terminal.snapshot().expect("snapshot");
+        assert_eq!(snapshot.images.len(), 1);
+        assert_eq!(snapshot.placements.len(), 1);
+        let placement = &snapshot.placements[0];
+        assert_eq!(placement.kind, PlacementKind::Virtual);
+        assert_eq!(placement.image_id, 1);
+        assert_eq!(placement.placement_id, 1);
+        assert_eq!(placement.viewport_col, 3);
+        assert_eq!(placement.viewport_row, 1);
+        assert_eq!(placement.grid_cols, 2);
+        assert_eq!(placement.grid_rows, 1);
+        assert!(placement.pixel_width > 0);
+        assert!(placement.pixel_height > 0);
+        assert!(placement.source_width > 0);
+        assert!(placement.source_height > 0);
+        assert_eq!(snapshot.cell(1, 3).expect("cell").text, "");
+        assert_eq!(snapshot.cell(1, 4).expect("cell").text, "");
+    }
+
+    #[test]
     fn observes_kitty_image_and_placement() {
         let mut terminal = Terminal::new(20, 5).expect("terminal");
         terminal.resize(20, 5, 8, 16).expect("resize");

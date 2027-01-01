@@ -286,10 +286,18 @@ pub fn clip_placement(
     let crop_y = place.source_y + scale_dimension(height_px, top, place.rows);
     let crop_w = scale_dimension(width_px, u32::from(clip.width), place.cols)
         .max(1)
-        .min(width_px.saturating_sub(crop_x).max(1));
+        .min(
+            width_px
+                .saturating_sub(scale_dimension(width_px, left, place.cols))
+                .max(1),
+        );
     let crop_h = scale_dimension(height_px, u32::from(clip.height), place.rows)
         .max(1)
-        .min(height_px.saturating_sub(crop_y).max(1));
+        .min(
+            height_px
+                .saturating_sub(scale_dimension(height_px, top, place.rows))
+                .max(1),
+        );
     Some(ClippedPlacement {
         image_id: place.image_id,
         placement_id: place.placement_id,
