@@ -147,18 +147,26 @@ pub async fn start_local_daemon(endpoint: &Path) -> Result<transport::Stream, Cl
     } else {
         Stdio::null()
     };
-    let mut child = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(daemon_stderr)
-        .kill_on_drop(false)
-        .spawn()
-        .map_err(|error| {
-            CliError::target(format!(
-                "daemon did not start: cannot run '{}': {error}",
-                program.display()
-            ))
-        })?;
+        .kill_on_drop(false);
+    #[cfg(windows)]
+    {
+        // Keep the daemon independent of the launcher's console and Ctrl+C group so closing the
+        // GUI or its terminal never terminates the session owner (R1, R3, R77).
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        CliError::target(format!(
+            "daemon did not start: cannot run '{}': {error}",
+            program.display()
+        ))
+    })?;
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
     let mut exited: Option<String> = None;
     loop {

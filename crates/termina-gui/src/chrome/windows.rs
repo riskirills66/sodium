@@ -156,6 +156,12 @@ const MB_ICONERROR: u32 = 0x0000_0010;
 const TIMER_ID: usize = 1;
 const TIMER_INTERVAL_MS: u32 = 16;
 const LWA_ALPHA: u32 = 0x0000_0002;
+const SW_HIDE: i32 = 0;
+const FIXED_PITCH: u32 = 0x01;
+const FF_MODERN: u32 = 0x30;
+const CLEARTYPE_QUALITY: u32 = 5;
+const WINDOWS_MONOSPACE_FAMILIES: [&str; 4] =
+    ["Cascadia Mono", "Consolas", "Lucida Console", "Courier New"];
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -164,6 +170,8 @@ unsafe extern "system" {
     fn GlobalLock(handle: Hglobal) -> *mut c_void;
     fn GlobalUnlock(handle: Hglobal) -> i32;
     fn GlobalSize(handle: Hglobal) -> usize;
+    fn FreeConsole() -> i32;
+    fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
 }
 
 #[link(name = "user32")]
@@ -198,6 +206,7 @@ unsafe extern "system" {
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut c_void;
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    fn GetConsoleWindow() -> Hwnd;
     fn GetKeyState(vk: i32) -> i16;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> i32;
@@ -241,6 +250,7 @@ unsafe extern "system" {
         glyphs: *mut u16,
         flags: u32,
     ) -> u32;
+    fn GetTextFaceW(hdc: Hdc, count: i32, face: *mut u16) -> i32;
     fn FillRect(hdc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
     fn StretchDIBits(
         hdc: Hdc,
@@ -429,7 +439,7 @@ impl WindowState {
     }
 
     fn font_for(&mut self, hdc: Hdc, text: &str) -> Hfont {
-        let families = self.theme.font_families();
+        let families = effective_font_families(&self.theme);
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let first = utf16.first().copied().unwrap_or(b' ' as u16);
         let font_height = -i32::from(self.theme.font_px());
@@ -450,8 +460,8 @@ impl WindowState {
                         1,
                         0,
                         0,
-                        0,
-                        0,
+                        CLEARTYPE_QUALITY,
+                        FIXED_PITCH | FF_MODERN,
                         face.as_ptr(),
                     )
                 }
@@ -462,9 +472,21 @@ impl WindowState {
             // SAFETY: font and hdc are valid GDI handles; first is a single UTF-16 unit.
             unsafe {
                 let previous = SelectObject(hdc, font);
+                let mut actual = [0u16; 64];
+                let face_len = GetTextFaceW(hdc, actual.len() as i32, actual.as_mut_ptr());
+                let matched_face = face_len > 0 && {
+                    let end = actual
+                        .iter()
+                        .position(|&unit| unit == 0)
+                        .unwrap_or(actual.len());
+                    String::from_utf16_lossy(&actual[..end]).eq_ignore_ascii_case(family)
+                };
                 let mut glyph = 0u16;
-                let result =
-                    GetGlyphIndicesW(hdc, &first, 1, &mut glyph, GGI_MARK_NONEXISTING_GLYPH);
+                let result = if matched_face {
+                    GetGlyphIndicesW(hdc, &first, 1, &mut glyph, GGI_MARK_NONEXISTING_GLYPH)
+                } else {
+                    u32::MAX
+                };
                 SelectObject(hdc, previous);
                 if result != u32::MAX && glyph != 0xFFFF {
                     return font;
@@ -516,6 +538,50 @@ thread_local! {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn detach_exclusive_console() {
+    let mut processes = [0u32; 2];
+    // SAFETY: processes is a valid buffer for up to two process ids.
+    let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
+    if count != 1 {
+        return;
+    }
+    // SAFETY: this process owns the console exclusively; hide and release it so the GUI runs on
+    // its own instead of leaving a console window attached.
+    unsafe {
+        let console = GetConsoleWindow();
+        if !console.is_null() {
+            let _ = ShowWindow(console, SW_HIDE);
+        }
+        let _ = FreeConsole();
+    }
+}
+
+fn effective_font_families(theme: &Theme) -> Vec<String> {
+    let mut families = Vec::new();
+    for family in theme.font_families() {
+        if family.eq_ignore_ascii_case("monospace") {
+            for candidate in WINDOWS_MONOSPACE_FAMILIES {
+                push_family(&mut families, candidate);
+            }
+        } else {
+            push_family(&mut families, &family);
+        }
+    }
+    for candidate in WINDOWS_MONOSPACE_FAMILIES {
+        push_family(&mut families, candidate);
+    }
+    families
+}
+
+fn push_family(families: &mut Vec<String>, family: &str) {
+    if !families
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(family))
+    {
+        families.push(family.to_string());
+    }
 }
 
 fn rgb_ref(color: termina_core::config::Rgb) -> u32 {
@@ -645,6 +711,7 @@ fn run_window_loop(
             "native window init failed".to_string(),
         ));
     }
+    detach_exclusive_console();
     unsafe {
         if ex_style & chrome::WS_EX_LAYERED != 0 {
             let _ = SetLayeredWindowAttributes(hwnd, 0, layered_alpha(opacity), LWA_ALPHA);
@@ -1268,5 +1335,36 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState) {
             FillRect(hdc, &rect, brush);
             DeleteObject(brush);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termina_core::config::Config;
+
+    #[test]
+    fn monospace_alias_expands_to_windows_monospace_fonts() {
+        let theme = Theme::from_config(&Config::default());
+        let families = effective_font_families(&theme);
+        assert_eq!(families[0], "Cascadia Mono");
+        assert!(families.iter().any(|family| family == "Consolas"));
+        assert!(
+            families
+                .iter()
+                .all(|family| !family.eq_ignore_ascii_case("monospace"))
+        );
+    }
+
+    #[test]
+    fn configured_family_keeps_priority_and_defaults_backstop() {
+        let mut config = Config::default();
+        config.font.family = "JetBrains Mono".to_string();
+        config.font.fallback = vec!["Consolas".to_string()];
+        let theme = Theme::from_config(&config);
+        let families = effective_font_families(&theme);
+        assert_eq!(families[0], "JetBrains Mono");
+        assert_eq!(families[1], "Consolas");
+        assert_eq!(families.last().map(String::as_str), Some("Courier New"));
     }
 }

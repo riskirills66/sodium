@@ -63,7 +63,9 @@ Versioning is `0.1.0` across the workspace crates for v0.1. Version lives in eac
 `termina` auto-starts `terminad` when no local listener can be connected (attach and headless
 control both do this). The auto-starter runs the sibling `terminad` binary next to `termina`,
 waits up to 5 seconds retrying the connection, and prints `daemon did not start: <detail>` on
-failure. A missing config file is not an error: all defaults apply.
+failure. A missing config file is not an error: all defaults apply. On Windows the daemon is
+started without a console window and in its own process group, so closing a client window or its
+terminal does not stop the daemon or its sessions.
 
 Local endpoint:
 
@@ -107,7 +109,7 @@ authoritative).
 |Key|Type|Default|Validation / behaviour|
 |---|---|---|---|
 |`chrome.enabled`|bool|`true`|`false` hides the native title bar, border and window controls.|
-|`font.family`|string|`"monospace"`|non-empty; native renderer font family.|
+|`font.family`|string|`"monospace"`|non-empty; native renderer font family. On Windows the generic `monospace` alias resolves to an installed fixed-pitch family (Cascadia Mono, Consolas, Lucida Console, Courier New); an explicit family is tried first.|
 |`font.size`|float|`13.0`|finite, `> 0.0`; points.|
 |`font.fallback`|array of strings|`[]`|each non-empty; platform fallback used after this list.|
 |`colors.palette`|array of 16 strings|built-in ANSI palette|exactly 16 `#rrggbb` (case-insensitive). Built-in: `#000000`, `#cd3131`, `#0dbc79`, `#e5e510`, `#2472c8`, `#bc3fbc`, `#11a8cd`, `#e5e5e5`, `#666666`, `#f14c4c`, `#23d18b`, `#f5f543`, `#3b8eea`, `#d670d6`, `#29b8db`, `#ffffff`.|
@@ -306,9 +308,12 @@ single attached client receives view frames; control connections receive results
   are offset by their pane origin and clipped to the pane rect with Kitty source-crop parameters
   so one pane's image never covers a divider or another pane. TUI uses the host terminal's font,
   theme and cursor/selection appearance; cells are drawn with SGR/truecolor.
-- **Native (v0.1 Windows):** handshake completes before the window opens. A minimal Win32 window
+ - **Native (v0.1 Windows):** handshake completes before the window opens. A minimal Win32 window
   with only the standard title bar is drawn with Win32 GDI from the daemon's composed cell frames;
-  `chrome.enabled = false` removes title bar, border and controls. The renderer uses configured
+  `chrome.enabled = false` removes title bar, border and controls. When the process owns its
+  console exclusively (for example launched from Explorer), the GUI hides and detaches that
+  console before showing the window; launched from an existing terminal, the terminal stays. The
+  renderer uses configured
   font family/size and fallback glyphs, configured foreground/background/palette/cursor colours,
   and window-level alpha for `background.opacity`. RGBA Kitty images are composited at
   `GraphicsPlace` cells through scrollback, clipped to each pane rect, and placements outside the
