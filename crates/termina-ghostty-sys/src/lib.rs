@@ -192,6 +192,41 @@ impl Snapshot {
 
 struct ResponseSink {
     bytes: Mutex<Vec<u8>>,
+    size: Mutex<SizeReport>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SizeReport {
+    rows: u16,
+    columns: u16,
+    cell_width: u32,
+    cell_height: u32,
+}
+
+unsafe extern "C" fn size_report_callback(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    out_size: *mut ffi::GhosttySizeReportSize,
+) -> bool {
+    if userdata.is_null() || out_size.is_null() {
+        return false;
+    }
+    let sink = unsafe { &*(userdata as *const ResponseSink) };
+    let Ok(size) = sink.size.lock() else {
+        return false;
+    };
+    if size.rows == 0 || size.columns == 0 || size.cell_width == 0 || size.cell_height == 0 {
+        return false;
+    }
+    unsafe {
+        *out_size = ffi::GhosttySizeReportSize {
+            rows: size.rows,
+            columns: size.columns,
+            cell_width: size.cell_width,
+            cell_height: size.cell_height,
+        };
+    }
+    true
 }
 
 unsafe extern "C" fn write_pty_callback(
@@ -238,6 +273,12 @@ impl Terminal {
         }
         let sink = Box::into_raw(Box::new(ResponseSink {
             bytes: Mutex::new(Vec::new()),
+            size: Mutex::new(SizeReport {
+                rows,
+                columns: cols,
+                cell_width: 0,
+                cell_height: 0,
+            }),
         }));
         let terminal = Self {
             handle,
@@ -249,6 +290,10 @@ impl Terminal {
         terminal.set_option(
             ffi::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
             write_pty_callback as *const () as *const c_void,
+        )?;
+        terminal.set_option(
+            ffi::GHOSTTY_TERMINAL_OPT_SIZE,
+            size_report_callback as *const () as *const c_void,
         )?;
         let limit = KITTY_IMAGE_STORAGE_LIMIT;
         terminal.set_option(
@@ -310,6 +355,12 @@ impl Terminal {
     ) -> Result<(), InitError> {
         if cols == 0 || rows == 0 {
             return Err(InitError::new("terminal dimensions must be non-zero"));
+        }
+        if let Ok(mut size) = unsafe { &*self.sink }.size.lock() {
+            size.rows = rows;
+            size.columns = cols;
+            size.cell_width = u32::from(cell_w_px);
+            size.cell_height = u32::from(cell_h_px);
         }
         let result = unsafe {
             ffi::ghostty_terminal_resize(
@@ -1382,6 +1433,18 @@ mod tests {
         terminal.scroll_to_bottom();
         let bottom = terminal.snapshot().expect("bottom snapshot");
         assert_eq!(bottom.scrollbar_offset, snapshot.scrollbar_offset);
+    }
+
+    #[test]
+    fn reports_cell_size_for_xtwinops_queries() {
+        let mut terminal = Terminal::new(10, 5).expect("terminal");
+        terminal.resize(10, 5, 10, 22).expect("resize");
+        terminal.feed(b"\x1b[16t");
+        assert_eq!(terminal.take_responses(), b"\x1b[6;22;10t");
+        terminal.feed(b"\x1b[14t");
+        assert_eq!(terminal.take_responses(), b"\x1b[4;110;100t");
+        terminal.feed(b"\x1b[18t");
+        assert_eq!(terminal.take_responses(), b"\x1b[8;5;10t");
     }
 
     #[test]

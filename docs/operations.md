@@ -301,6 +301,9 @@ single attached client receives view frames; control connections receive results
   placements; its PNG decode callback (`GHOSTTY_SYS_OPT_DECODE_PNG`, implemented with `png`)
   converts PNG payloads to RGBA8. The daemon stores decoded RGBA images/placements (capped above)
   and sends `GraphicsImage`/`GraphicsPlace`/`GraphicsRemove` on the wire.
+- The terminal answers XTWINOPS / mode 2048 size queries (`CSI 14/16/18/19 t`) from the current
+  grid and cell pixel size reported by the attached client, so apps such as Yazi size their image
+  previews consistently with the host cell geometry.
 - **TUI:** on startup it sends one Kitty graphics query and waits up to 100 ms for a valid
   response. Without a response it emits no Kitty graphics sequences and keeps text rendering
   correct. With support it transmits images via Kitty `a=t` chunks and places them with `a=p` at

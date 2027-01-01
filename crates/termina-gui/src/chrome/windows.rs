@@ -2200,11 +2200,18 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
         let dest_y = image.y_px;
         let dest_w = image.width_px as i32;
         let dest_h = image.height_px as i32;
+        let src_x = (image.source.x as usize).min(width.saturating_sub(1));
+        let src_y_top = (image.source.y as usize).min(height.saturating_sub(1));
+        let src_w = (image.source.width as usize).max(1).min(width - src_x);
+        let src_h = (image.source.height as usize)
+            .max(1)
+            .min(height - src_y_top);
+        let src_y = height - src_y_top - src_h;
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                 width: width as i32,
-                height: -(height as i32),
+                height: height as i32,
                 planes: 1,
                 bit_count: 32,
                 compression: 0,
@@ -2224,10 +2231,10 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
                 dest_y,
                 dest_w,
                 dest_h,
-                image.source.x as i32,
-                image.source.y as i32,
-                image.source.width as i32,
-                image.source.height as i32,
+                src_x as i32,
+                src_y as i32,
+                src_w as i32,
+                src_h as i32,
                 stored.bgra.as_ptr().cast(),
                 &info,
                 DIB_RGB_COLORS,

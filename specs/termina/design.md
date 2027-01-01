@@ -486,7 +486,9 @@ Kitty unicode-placeholder virtual placements are supported: the daemon maps each
 run from libghostty with its source crop and pixel size, the renderer suppresses the placeholder
 glyph cells, draws every row placement of the same image/placement id, clips in composed-grid
 pixels before source-cropping, and sorts placements by layer then z (so Yazi and other
-Unicode-placeholder apps preview images inline).
+Unicode-placeholder apps preview images inline). The libghostty terminal answers XTWINOPS size
+queries from the current grid and client cell metrics; the Win32 renderer stores image pixels
+bottom-up in BGRA so GDI `StretchDIBits` source-row crops stay correct.
 Native drag selection spans visible terminal cells inside one pane (not tab bar or dividers) and
 highlights them with `colors.selection` (R40); `ctrl+shift+c` and `ctrl+insert` copy the selected
 text to the system clipboard via the platform clipboard (R64, R89). Clicking any pane sends

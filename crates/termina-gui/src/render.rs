@@ -465,9 +465,21 @@ impl GraphicsState {
             return false;
         }
         if let Some(done) = self.pending.remove(&image.id) {
+            let width = done.width_px as usize;
+            let height = done.height_px as usize;
+            let row_bytes = width.saturating_mul(4);
             let mut bgra = done.rgba;
             for pixel in bgra.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
+            }
+            // StretchDIBits source cropping is reliable only for bottom-up DIBs.
+            if row_bytes > 0 && height > 1 && bgra.len() >= row_bytes.saturating_mul(height) {
+                for y in 0..height / 2 {
+                    let bottom = (height - 1 - y) * row_bytes;
+                    let (upper, lower) = bgra.split_at_mut(bottom);
+                    upper[y * row_bytes..(y + 1) * row_bytes]
+                        .swap_with_slice(&mut lower[..row_bytes]);
+                }
             }
             self.images.insert(
                 image.id,
@@ -803,5 +815,26 @@ mod tests {
         });
         assert!(graphics.placements.is_empty());
         assert!(graphics.images.contains_key(&9));
+    }
+
+    #[test]
+    fn image_pixels_are_stored_bottom_up_as_bgra() {
+        let mut graphics = GraphicsState::default();
+        assert!(graphics.apply_image(&GraphicsImage {
+            id: 12,
+            width_px: 2,
+            height_px: 2,
+            total_len: 16,
+            offset: 0,
+            // top row red, bottom row blue in RGBA
+            bytes: vec![
+                255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+            ],
+            done: true,
+        }));
+        let stored = graphics.images.get(&12).expect("image");
+        // Bottom-up DIB: bottom row first, BGRA byte order.
+        assert_eq!(&stored.bgra[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&stored.bgra[8..12], &[0, 0, 255, 255]);
     }
 }
