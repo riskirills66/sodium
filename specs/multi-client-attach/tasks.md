@@ -131,3 +131,47 @@
   and the `AGENTS.md` product-stance sentence about the one-attached-client slot (headless control
   still not a viewer). Amend `specs/sodium/requirements.md` R12 and its non-goal row to the new
   behaviour and update `specs/sodium/design.md` client-slot paragraphs to multiple viewers and v10.
+
+## Execution log — 2027-01-01
+
+| Lane | Tasks | Branch commits | Merged on master |
+|---|---|---|---|
+| B (TUI) | T2.1 | `78d56cc` | `c3377d2` |
+| A (core) | T1.1 → T1.2 → T1.3 → T1.4 → T1.5, review fix | `1a16142`, `0a5c71c`, `61cf548`, `c3ba11e`, `c27946c`, `7881d24` | `80ed20b`, `b7de74a`, `28c01a9`, `f09a242`, `2064a0f`, `8cfb160` |
+| C (docs) | T3.1 | `ba5ce63` | `78a6a89` (applied as a partial commit; see below) |
+| Dispatcher | base spec + timeout hardening | — | `d54c9e1`, and the commit carrying this log |
+
+- Base commit: `d5cc1b2` (the spec commit). Merge order used: B -> A -> C, as printed by
+  `spec-check.py`; no conflicts.
+- `spec-check.py specs/multi-client-attach` → `ok`.
+- `bash scripts/check_gate.sh` (Git Bash on Windows) after the last code edit: `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings` and all `cargo test` targets pass; the loop-test step
+  still fails only on `scripts/memory/mem.test.ts` ("delete needs an unambiguous selector and
+  removes the file": `mem: no memory matches 2026`), identical to the base commit and unrelated to
+  this spec. Not fixed here.
+- Dispatcher review fixes folded into lane A before merge (`8cfb160`): scroll base at the live
+  bottom uses `scrollback_rows` (the first scroll-up no longer jumped to the top of scrollback;
+  regression added), `apply_viewer_size` compares cell metrics/viewport too (metric-only resize of
+  the active viewer applies), and Kitty image sends track id -> generation per viewer so a same-id
+  image redefinition is resent to already-attached viewers as before.
+- One transient failure of `server_resize_scroll_and_commands` (scroll frame timeout under full
+  parallel suite load) was hardened from 5 s to 15 s (matching the old capture-wait budget);
+  repeated full `cargo test -p sodium-core --lib` runs pass.
+- Scope decisions: T1.1 touched `server.rs` (compile fix after `SessionError::Busy` removal) and
+  T1.3 touched `session.rs` (sequenced removal log) outside their listed `Files:`; both are
+  directly required and kept. T1.5 included formatting-only edits to `graphics.rs`/`session.rs`
+  from `cargo fmt` over earlier task edits.
+- Docs lane was forbidden from `specs/` by the dispatcher override, so the base-spec amendment
+  (`specs/sodium/requirements.md` R12/R49/R51/non-goal, `specs/sodium/design.md` viewer list,
+  sizing, scroll, graphics, `tabs.position`, protocol v10) was committed by the dispatcher as
+  `d54c9e1`.
+- The main checkout had unrelated uncommitted edits from an earlier finished session when this run
+  started (`crates/sodium-core/src/pty.rs`, a `TERM/COLORTERM/NO_COLOR` hunk in
+  `docs/operations.md`, the same hunk in `specs/sodium/design.md`, two untracked `memory/` files).
+  They were left untouched: the docs lane patch was applied and committed with the unrelated
+  `docs/operations.md` hunk deselected, and the base-spec commit selected only this run's lines.
+- Version stays `0.1.0`: all prior user-visible feature commits on the pre-release v0.1 kept
+  `0.1.0`; no version bump in this run.
+- Not verified here: real two-window GUI visual smoke (unit tests cover clipping; `paint_state`
+  fills the client rect and `drawable_cells` clips), and live TUI/Kitty rendering beyond the
+  `sodium-tui` unit tests.

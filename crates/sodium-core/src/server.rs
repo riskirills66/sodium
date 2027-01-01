@@ -4560,7 +4560,7 @@ mod tests {
             "per-viewer scroll must leave the shared terminal at the bottom"
         );
         let frame = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             recv_until(&mut stream, |m| {
                 matches!(m, Message::Cells(_) | Message::Full(_))
             }),
