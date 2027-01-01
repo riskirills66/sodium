@@ -20,7 +20,7 @@
   <rect width="1200" height="300" rx="24" fill="url(#bg)"/>
   <rect width="1200" height="300" rx="24" fill="url(#dots)"/>
   <rect x="1" y="1" width="1198" height="298" rx="23" fill="none" stroke="#403d52" stroke-width="2"/>
-  <rect x="34" y="226" width="560" height="3" rx="1.5" fill="url(#glow)"/>
+  <rect x="34" y="212" width="560" height="3" rx="1.5" fill="url(#glow)"/>
 
   <!-- mark -->
   <g transform="translate(58 66)" filter="url(#shadow)">
@@ -32,7 +32,7 @@
   <!-- wordmark -->
   <text x="274" y="146" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="92" font-weight="800" letter-spacing="-4" fill="#e0def4">sodium</text>
   <text x="278" y="192" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="21" letter-spacing="4" fill="#ebbcba">FLAT · FAST · FOCUSED</text>
-  <text x="278" y="236" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="22" fill="#908caa">A flat, fast terminal multiplexer with BSP panes and a native Windows client.</text>
+  <text x="278" y="244" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="22" fill="#908caa"><tspan x="278" dy="0">A flat, fast terminal multiplexer with</tspan><tspan x="278" dy="28">BSP panes and a native Windows client.</tspan></text>
 
   <!-- terminal mock -->
   <g transform="translate(804 46)" filter="url(#shadow)">
@@ -46,7 +46,7 @@
     <rect x="230" y="10" width="90" height="24" rx="12" fill="#1f1d2e" stroke="#6e6a86" stroke-width="1"/>
     <text x="244" y="27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#908caa">2:nvim</text>
     <text x="20" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#9ccfd8">~ / sodium</text>
-    <text x="20" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#ebbcba">❯</text>
+    <text x="20" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#ebbcba">&gt;</text>
     <text x="42" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#e0def4">cargo run</text>
     <rect x="150" y="94" width="9" height="16" fill="#c4a7e7"/>
     <text x="20" y="138" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#6e6a86">──────────────────────────────</text>
