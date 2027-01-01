@@ -1148,6 +1148,10 @@ fn vk_to_key(vk: i32) -> Option<KeyCode> {
     })
 }
 
+fn plain_key_bypasses_keymap(printable: bool, ctrl: bool, alt: bool, leader_pending: bool) -> bool {
+    printable && !ctrl && !alt && !leader_pending
+}
+
 fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     let ctrl = key_down(VK_CONTROL);
     let alt = key_down(VK_MENU);
@@ -1600,6 +1604,14 @@ mod tests {
                 .iter()
                 .all(|family| !family.eq_ignore_ascii_case("monospace"))
         );
+    }
+
+    #[test]
+    fn leader_pending_plain_key_stays_with_keymap() {
+        assert!(!plain_key_bypasses_keymap(true, false, false, true));
+        assert!(plain_key_bypasses_keymap(true, false, false, false));
+        assert!(!plain_key_bypasses_keymap(true, true, false, false));
+        assert!(!plain_key_bypasses_keymap(false, false, false, false));
     }
 
     #[test]
