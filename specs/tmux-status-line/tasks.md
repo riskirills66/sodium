@@ -17,6 +17,13 @@
 - Verify: `cargo test -p sodium-core layout_compositor_` → pass
 - Notes: `status.tabs` custom segments no separator, active window overflow; legacy fallback unchanged.
 
+### T1.3 — Click tab labels in the status row
+- Requirement: R5
+- Files: `crates/sodium-core/src/compositor.rs`, `crates/sodium-core/src/session.rs`, `crates/sodium-core/src/server.rs`, `crates/sodium-gui/src/chrome/windows.rs`
+- Depends on: T1.2
+- Verify: `cargo test -p sodium-core layout_status_bar_hit_tests_custom_and_legacy_tabs click_grid_at_selects_tab_from_status_row` → pass
+- Notes: `status_bar_tab_at` mirrors custom/legacy overflow layout; native GUI left-click on the status row sends `FocusPane`, daemon selects the tab under the column; active tab/status text/separators/blanks are no-ops.
+
 ## Lane B — user mapping and docs
 > Files: `docs/operations.md`, `docs/design-notes.md`, `specs/sodium/design.md`, `specs/sodium/requirements.md`, `examples/config.toml`, `README.md`
 
@@ -35,6 +42,11 @@
 - T1.2 done: compositor writes styled left/right cells and custom `status.tabs` segments without an
   implicit separator while keeping the active-tab overflow window and legacy `N:title` fallback;
   session refreshes status with all tab titles; compositor test added.
+- T1.3 done: 2027-01-01 mouse clicks on visible tab labels select that tab in the native GUI
+  (custom and legacy overflow layouts share `visible_tab_window`; `status_bar_tab_at` hit-tests
+  columns; `Session::click_grid_at` routes status-row `FocusPane` clicks to `select_tab` and pane
+  clicks unchanged; active tab/status text/separators/blanks no-op); compositor/session tests and
+  spec docs updated.
 - T2.1 done: docs/operations.md, docs/design-notes.md, specs/sodium/design.md and
   specs/sodium/requirements.md updated; user config maps tmux window-status-format,
   window-status-current-format and status-right into styled sodium `[tabs]`/`[status]` templates.

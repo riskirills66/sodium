@@ -612,7 +612,9 @@ single attached client receives view frames; control connections receive results
   tab bar or dividers) and highlights them with `colors.selection`. `ctrl+shift+c` and
   `ctrl+insert` copy the selected text to the system clipboard. Typing any non-copy key or
   pasting dismisses the selection immediately; copy shortcuts keep it. Clicking any pane focuses
-  it (`FocusPane`), moving keyboard routing there.
+  it (`FocusPane`), moving keyboard routing there. Left-clicking a visible tab label in the
+  status row selects that tab; clicking the active tab, left/right status text, separators or
+  blanks does nothing.
 - **Mouse wheel and reporting:** when the focused terminal application has enabled mouse
   reporting, the native client forwards left/right/middle buttons, drag motion, modifiers and
   wheel events as `Mouse`; the daemon encodes them with libghostty's mouse encoder in the

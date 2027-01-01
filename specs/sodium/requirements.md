@@ -550,6 +550,8 @@ semantics and remove it on abort, failure or after the final file is in place.
 
 WHEN the user clicks a pane in the native client
 THE SYSTEM SHALL focus that pane and route subsequent keyboard and terminal input to it.
+WHEN the user left-clicks a visible tab label in the native client's status row
+THE SYSTEM SHALL select that tab.
 
 ### R86 — Native mouse input
 

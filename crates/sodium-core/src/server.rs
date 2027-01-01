@@ -1242,7 +1242,7 @@ async fn process_attached(
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => session.focus_pane_at(row, col),
+                    Some(session) => session.click_grid_at(row, col),
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,

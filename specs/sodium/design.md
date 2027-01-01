@@ -421,7 +421,7 @@ Client → server:
 | `Scroll` | `delta_lines: i32` (positive = older); applies to the focused pane; any `Input`/`Key` resets that pane to bottom | R18, R67, R86 |
 | `Paste` | `text: String`; server writes it keymap-bypassed and wraps in bracketed paste only when the focused terminal enabled mode 2004 | R44, R87, R89 |
 | `PastePaths` | `paths: Vec<String>`; server quotes each path for the focused pane's resolved shell family, separates with spaces and wraps once when bracketed paste is enabled | R87, R88 |
-| `FocusPane` | `row: u16`, `col: u16` in composed-grid cells; server focuses the pane containing that cell | R85 |
+| `FocusPane` | `row: u16`, `col: u16` in composed-grid cells; server selects the tab label when the cell is on the status row, otherwise focuses the pane containing that cell | R85 |
 | `Mouse` | `action: Press \| Release \| Motion`, `button: Option<Left \| Right \| Middle \| WheelUp \| WheelDown>`, `mods: u8`, `row`, `col` in composed cells; server maps to the focused pane and encodes with libghostty's mouse encoder | R86 |
 | `UploadStart` | `id: u32`, `name: String`, `sha256: [u8; 32]`, `len: u64` | R21, R23 |
 | `UploadChunk` | `id: u32`, `bytes: Vec<u8>` (≤ 64 KiB) | R21 |
@@ -552,7 +552,9 @@ highlights them with `colors.selection` (R40); selection changes wake the GUI me
 highlight repaints immediately without waiting for terminal output. Typing a non-copy key or
 pasting dismisses the selection before the input is sent; copy shortcuts keep it. `ctrl+shift+c` and `ctrl+insert` copy the selected
 text to the system clipboard via the platform clipboard (R64, R89). Clicking any pane sends
-`FocusPane` so focus and keyboard routing move to that pane (R85). When the focused terminal
+`FocusPane` so focus and keyboard routing move to that pane (R85); left-clicking a visible tab
+label in the status row sends the same message and the daemon selects that tab (R85). When the
+focused terminal
 enables mouse reporting, the client forwards left/right/middle buttons, drag motion, modifiers and
 wheel events (`Mouse`) and the daemon encodes them with libghostty's mouse encoder in the
 terminal's active format; otherwise native drag selection and wheel scrollback remain, and

@@ -1,7 +1,8 @@
 # tmux status line — design
 
-Requirement map: R1/R3 in `status.rs`; R2/R1 layout in `compositor.rs`; config schema in
-`config.rs`; R4 user mapping in `config.toml` and docs.
+Requirement map: R1/R3 in `status.rs`; R2/R1 layout in `compositor.rs`; R5 tab hit testing in
+`compositor.rs`/`session.rs` and native GUI click forwarding; config schema in `config.rs`;
+R4 user mapping in `config.toml` and docs.
 
 ## Placement
 
@@ -18,6 +19,10 @@ Requirement map: R1/R3 in `status.rs`; R2/R1 layout in `compositor.rs`; config s
   legacy `N:title` rendering when empty.
 - `crates/sodium-core/src/session.rs`: `refresh_status` calls `render_with_tabs` with all tab
   titles so status and custom tab segments refresh together (title/cwd/config changes).
+- `crates/sodium-core/src/compositor.rs`: `status_bar_tab_at` mirrors the tab layout/overflow
+  window to map a status-row column to a tab index; `Session::click_grid_at` selects that tab
+  when the click is on the status row and routes pane clicks unchanged. The native GUI sends
+  `FocusPane` for left-clicks on the status row (R5; existing protocol message, no version bump).
 
 ## Data and parser
 

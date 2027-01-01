@@ -2135,7 +2135,10 @@ fn begin_mouse_button(hwnd: Hwnd, button: MouseButton, x: i32, y: i32) -> bool {
             return false;
         }
         let (row, col) = state.grid_cell(x, y);
-        if state.panes().iter().any(|pane| pane.contains(col, row)) {
+        let status_click = state.tab_bar_row() == Some(row)
+            && state.prompt.is_none()
+            && button == MouseButton::Left;
+        if status_click || state.panes().iter().any(|pane| pane.contains(col, row)) {
             state.send(Message::FocusPane { row, col });
         }
         if state.mouse_targets_app(row, col) && !shift {

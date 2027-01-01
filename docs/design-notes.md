@@ -570,7 +570,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   (not tab bar or dividers), highlights them with `colors.selection`, and `ctrl+shift+c` or
   `ctrl+insert` copies the selected text to the system clipboard; typing a non-copy key or
   pasting dismisses the selection so stale blocks never stay painted over new terminal input.
-  TUI selection/copy stays with the host terminal.
+  Left-clicking a visible tab label in the status row selects that tab (matching the configured
+  tab formats and overflow window); clicking blank status areas, separators, left/right status
+  text, or the active tab does nothing. TUI selection/copy stays with the host terminal.
 - **Why** — completes the selection feature instead of leaving a highlight-only half-behavior;
   host terminals already implement their own selection.
 - **Trap** — leaving selection without copy, adding custom selection menus, letting a drag span
@@ -585,7 +587,8 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   mouse encoder in the terminal's active format. A `MouseTracking` message tells the client when
   the focused pane reports mouse input and where its pane rectangle is; otherwise wheel events
   scroll scrollback and drag selects text. Shift-drag always stays native selection. Clicking a
-  pane sends `FocusPane`.
+  pane sends `FocusPane`; left-clicking a visible status-row tab label sends the same message and
+  the daemon selects that tab.
 - **Why** — reuses libghostty's mode/format handling (X10, UTF-8, SGR, URXVT, SGR-pixels) instead
   of reimplementing it in the client, keeps selection reachable in mouse-aware apps, and keeps
   keyboard routing aligned with click focus.

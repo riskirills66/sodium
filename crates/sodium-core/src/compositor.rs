@@ -4,7 +4,7 @@ use sodium_proto as proto;
 
 use crate::config::{BorderLines, Rgb, TabsPosition};
 use crate::layout::{DividerOrientation, Layout, Rect, floating_rects, tab_geometry};
-use crate::status::{StatusLine, StyledChar, StyledText};
+use crate::status::{StatusLine, StyledChar};
 use crate::terminal::{Color as TermColor, CursorShape as TermCursorShape, Snapshot};
 
 pub const TAB_BAR_ROWS: u16 = 1;
@@ -530,6 +530,141 @@ pub fn tab_bar_cells(width: u16, tab_count: usize, active_index: usize) -> Vec<p
     status_bar_cells(width, tab_count, active_index, &[], &StatusLine::default())
 }
 
+/// Map a status-row column to the tab index whose visible label contains it.
+pub(crate) fn status_bar_tab_at(
+    width: u16,
+    tab_count: usize,
+    active_index: usize,
+    titles: &[String],
+    status: &StatusLine,
+    col: u16,
+) -> Option<usize> {
+    let width = width as usize;
+    let col = col as usize;
+    if width == 0 || tab_count == 0 || col >= width {
+        return None;
+    }
+    let (tabs_start, tabs_end) = status_tabs_range(width, status)?;
+    if col < tabs_start || col >= tabs_end {
+        return None;
+    }
+    let available = tabs_end - tabs_start;
+    if !status.tabs.is_empty() {
+        let labels = &status.tabs;
+        let active = active_index.min(labels.len() - 1);
+        let (start, end) =
+            visible_tab_window(labels.len(), active, available, 0, |i| labels[i].len());
+        let mut x = tabs_start;
+        for (index, label) in labels.iter().enumerate().take(end).skip(start) {
+            let len = label.len();
+            let item_end = x.saturating_add(len).min(tabs_end);
+            if col >= x && col < item_end {
+                return Some(index);
+            }
+            if x.saturating_add(len) >= tabs_end {
+                break;
+            }
+            x = x.saturating_add(len);
+        }
+        return None;
+    }
+    let active = active_index.min(tab_count - 1);
+    let labels = legacy_tab_labels(tab_count, titles);
+    let (start, end) = visible_tab_window(tab_count, active, available, 1, |i| {
+        labels[i].chars().count()
+    });
+    let mut x = tabs_start;
+    for (position, index) in (start..end).enumerate() {
+        if position > 0 {
+            if x >= tabs_end {
+                break;
+            }
+            x += 1;
+        }
+        let len = labels[index].chars().count();
+        let item_end = x.saturating_add(len).min(tabs_end);
+        if col >= x && col < item_end {
+            return Some(index);
+        }
+        if x.saturating_add(len) >= tabs_end {
+            break;
+        }
+        x = x.saturating_add(len);
+    }
+    None
+}
+
+fn status_tabs_range(width: usize, status: &StatusLine) -> Option<(usize, usize)> {
+    let left_visible = status.left.cells().len().min(width);
+    let right_len = status.right.cells().len().min(width);
+    let right_start = width.saturating_sub(right_len);
+    let tabs_start = if left_visible == 0 {
+        0
+    } else {
+        (left_visible + 1).min(width)
+    };
+    let tabs_end = if right_len == 0 {
+        width
+    } else {
+        right_start.saturating_sub(1)
+    };
+    (tabs_start < tabs_end).then_some((tabs_start, tabs_end))
+}
+
+fn visible_tab_window(
+    count: usize,
+    active: usize,
+    available: usize,
+    gap: usize,
+    length_at: impl Fn(usize) -> usize,
+) -> (usize, usize) {
+    if count == 0 {
+        return (0, 0);
+    }
+    let mut total = count.saturating_sub(1).saturating_mul(gap);
+    for index in 0..count {
+        total = total.saturating_add(length_at(index));
+    }
+    if total <= available {
+        return (0, count);
+    }
+    let active = active.min(count - 1);
+    let mut start = active;
+    let mut end = active + 1;
+    let mut used = length_at(active);
+    while start > 0 {
+        let add = length_at(start - 1).saturating_add(gap);
+        if used.saturating_add(add) > available {
+            break;
+        }
+        start -= 1;
+        used = used.saturating_add(add);
+    }
+    while end < count {
+        let add = length_at(end).saturating_add(gap);
+        if used.saturating_add(add) > available {
+            break;
+        }
+        end += 1;
+        used = used.saturating_add(add);
+    }
+    (start, end)
+}
+
+fn legacy_tab_labels(tab_count: usize, titles: &[String]) -> Vec<String> {
+    (0..tab_count)
+        .map(|index| {
+            let ordinal = index + 1;
+            let title = titles.get(index).map(|title| title.trim()).unwrap_or("");
+            if title.is_empty() {
+                ordinal.to_string()
+            } else {
+                format!("{ordinal}:{title}")
+            }
+        })
+        .collect()
+}
+
 fn styled_cell(cell: StyledChar) -> proto::Cell {
     proto::Cell {
         text: cell.ch.to_string(),
@@ -568,48 +703,15 @@ fn status_bar_cells(
     if tab_count == 0 {
         return cells;
     }
-    let tabs_start = if left_visible == 0 {
-        0
-    } else {
-        (left_visible + 1).min(width)
-    };
-    let tabs_end = if right.is_empty() {
-        width
-    } else {
-        right_start.saturating_sub(1)
-    };
-    if tabs_start >= tabs_end {
+    let Some((tabs_start, tabs_end)) = status_tabs_range(width, status) else {
         return cells;
-    }
+    };
     let available = tabs_end - tabs_start;
     if !status.tabs.is_empty() {
         let labels = &status.tabs;
-        let total: usize = labels.iter().map(StyledText::len).sum();
         let active = active_index.min(labels.len() - 1);
-        let (start, end) = if total <= available {
-            (0, labels.len())
-        } else {
-            let mut start = active;
-            let mut end = active + 1;
-            let mut used = labels[active].len();
-            while start > 0 {
-                let add = labels[start - 1].len();
-                if used + add > available {
-                    break;
-                }
-                start -= 1;
-                used += add;
-            }
-            while end < labels.len() {
-                let add = labels[end].len();
-                if used + add > available {
-                    break;
-                }
-                end += 1;
-                used += add;
-            }
-            (start, end)
-        };
+        let (start, end) =
+            visible_tab_window(labels.len(), active, available, 0, |i| labels[i].len());
         let mut x = tabs_start;
         'segments: for label in &labels[start..end] {
             for cell in label.cells() {
@@ -623,47 +725,10 @@ fn status_bar_cells(
         return cells;
     }
     let active = active_index.min(tab_count - 1);
-    let labels: Vec<String> = (0..tab_count)
-        .map(|index| {
-            let ordinal = index + 1;
-            let title = titles.get(index).map(|title| title.trim()).unwrap_or("");
-            if title.is_empty() {
-                ordinal.to_string()
-            } else {
-                format!("{ordinal}:{title}")
-            }
-        })
-        .collect();
-    let total: usize = labels
-        .iter()
-        .map(|label| label.chars().count())
-        .sum::<usize>()
-        + tab_count.saturating_sub(1);
-
-    let (start, end) = if total <= available {
-        (0, tab_count)
-    } else {
-        let mut start = active;
-        let mut end = active + 1;
-        let mut used = labels[active].chars().count();
-        while start > 0 {
-            let add = 1 + labels[start - 1].chars().count();
-            if used + add > available {
-                break;
-            }
-            start -= 1;
-            used += add;
-        }
-        while end < tab_count {
-            let add = 1 + labels[end].chars().count();
-            if used + add > available {
-                break;
-            }
-            end += 1;
-            used += add;
-        }
-        (start, end)
-    };
+    let labels = legacy_tab_labels(tab_count, titles);
+    let (start, end) = visible_tab_window(tab_count, active, available, 1, |i| {
+        labels[i].chars().count()
+    });
 
     let mut x = tabs_start;
     for (position, index) in (start..end).enumerate() {
@@ -700,6 +765,7 @@ mod tests {
     use super::*;
     use crate::config::TabsPosition;
     use crate::layout::{Layout, Rect};
+    use crate::status::StyledText;
     use crate::terminal::{Color, SnapshotCell, SnapshotCursor};
 
     fn blank_snapshot(cols: u16, rows: u16) -> Snapshot {
@@ -841,6 +907,32 @@ mod tests {
         assert_eq!(cells[0].attrs, 0);
         let empty = tab_bar_cells(5, 0, 0);
         assert!(empty.iter().all(|cell| cell.text == " "));
+    }
+
+    #[test]
+    fn layout_status_bar_hit_tests_custom_and_legacy_tabs() {
+        let status = StatusLine {
+            left: StyledText::plain("L "),
+            right: StyledText::plain(" R"),
+            tabs: vec![
+                StyledText::plain("A1 "),
+                StyledText::plain("B2 "),
+                StyledText::plain("C3 "),
+            ],
+        };
+        assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 2), None);
+        assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 3), Some(0));
+        assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 5), Some(0));
+        assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 6), Some(1));
+        assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 9), Some(2));
+        assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 12), None);
+        assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 18), None);
+        let legacy = StatusLine::default();
+        assert_eq!(status_bar_tab_at(5, 9, 4, &[], &legacy, 0), Some(2));
+        assert_eq!(status_bar_tab_at(5, 9, 4, &[], &legacy, 1), None);
+        assert_eq!(status_bar_tab_at(5, 9, 4, &[], &legacy, 2), Some(3));
+        assert_eq!(status_bar_tab_at(5, 9, 4, &[], &legacy, 4), Some(4));
+        assert_eq!(status_bar_tab_at(5, 9, 4, &[], &legacy, 5), None);
     }
 
     #[test]

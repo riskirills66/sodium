@@ -43,6 +43,12 @@ THE USER CONFIG SHALL map the tmux `window-status-format`, `window-status-curren
 `status-right` (with `whoami`, host, folder icon, truncated pane_current_path) to sodium `[tabs]`
 and `[status]` formats without executing shell commands from format strings.
 
+### R5 — Clickable tab labels
+
+WHEN the user left-clicks a visible tab label in the status row of the native client
+THE SYSTEM SHALL select that tab; clicks on the active tab, left/right status text, separators,
+or blanks SHALL do nothing.
+
 ## Non-goals
 
 | Not doing | Because |

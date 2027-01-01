@@ -722,6 +722,29 @@ impl Session {
         pane.write_input(&bytes).await
     }
 
+    /// Handle a composed-grid click: select the status-row tab under the cell, otherwise focus the pane containing it.
+    pub fn click_grid_at(&mut self, row: u16, col: u16) -> Result<bool, SessionError> {
+        if compositor::tab_bar_row(self.grid_rows, self.tabs_position) == Some(row) {
+            let titles = self.tab_titles();
+            let Some(index) = compositor::status_bar_tab_at(
+                self.grid_cols,
+                self.tabs.len(),
+                self.active_tab,
+                &titles,
+                &self.status_line,
+                col,
+            ) else {
+                return Ok(false);
+            };
+            if index == self.active_tab || index >= self.tabs.len() {
+                return Ok(false);
+            }
+            self.select_tab(index as u16 + 1)?;
+            return Ok(true);
+        }
+        self.focus_pane_at(row, col)
+    }
+
     /// Move focus to the pane containing a composed-grid cell. Returns whether focus changed.
     pub fn focus_pane_at(&mut self, row: u16, col: u16) -> Result<bool, SessionError> {
         let area = self.content_rect();
@@ -2966,6 +2989,50 @@ mod tests {
             .expect("compose");
         assert!(grid.row_text(0).starts_with('R'), "{:?}", grid.row_text(0));
         manager.close_session("cfg").expect("close");
+    }
+
+    #[tokio::test]
+    async fn click_grid_at_selects_tab_from_status_row() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("clicks", 20, 5).expect("attach");
+        let mut config = Config::default();
+        config.tabs.format = Some("I#{index} ".to_string());
+        config.tabs.current_format = Some("C#{index} ".to_string());
+        config.status.left = "L ".to_string();
+        config.status.right = " R".to_string();
+        let status = StatusEngine::from_config(&config).expect("status engine");
+        manager.apply_config(&config, status);
+        manager.new_tab("clicks").expect("tab 2");
+        manager.new_tab("clicks").expect("tab 3");
+        let session = manager.session_mut("clicks").unwrap();
+        assert_eq!(session.active_tab_index(), 2);
+        assert!(!session.click_grid_at(0, 2).expect("separator is not a tab"));
+        assert!(
+            !session
+                .click_grid_at(0, 19)
+                .expect("right status is not a tab")
+        );
+        assert!(session.click_grid_at(0, 4).expect("click tab 1"));
+        assert_eq!(session.active_tab_index(), 0);
+        assert!(
+            session
+                .compose()
+                .expect("compose")
+                .row_text(0)
+                .contains("C1")
+        );
+        assert!(!session.click_grid_at(0, 4).expect("active tab is a no-op"));
+        session
+            .set_tabs_position(TabsPosition::Bottom)
+            .expect("bottom");
+        assert!(
+            !session
+                .click_grid_at(0, 6)
+                .expect("content row is not a tab")
+        );
+        assert!(session.click_grid_at(4, 6).expect("click tab 2 at bottom"));
+        assert_eq!(session.active_tab_index(), 1);
+        manager.close_session("clicks").expect("close");
     }
 
     #[tokio::test]
