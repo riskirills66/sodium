@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_CELL_TEXT_LEN: usize = 16 * 1024;
 pub const MAX_UPLOAD_CHUNK_LEN: usize = 64 * 1024;
@@ -60,6 +60,34 @@ impl Mods {
     pub const fn union(self, other: Mods) -> Mods {
         Mods(self.0 | other.0)
     }
+}
+
+/// Mouse event action sent to a mouse-reporting terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+/// Mouse buttons understood by the native client and terminal encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    WheelUp,
+    WheelDown,
+}
+
+/// Active pane mouse-reporting state and pane rectangle in composed cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MouseTracking {
+    pub enabled: bool,
+    pub row: u16,
+    pub col: u16,
+    pub rows: u16,
+    pub cols: u16,
 }
 
 /// One key token from the reduced chord grammar plus the protocol keys.
@@ -359,14 +387,44 @@ pub struct ControlResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Hello(Hello),
-    Input { bytes: Vec<u8> },
-    Key { mods: Mods, key: KeyCode },
+    Input {
+        bytes: Vec<u8>,
+    },
+    Key {
+        mods: Mods,
+        key: KeyCode,
+    },
     Command(Command),
     Resize(Resize),
-    Scroll { delta_lines: i32 },
+    Scroll {
+        delta_lines: i32,
+    },
+    Paste {
+        text: String,
+    },
+    PastePaths {
+        paths: Vec<String>,
+    },
+    FocusPane {
+        row: u16,
+        col: u16,
+    },
+    Mouse {
+        action: MouseAction,
+        button: Option<MouseButton>,
+        mods: Mods,
+        row: u16,
+        col: u16,
+    },
+    MouseTracking(MouseTracking),
     UploadStart(UploadStart),
-    UploadChunk { id: u32, bytes: Vec<u8> },
-    UploadEnd { id: u32 },
+    UploadChunk {
+        id: u32,
+        bytes: Vec<u8>,
+    },
+    UploadEnd {
+        id: u32,
+    },
     HelloOk(HelloOk),
     Full(Full),
     Cells(Cells),
@@ -375,8 +433,12 @@ pub enum Message {
     GraphicsPlace(GraphicsPlace),
     GraphicsRemove(GraphicsRemove),
     UploadResult(UploadResult),
-    ControlHello { version: u16 },
-    ControlOk { version: u16 },
+    ControlHello {
+        version: u16,
+    },
+    ControlOk {
+        version: u16,
+    },
     ControlRequest(ControlRequest),
     ControlResult(ControlResult),
     Error(Error),
@@ -391,6 +453,11 @@ impl Message {
             Message::Command(_) => 4,
             Message::Resize(_) => 5,
             Message::Scroll { .. } => 6,
+            Message::Paste { .. } => 23,
+            Message::PastePaths { .. } => 24,
+            Message::FocusPane { .. } => 25,
+            Message::Mouse { .. } => 26,
+            Message::MouseTracking(_) => 27,
             Message::UploadStart(_) => 7,
             Message::UploadChunk { .. } => 8,
             Message::UploadEnd { .. } => 9,
@@ -462,6 +529,48 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
             writer.u16(resize.cell_h_px);
         }
         Message::Scroll { delta_lines } => writer.i32(*delta_lines),
+        Message::Paste { text } => writer.string(text),
+        Message::PastePaths { paths } => {
+            writer.u32(paths.len() as u32);
+            for path in paths {
+                writer.string(path);
+            }
+        }
+        Message::FocusPane { row, col } => {
+            writer.u16(*row);
+            writer.u16(*col);
+        }
+        Message::Mouse {
+            action,
+            button,
+            mods,
+            row,
+            col,
+        } => {
+            writer.u8(match action {
+                MouseAction::Press => 0,
+                MouseAction::Release => 1,
+                MouseAction::Motion => 2,
+            });
+            writer.u8(match button {
+                None => 0,
+                Some(MouseButton::Left) => 1,
+                Some(MouseButton::Right) => 2,
+                Some(MouseButton::Middle) => 3,
+                Some(MouseButton::WheelUp) => 4,
+                Some(MouseButton::WheelDown) => 5,
+            });
+            writer.u8(mods.bits());
+            writer.u16(*row);
+            writer.u16(*col);
+        }
+        Message::MouseTracking(tracking) => {
+            writer.bool(tracking.enabled);
+            writer.u16(tracking.row);
+            writer.u16(tracking.col);
+            writer.u16(tracking.rows);
+            writer.u16(tracking.cols);
+        }
         Message::UploadStart(start) => {
             writer.u32(start.id);
             writer.string(&start.name);
@@ -588,6 +697,66 @@ pub fn decode_body(body: &[u8]) -> Result<Message, ProtoError> {
         6 => Message::Scroll {
             delta_lines: reader.i32()?,
         },
+        23 => Message::Paste {
+            text: reader.string()?,
+        },
+        24 => {
+            let count = reader.u32()? as usize;
+            let mut paths = Vec::new();
+            paths
+                .try_reserve_exact(count)
+                .map_err(|_| ProtoError::InvalidPayload("path count too large".into()))?;
+            for _ in 0..count {
+                paths.push(reader.string()?);
+            }
+            Message::PastePaths { paths }
+        }
+        25 => Message::FocusPane {
+            row: reader.u16()?,
+            col: reader.u16()?,
+        },
+        26 => {
+            let action = match reader.u8()? {
+                0 => MouseAction::Press,
+                1 => MouseAction::Release,
+                2 => MouseAction::Motion,
+                other => {
+                    return Err(ProtoError::InvalidPayload(format!(
+                        "unknown mouse action {other}"
+                    )));
+                }
+            };
+            let button = match reader.u8()? {
+                0 => None,
+                1 => Some(MouseButton::Left),
+                2 => Some(MouseButton::Right),
+                3 => Some(MouseButton::Middle),
+                4 => Some(MouseButton::WheelUp),
+                5 => Some(MouseButton::WheelDown),
+                other => {
+                    return Err(ProtoError::InvalidPayload(format!(
+                        "unknown mouse button {other}"
+                    )));
+                }
+            };
+            let mods = reader.mods()?;
+            let row = reader.u16()?;
+            let col = reader.u16()?;
+            Message::Mouse {
+                action,
+                button,
+                mods,
+                row,
+                col,
+            }
+        }
+        27 => Message::MouseTracking(MouseTracking {
+            enabled: reader.bool()?,
+            row: reader.u16()?,
+            col: reader.u16()?,
+            rows: reader.u16()?,
+            cols: reader.u16()?,
+        }),
         7 => Message::UploadStart(UploadStart {
             id: reader.u32()?,
             name: reader.string()?,
@@ -1422,6 +1591,34 @@ mod tests {
         }));
         roundtrip(Message::Scroll { delta_lines: -17 });
         roundtrip(Message::Scroll { delta_lines: 0 });
+        roundtrip(Message::Paste {
+            text: "hello\nworld".to_string(),
+        });
+        roundtrip(Message::PastePaths {
+            paths: vec!["C:\\Temp\\a b.txt".to_string(), "/tmp/c".to_string()],
+        });
+        roundtrip(Message::FocusPane { row: 4, col: 9 });
+        roundtrip(Message::Mouse {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: Mods::CTRL.union(Mods::SHIFT),
+            row: 4,
+            col: 9,
+        });
+        roundtrip(Message::Mouse {
+            action: MouseAction::Motion,
+            button: None,
+            mods: Mods::default(),
+            row: 0,
+            col: 0,
+        });
+        roundtrip(Message::MouseTracking(MouseTracking {
+            enabled: true,
+            row: 1,
+            col: 0,
+            rows: 20,
+            cols: 80,
+        }));
         roundtrip(Message::UploadStart(UploadStart {
             id: 42,
             name: "file.txt".to_string(),
@@ -1827,7 +2024,7 @@ mod tests {
         let frame = encode_frame(&msg);
         assert_eq!(&frame[..4], &[0, 0, 0, 3]);
         assert_eq!(frame[4], 18);
-        assert_eq!(&frame[5..], &[0, 1]);
+        assert_eq!(&frame[5..], &[0, PROTOCOL_VERSION as u8]);
     }
 
     #[test]

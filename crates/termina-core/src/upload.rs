@@ -72,19 +72,37 @@ pub fn quote_path(family: ShellFamily, path: &Path) -> String {
 
 /// Encode the quoted path, wrapped in bracketed paste markers only when the pane enabled them.
 pub fn injection_bytes(family: ShellFamily, path: &Path, bracketed_paste: bool) -> Vec<u8> {
-    let quoted = quote_path(family, path);
+    wrap_paste(quote_path(family, path).as_bytes(), bracketed_paste)
+}
+
+/// Encode one or more quoted local paths, separated by spaces and wrapped when bracketed paste
+/// is enabled for the active pane.
+pub fn injection_paths_bytes(
+    family: ShellFamily,
+    paths: &[PathBuf],
+    bracketed_paste: bool,
+) -> Vec<u8> {
+    let quoted = paths
+        .iter()
+        .map(|path| quote_path(family, path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    wrap_paste(quoted.as_bytes(), bracketed_paste)
+}
+
+fn wrap_paste(content: &[u8], bracketed_paste: bool) -> Vec<u8> {
     if bracketed_paste {
         let mut bytes = Vec::with_capacity(
             crate::keymap::BRACKETED_PASTE_START.len()
-                + quoted.len()
+                + content.len()
                 + crate::keymap::BRACKETED_PASTE_END.len(),
         );
         bytes.extend_from_slice(crate::keymap::BRACKETED_PASTE_START);
-        bytes.extend_from_slice(quoted.as_bytes());
+        bytes.extend_from_slice(content);
         bytes.extend_from_slice(crate::keymap::BRACKETED_PASTE_END);
         bytes
     } else {
-        quoted.into_bytes()
+        content.to_vec()
     }
 }
 
@@ -520,6 +538,28 @@ mod tests {
         let ext = ext.expect("extension kept");
         assert!(ext.len() <= MAX_EXTENSION_BYTES);
         assert!(!ext.is_empty());
+    }
+
+    #[test]
+    fn local_path_paste_quotes_every_path_and_wraps_once() {
+        let paths = vec![
+            PathBuf::from("C:\\Temp\\a b.txt"),
+            PathBuf::from("C:\\Temp\\it's.txt"),
+        ];
+        assert_eq!(
+            injection_paths_bytes(ShellFamily::PowerShell, &paths, false),
+            b"'C:\\Temp\\a b.txt' 'C:\\Temp\\it''s.txt'".to_vec()
+        );
+        assert_eq!(
+            injection_paths_bytes(ShellFamily::PowerShell, &paths, true),
+            b"\x1b[200~'C:\\Temp\\a b.txt' 'C:\\Temp\\it''s.txt'\x1b[201~".to_vec()
+        );
+        let posix = vec![PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c'd")];
+        assert_eq!(
+            injection_paths_bytes(ShellFamily::Posix, &posix, false),
+            b"'/tmp/a b' '/tmp/c'\\''d'".to_vec()
+        );
+        assert!(injection_paths_bytes(ShellFamily::Posix, &[], false).is_empty());
     }
 
     #[test]

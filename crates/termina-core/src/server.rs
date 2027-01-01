@@ -10,8 +10,8 @@ use std::time::Duration;
 use termina_proto::{
     Cell, Cells, Command, ControlResult, ControlValue, Cursor, Error, Full, GraphicsImage,
     GraphicsPlace, GraphicsRemove, Hello, HelloOk, MAX_FRAME_LEN, MAX_UPLOAD_CHUNK_LEN, Message,
-    PROTOCOL_VERSION, ProtoError, RowUpdate, UploadResult, decode_frame, encode_frame, error_code,
-    tabs_position,
+    MouseTracking, PROTOCOL_VERSION, ProtoError, RowUpdate, UploadResult, decode_frame,
+    encode_frame, error_code, tabs_position,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{Mutex, Notify};
@@ -320,6 +320,7 @@ struct ClientState {
     last_grid: Option<ComposedGrid>,
     last_cursor: Option<Cursor>,
     last_places: Vec<GraphicsPlace>,
+    last_mouse_tracking: Option<MouseTracking>,
     uploads: UploadSink,
 }
 
@@ -337,6 +338,7 @@ impl ClientState {
             last_grid: None,
             last_cursor: None,
             last_places: Vec::new(),
+            last_mouse_tracking: None,
             uploads: UploadSink::new(upload),
         }
     }
@@ -347,8 +349,9 @@ impl ClientState {
         removes: Vec<GraphicsRemove>,
         images: Vec<GraphicsImage>,
         places: Vec<GraphicsPlace>,
+        mouse_tracking: MouseTracking,
     ) -> Vec<Message> {
-        build_view_messages(&ViewUpdate {
+        let mut messages = build_view_messages(&ViewUpdate {
             kitty_graphics: self.kitty_graphics,
             last_grid: self.last_grid.as_ref(),
             last_cursor: self.last_cursor.as_ref(),
@@ -357,10 +360,19 @@ impl ClientState {
             removes,
             images,
             places,
-        })
+        });
+        if self.last_mouse_tracking != Some(mouse_tracking) {
+            messages.push(Message::MouseTracking(mouse_tracking));
+        }
+        messages
     }
 
-    fn apply_state(&mut self, grid: ComposedGrid, places: Vec<GraphicsPlace>) {
+    fn apply_state(
+        &mut self,
+        grid: ComposedGrid,
+        places: Vec<GraphicsPlace>,
+        mouse_tracking: MouseTracking,
+    ) {
         self.last_cursor = Some(cursor_message(&grid));
         self.last_grid = Some(grid);
         self.last_places = if self.kitty_graphics {
@@ -368,6 +380,7 @@ impl ClientState {
         } else {
             Vec::new()
         };
+        self.last_mouse_tracking = Some(mouse_tracking);
     }
 }
 
@@ -512,6 +525,7 @@ type ComposedForClient = (
     Vec<GraphicsRemove>,
     Vec<GraphicsImage>,
     Vec<GraphicsPlace>,
+    MouseTracking,
 );
 
 fn compose_for_client(
@@ -530,7 +544,8 @@ fn compose_for_client(
     } else {
         Vec::new()
     };
-    Ok((grid, removes, images, places))
+    let mouse_tracking = session.mouse_tracking();
+    Ok((grid, removes, images, places, mouse_tracking))
 }
 
 fn session_error_to_proto(error: &SessionError) -> (u16, String) {
@@ -758,10 +773,10 @@ async fn handle_attach(
                         })
                 };
                 match prepared {
-                    Ok((grid, removes, images, places)) => {
+                    Ok((grid, removes, images, places, mouse_tracking)) => {
                         shared.register_attached(hello.session.clone(), wake.clone());
                         shared.had_session.store(true, Ordering::SeqCst);
-                        Ok((info.created, grid, removes, images, places))
+                        Ok((info.created, grid, removes, images, places, mouse_tracking))
                     }
                     Err(error) => {
                         if info.created {
@@ -776,7 +791,7 @@ async fn handle_attach(
             Err(error) => Err(error),
         }
     };
-    let (created, grid, removes, images, places) = match initial {
+    let (created, grid, removes, images, places, mouse_tracking) = match initial {
         Ok(value) => value,
         Err(error) => {
             let (code, message) = session_error_to_proto(&error);
@@ -796,12 +811,12 @@ async fn handle_attach(
         tab_bar_rows: 1,
         warning: None,
     })];
-    messages.extend(state.build_messages(&grid, removes, images, places.clone()));
+    messages.extend(state.build_messages(&grid, removes, images, places.clone(), mouse_tracking));
     if !wake.write_messages(&messages).await.unwrap_or(false) {
         cleanup_attached(&state.name, &state.wake, &shared).await;
         return Ok(());
     }
-    state.apply_state(grid, places);
+    state.apply_state(grid, places, mouse_tracking);
     let _ = created;
 
     let mut temp = [0u8; 8192];
@@ -890,11 +905,11 @@ async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
             Err(_) => return false,
         }
     };
-    let (grid, removes, images, places) = composed;
-    let messages = state.build_messages(&grid, removes, images, places.clone());
+    let (grid, removes, images, places, mouse_tracking) = composed;
+    let messages = state.build_messages(&grid, removes, images, places.clone(), mouse_tracking);
     match state.wake.write_messages(&messages).await {
         Ok(true) => {
-            state.apply_state(grid, places);
+            state.apply_state(grid, places, mouse_tracking);
             true
         }
         Ok(false) | Err(_) => false,
@@ -1022,6 +1037,114 @@ async fn process_attached(
             state.wake.wake();
             AttachedAction::Continue
         }
+        Message::Paste { text } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&state.name) {
+                    Some(session) => session.paste_text(&text).await,
+                    None => {
+                        return AttachedAction::Error(
+                            error_code::SESSION_ENDED,
+                            "session ended".to_string(),
+                        );
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Message::PastePaths { paths } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&state.name) {
+                    Some(session) => session.paste_paths(&paths).await,
+                    None => {
+                        return AttachedAction::Error(
+                            error_code::SESSION_ENDED,
+                            "session ended".to_string(),
+                        );
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Message::FocusPane { row, col } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&state.name) {
+                    Some(session) => session.focus_pane_at(row, col),
+                    None => {
+                        return AttachedAction::Error(
+                            error_code::SESSION_ENDED,
+                            "session ended".to_string(),
+                        );
+                    }
+                }
+            };
+            match result {
+                Ok(changed) => {
+                    if changed {
+                        state.wake.wake();
+                    }
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Message::Mouse {
+            action,
+            button,
+            mods,
+            row,
+            col,
+        } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&state.name) {
+                    Some(session) => session.mouse_input(action, button, mods, row, col).await,
+                    None => {
+                        return AttachedAction::Error(
+                            error_code::SESSION_ENDED,
+                            "session ended".to_string(),
+                        );
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Message::MouseTracking(_) => AttachedAction::Error(
+            error_code::INVALID_MESSAGE,
+            "mouse tracking state is server-owned".to_string(),
+        ),
         Message::UploadStart(start) => {
             match state
                 .uploads

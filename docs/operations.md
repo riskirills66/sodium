@@ -324,25 +324,42 @@ single attached client receives view frames; control connections receive results
   viewport are hidden. Linux GTK4 and macOS AppKit backends are later milestones using the same
   plain-window rule.
 
-## Selection and copy
+## Input, selection and copy
 
-- **Native:** dragging selects visible terminal cells within one pane (not the tab bar or
-  dividers) and highlights them with `colors.selection`. `ctrl+shift+c` copies the selected text
-  to the system clipboard.
-- **TUI:** selection and copy belong to the host terminal; no custom selection UI exists.
-- **Mouse reporting to PTY applications:** not implemented in v0.1.
+- **Keyboard:** native printable Unicode (including UTF-16 surrogate pairs and AltGr), control
+  and Alt chords, arrows/navigation and F-keys are delivered to the focused pane. Alt chords use
+  `WM_SYSKEYDOWN`; AltGr text is delivered once through `WM_CHAR`. `ctrl++`/`ctrl+-` zoom the
+  client temporarily.
+- **Mouse selection and copy:** dragging selects visible terminal cells within one pane (not the
+  tab bar or dividers) and highlights them with `colors.selection`. `ctrl+shift+c` and
+  `ctrl+insert` copy the selected text to the system clipboard. Clicking any pane focuses it
+  (`FocusPane`), moving keyboard routing there.
+- **Mouse wheel and reporting:** when the focused terminal application has enabled mouse
+  reporting, the native client forwards left/right/middle buttons, drag motion, modifiers and
+  wheel events as `Mouse`; the daemon encodes them with libghostty's mouse encoder in the
+  terminal's active format (SGR, X10, UTF-8, URXVT or SGR-pixels). Otherwise wheel scrolls the
+  focused pane's scrollback, and drag selects text. Shift-drag keeps native selection while
+  reporting is active. `MouseTracking` tells the client when the focused pane reports mouse input.
+- **Paste:** `ctrl+v`, `ctrl+shift+v` and `shift+insert` paste clipboard text as a `Paste` message;
+  the daemon bypasses the keymap and wraps the payload in `ESC[200~`…`ESC[201~` only when the
+  focused terminal enabled bracketed paste (mode 2004). A clipboard file list (`CF_HDROP`) pastes
+  shell-quoted local paths.
+- **TUI:** selection, clipboard and mouse reporting stay with the host terminal; no custom
+  selection UI exists.
 
-## Uploads
+## Uploads and local path drops
 
-Upload capture lives only in the native client; TUI has no upload capability. Drops and file
-pastes are acted on only while attached to a remote SSH target; local drops and file pastes are
-ignored.
+Upload capture lives only in the native client; TUI has no upload capability. Local drops and
+file-list pastes insert shell-quoted paths (`PastePaths`) into the focused pane; files dropped or
+pasted while attached to a remote SSH target upload as before.
 
 - Windows capture: `WM_DROPFILES` file drops, clipboard `CF_HDROP` file lists and `CF_DIB`
-  clipboard bitmaps (encoded to PNG with `png` and named `pasted-image-<unix_ms>.png`). File drops
-  and pastes use the source file's basename. Any regular file is accepted: documents, images or
-  plaintext up to the daemon's size limit; directories and unreadable files are rejected. Text
-  paste is sent as literal `Input` and bypasses the keymap.
+  clipboard bitmaps (encoded to PNG with `png` and named `pasted-image-<unix_ms>.png`). Local
+  file/directory drops and `CF_HDROP` pastes inject quoted local paths, wrapped in bracketed paste
+  when enabled. Remote file drops and pastes use the source file's basename. Any regular file is
+  accepted: documents, images or plaintext up to the daemon's size limit; directories and
+  unreadable files are rejected for uploads. Clipboard text paste is sent as `Paste` and bypasses
+  the keymap.
 - The daemon (`termina-core::upload`) creates `upload.remote_dir` if missing, streams chunks to an
   exclusive temp file `.termina-upload-<random>` (`create_new(true)`), hashes with SHA-256, counts
   bytes, and rejects declared or received size over `upload.max_mb * 1,048,576` before writing
@@ -392,8 +409,10 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
    restores terminal modes/cursor, and attaching again resumes the same tabs and panes.
 4. **Native (Windows):** `termina` opens the minimal Win32 window with standard title bar;
    `chrome.enabled = false` hides decorations; verify configured colours/font/opacity, drag
-   selection with `ctrl+shift+c`, Kitty image alignment while scrolling, and remote drop/paste
-   upload over `--ssh`.
+   selection with `ctrl+shift+c`/`ctrl+insert`, click-to-focus between panes, wheel scrollback,
+   mouse reporting to an app that enables mode 1002/1006, `ctrl+v`/`shift+insert` bracketed paste,
+   local file drop/file-list paste inserting quoted paths, Kitty image alignment while scrolling,
+   and remote drop/paste upload over `--ssh`.
 5. **Remote SSH:** with a reachable host that has `termina` on `PATH` and the submodule built,
    `termina --ssh <target> --tui` attaches; `termina --ssh <target> session list` prints remote
    sessions. A wrong host prints `ssh connection failed: ...`; killing the connection prints

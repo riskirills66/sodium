@@ -2,11 +2,15 @@
 
 use std::fmt;
 pub use termina_ghostty_sys::{
-    Color, CursorShape, Snapshot, SnapshotCell, SnapshotCursor, SnapshotImage, SnapshotPlacement,
+    Color, CursorShape, MouseCell, Snapshot, SnapshotCell, SnapshotCursor, SnapshotImage,
+    SnapshotPlacement,
 };
 
-use termina_ghostty_sys::{InitError, Terminal};
-use termina_proto::{KeyCode, Mods};
+use termina_ghostty_sys::{
+    InitError, MouseAction as SysMouseAction, MouseButton as SysMouseButton,
+    MouseMods as SysMouseMods, Terminal,
+};
+use termina_proto::{KeyCode, Mods, MouseAction, MouseButton};
 
 /// A pane capture failed because the terminal snapshot failed or the line limit was invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +90,39 @@ impl TerminalState {
 
     pub fn application_cursor_keys(&self) -> bool {
         self.inner.application_cursor_keys()
+    }
+
+    /// Whether the terminal application enabled any mouse tracking mode.
+    pub fn mouse_tracking(&self) -> bool {
+        self.inner.mouse_tracking()
+    }
+
+    /// Encode a mouse event for the terminal's current tracking mode and output format.
+    pub fn encode_mouse(
+        &self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        mods: Mods,
+        cell: MouseCell,
+    ) -> Vec<u8> {
+        let action = match action {
+            MouseAction::Press => SysMouseAction::Press,
+            MouseAction::Release => SysMouseAction::Release,
+            MouseAction::Motion => SysMouseAction::Motion,
+        };
+        let button = button.map(|button| match button {
+            MouseButton::Left => SysMouseButton::Left,
+            MouseButton::Right => SysMouseButton::Right,
+            MouseButton::Middle => SysMouseButton::Middle,
+            MouseButton::WheelUp => SysMouseButton::WheelUp,
+            MouseButton::WheelDown => SysMouseButton::WheelDown,
+        });
+        let mods = SysMouseMods {
+            shift: mods.contains(Mods::SHIFT),
+            ctrl: mods.contains(Mods::CTRL),
+            alt: mods.contains(Mods::ALT),
+        };
+        self.inner.encode_mouse(action, button, mods, cell)
     }
 
     pub fn cursor_visible(&self) -> bool {
@@ -355,6 +392,78 @@ mod tests {
         assert_eq!(state.capture_text(None).unwrap(), "10\n");
         assert!(state.capture_text(Some(0)).is_err());
         assert!(state.capture_text(Some(10001)).is_err());
+    }
+
+    #[test]
+    fn terminal_mouse_tracking_encodes_sgr_events() {
+        let cell = |col, row| MouseCell {
+            col,
+            row,
+            cell_w_px: 10,
+            cell_h_px: 20,
+        };
+        let mut state = TerminalState::new(20, 5).expect("terminal");
+        assert!(!state.mouse_tracking());
+        assert!(
+            state
+                .encode_mouse(
+                    MouseAction::Press,
+                    Some(MouseButton::Left),
+                    Mods::default(),
+                    cell(0, 0),
+                )
+                .is_empty()
+        );
+        state.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(state.mouse_tracking());
+        assert_eq!(
+            state.encode_mouse(
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                Mods::default(),
+                cell(0, 0),
+            ),
+            b"\x1b[<0;1;1M"
+        );
+        assert_eq!(
+            state.encode_mouse(
+                MouseAction::Release,
+                Some(MouseButton::Left),
+                Mods::default(),
+                cell(0, 0),
+            ),
+            b"\x1b[<0;1;1m"
+        );
+        state.feed(b"\x1b[?1002h");
+        assert_eq!(
+            state.encode_mouse(
+                MouseAction::Motion,
+                Some(MouseButton::Left),
+                Mods::default(),
+                cell(1, 0),
+            ),
+            b"\x1b[<32;2;1M"
+        );
+        assert_eq!(
+            state.encode_mouse(
+                MouseAction::Press,
+                Some(MouseButton::WheelUp),
+                Mods::default(),
+                cell(0, 0),
+            ),
+            b"\x1b[<64;1;1M"
+        );
+        assert_eq!(
+            state.encode_mouse(
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                Mods::CTRL.union(Mods::SHIFT),
+                cell(0, 0),
+            ),
+            b"\x1b[<20;1;1M"
+        );
+        state.feed(b"\x1b[?1002l\x1b[?1000l");
+        assert!(!state.mouse_tracking());
     }
 
     #[test]

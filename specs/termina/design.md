@@ -350,7 +350,7 @@ prints `connection lost: <detail>`, restores the TUI, and leaves the remote sess
 ### Wire protocol
 
 Transport: Unix domain socket, Windows named pipe, or SSH stdio through `termina bridge`. Version
-`1`. Frame = 4-byte big-endian payload length (maximum 16 MiB) + 1-byte message tag + payload.
+`2`. Frame = 4-byte big-endian payload length (maximum 16 MiB) + 1-byte message tag + payload.
 Malformed, oversized or version-mismatched frames send `Error` if possible and close that
 connection; they never corrupt session state. Error envelope: `Error { code: u16, message: String }`
 with codes `1` bad version/handshake, `2` session busy, `3` invalid message/state, `4` upload
@@ -365,7 +365,11 @@ Client → server:
 | `Key` | `mods: u8` (ctrl/alt/shift bits), `key: KeyCode` | native GUI key not consumed by keymap; server encodes to PTY bytes using terminal modes |
 | `Command` | `action: NewTab \| NewPane \| SelectTab(u16) \| CloseTab \| NextTab \| PrevTab \| NextPane \| ClosePane \| Detach` | R5–R8, R43, R66, R67, R73 |
 | `Resize` | `cols: u16`, `rows: u16`, `cell_w_px: u16`, `cell_h_px: u16` | R4 |
-| `Scroll` | `delta_lines: i32` (positive = older); applies to the focused pane; any `Input`/`Key` resets that pane to bottom | R18, R67 |
+| `Scroll` | `delta_lines: i32` (positive = older); applies to the focused pane; any `Input`/`Key` resets that pane to bottom | R18, R67, R86 |
+| `Paste` | `text: String`; server writes it keymap-bypassed and wraps in bracketed paste only when the focused terminal enabled mode 2004 | R44, R87, R89 |
+| `PastePaths` | `paths: Vec<String>`; server quotes each path for the focused pane's resolved shell family, separates with spaces and wraps once when bracketed paste is enabled | R87, R88 |
+| `FocusPane` | `row: u16`, `col: u16` in composed-grid cells; server focuses the pane containing that cell | R85 |
+| `Mouse` | `action: Press \| Release \| Motion`, `button: Option<Left \| Right \| Middle \| WheelUp \| WheelDown>`, `mods: u8`, `row`, `col` in composed cells; server maps to the focused pane and encodes with libghostty's mouse encoder | R86 |
 | `UploadStart` | `id: u32`, `name: String`, `sha256: [u8; 32]`, `len: u64` | R21, R23 |
 | `UploadChunk` | `id: u32`, `bytes: Vec<u8>` (≤ 64 KiB) | R21 |
 | `UploadEnd` | `id: u32` | R21, R23 |
@@ -381,6 +385,7 @@ Server → client:
 | `GraphicsImage` | `id: u32`, `width_px: u32`, `height_px: u32`, `total_len: u32`, `offset: u32`, `bytes` (≤ 64 KiB), `done: bool`; pixels are RGBA8 | R18, R19 |
 | `GraphicsPlace` | `image_id`, `placement_id`, `row`, `col`, `cols`, `rows`, `off_x_px`, `off_y_px`, `z`; `row`/`col` are 0-based composed-grid cells including the tab row | R18, R19 |
 | `GraphicsRemove` | `image_id: u32`, `placement_id: Option<u32>` (None = all placements of the image) | R18, R19 |
+| `MouseTracking` | `enabled: bool`, `row`, `col`, `rows`, `cols`; focused pane reporting state and composed-grid pane rectangle, sent when it changes | R85, R86 |
 | `UploadResult` | `id: u32`, `ok: bool`, `message: String` | R22, R23 |
 
 Control connections (not attached viewers; no attached slot, no `Full`/`Cells` stream):
@@ -478,16 +483,27 @@ font family/size and fallback glyphs (R31), foreground/background/palette/
 cursor colours (R32), and composites RGBA images at `GraphicsPlace` coordinates including
 scrollback, clipped to each pane rect, hiding placements outside the viewport (R18, R66, R68).
 Native drag selection spans visible terminal cells inside one pane (not tab bar or dividers) and
-highlights them with `colors.selection` (R40); `ctrl+shift+c` copies the selected text to the
-system clipboard via the platform clipboard (R64). Upload capture (R21, R23) lives only in the
-native client (TUI has no upload capability): Windows `WM_DROPFILES` drop and `CF_HDROP`/`CF_DIB`
-clipboard; later GTK4 file-list drag + clipboard file/image and macOS drag types + `NSPasteboard`.
-Any regular file (documents, images, plaintext) is accepted; file drops/pastes upload only while
-the transport is remote SSH; local drops and file pastes are ignored (non-goal). Clipboard images
-are encoded to PNG with the `png` crate and named `pasted-image-<unix_ms>.png`; file names are the
-source basename. Default upload limit is 20 MiB (`upload.max_mb` configurable, 1..=4096); failures
-show `upload failed: <detail>` in a native dialog and never inject text (R23, R80). Text paste is
-sent as `Input`, bypassing the keymap.
+highlights them with `colors.selection` (R40); `ctrl+shift+c` and `ctrl+insert` copy the selected
+text to the system clipboard via the platform clipboard (R64, R89). Clicking any pane sends
+`FocusPane` so focus and keyboard routing move to that pane (R85). When the focused terminal
+enables mouse reporting, the client forwards left/right/middle buttons, drag motion, modifiers and
+wheel events (`Mouse`) and the daemon encodes them with libghostty's mouse encoder in the
+terminal's active format; otherwise native drag selection and wheel scrollback remain, and
+Shift-drag keeps selection while reporting is active (R86). Native keyboard input supports
+printable UTF-16/Unicode including surrogate pairs and AltGr, control/Alt chords, navigation and
+function keys, and the copy/paste shortcuts `ctrl+shift+c`/`ctrl+insert` and
+`ctrl+v`/`ctrl+shift+v`/`shift+insert` (R89).
+
+Upload capture (R21, R23) lives only in the native client (TUI has no upload capability): Windows
+`WM_DROPFILES` drop and `CF_HDROP`/`CF_DIB` clipboard; later GTK4 file-list drag + clipboard
+file/image and macOS drag types + `NSPasteboard`. Local drops and `CF_HDROP` file-list pastes send
+`PastePaths` and insert shell-quoted local paths (R88); any regular file (documents, images,
+plaintext) dropped or pasted while attached to a remote SSH target is uploaded (R21). Clipboard
+images are encoded to PNG with the `png` crate and named `pasted-image-<unix_ms>.png`; file names
+are the source basename. Default upload limit is 20 MiB (`upload.max_mb` configurable, 1..=4096);
+failures show `upload failed: <detail>` in a native dialog and never inject text (R23, R80).
+Clipboard text paste sends `Paste`, so the daemon bypasses the keymap and frames it with bracketed
+paste only when the focused terminal enabled mode 2004 (R87).
 
 Visible strings (English only; no translations exist in this repository):
 
@@ -657,7 +673,7 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | missing configured shell | fallback order, no failure | fail startup | user asked for fallback to any available shell (R38); only zero shells is an error (R39) |
 | config strictness | unknown keys/types/ranges/bindings fail startup | ignore unknown keys | silent typos are harder to debug than an error (R30) |
 | config scope | client owns appearance/keys/tab edge; daemon owns shell/upload dir | all-config-on-remote or all-config-on-client | each process applies values it can enforce; local keys/appearance work over SSH |
-| uploads | remote SSH only, streamed temp + SHA-256 + no-overwrite reservation; shell-family quoting; bracketed paste only if enabled | local copy; overwrite; POSIX-only quoting | matches the brief; handles target shells and collisions safely |
+| uploads | remote SSH only, streamed temp + SHA-256 + no-overwrite reservation; shell-family quoting; bracketed paste only if enabled; local drops/pastes insert quoted paths (R88) | local copy; overwrite; POSIX-only quoting | matches the brief; handles local path insertion and remote target shells/collisions safely |
 | upload names | single sanitized component, suffix `-1`, `-2` before the extension | reject bad names; overwrite | safe inside remote dir and never loses data |
 | images | daemon stores decoded RGBA, protocol sends chunks, TUI forwards Kitty `a=t`/`a=p`, native composites | forward raw PTY bytes to clients | one tracking source (libghostty in daemon), both clients stay aligned including scrollback |
 | Kitty detection | TUI sends a query and waits up to 100 ms | TERM sniffing only | detects actual advertised support; degrades cleanly |
@@ -665,8 +681,9 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | native client scope | v0.1 Windows minimal native client + TUI + headless CLI; Linux/macOS native clients later | all platform backends in v0.1; deferring all native clients | upload and native Kitty require a native surface in v0.1; only one backend is built first |
 | upload size | default 20 MiB via `upload.max_mb`, configurable 1..=4096 | fixed 1 GiB; unlimited | user-facing default that covers docs/images/plaintext without surprising disk use (R80) |
 | TUI capabilities | Kitty forwarding (clipped per pane), no OS drop/paste upload | upload from TUI | host terminal owns clipboard/drops; TUI cannot intercept OS files |
-| native selection | drag highlight with `colors.selection`; `ctrl+shift+c` copies selected text to the system clipboard; TUI selection/copy stays with the host terminal | highlight-only selection; custom selection menus | completes the selection feature instead of leaving a half-behaviour (R40, R64) |
-| mouse reporting to PTY apps | not in this spec | adding full SGR mouse protocol | not requested; would enlarge protocol and clients |
+| native selection | drag highlight with `colors.selection`; `ctrl+shift+c`/`ctrl+insert` copy selected text to the system clipboard; click focuses panes; TUI selection/copy stays with the host terminal | highlight-only selection; custom selection menus | completes the selection feature instead of leaving a half-behaviour (R40, R64, R85, R89) |
+| mouse reporting to PTY apps | libghostty mouse encoder, active-pane `MouseTracking` state, `Mouse`/`FocusPane` messages; Shift-drag selects; wheel scrolls scrollback when reporting is off | client-side hard-coded SGR encoding; always selecting in mouse apps | uses the pinned terminal engine's mode/format handling and keeps native selection reachable (R85, R86) |
+| paste and drop input | native text paste uses `Paste` with server-side bracketed framing; local file drops/file-list pastes send quoted `PastePaths`; remote drops still upload | raw `Input` text; ignoring local drops; client-side shell quoting | keeps quoting and bracketed paste tied to the focused pane's actual shell/terminal state (R87–R89) |
 | backpressure | one coalesced pending frame per attached client; dirty-row merge with bounded queue and `Full` fallback; PTY reads never wait on client writes | unbounded per-client frame queue; blocking PTY on socket write | a slow consumer must not freeze panes or grow memory (R83) |
 
 ## Risks and rollback

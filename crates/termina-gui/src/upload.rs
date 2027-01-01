@@ -78,8 +78,16 @@ pub fn pasted_image_name(unix_ms: u64) -> String {
     format!("pasted-image-{unix_ms}.png")
 }
 
-/// Text paste goes straight to the PTY as literal input, never through the keymap.
+/// Text paste is sent as a paste message so the daemon applies the terminal's bracketed paste
+/// mode and bypasses the keymap.
 pub fn paste_text_message(text: &str) -> Message {
+    Message::Paste {
+        text: text.to_string(),
+    }
+}
+
+/// Typed text goes straight to the PTY as literal input, never through the keymap.
+pub fn typed_text_message(text: &str) -> Message {
     Message::Input {
         bytes: text.as_bytes().to_vec(),
     }
@@ -418,6 +426,12 @@ mod tests {
         assert_eq!(messages[3], Message::UploadEnd { id: 9 });
         assert_eq!(
             paste_text_message("hi"),
+            Message::Paste {
+                text: "hi".to_string()
+            }
+        );
+        assert_eq!(
+            typed_text_message("hi"),
             Message::Input {
                 bytes: b"hi".to_vec()
             }

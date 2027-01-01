@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use termina_ghostty_sys::InitError;
+use termina_proto::{Mods, MouseAction, MouseButton, MouseTracking};
 
 use crate::compositor::{self, ComposeParams, ComposedGrid, PaneSnapshot, content_rect};
 use crate::config::TabsPosition;
@@ -494,6 +495,123 @@ impl Session {
 
     pub async fn write_input(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
         self.active_pane_mut().write_input(bytes).await
+    }
+
+    /// Paste text into the focused pane, framing it as bracketed paste when the terminal
+    /// requested that mode.
+    pub async fn paste_text(&mut self, text: &str) -> Result<(), SessionError> {
+        let pane = self.active_pane_mut();
+        pane.terminal.scroll_to_bottom();
+        let bytes = crate::keymap::bypass_paste(text.as_bytes(), pane.terminal.bracketed_paste());
+        pane.write_input(&bytes).await
+    }
+
+    /// Paste one or more local paths into the focused pane as shell-quoted arguments.
+    pub async fn paste_paths(&mut self, paths: &[String]) -> Result<(), SessionError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let pane = self.active_pane_mut();
+        pane.terminal.scroll_to_bottom();
+        let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
+        let bytes = upload::injection_paths_bytes(
+            pane.shell_family,
+            &paths,
+            pane.terminal.bracketed_paste(),
+        );
+        pane.write_input(&bytes).await
+    }
+
+    /// Move focus to the pane containing a composed-grid cell. Returns whether focus changed.
+    pub fn focus_pane_at(&mut self, row: u16, col: u16) -> Result<bool, SessionError> {
+        let area = self.content_rect();
+        let geometry = self.tabs[self.active_tab].geometry(area);
+        let Some(pane) = geometry
+            .panes
+            .iter()
+            .find(|pane| pane.rect.contains(col, row))
+            .map(|pane| pane.pane_id)
+        else {
+            return Ok(false);
+        };
+        if pane == self.active_pane_id() {
+            return Ok(false);
+        }
+        self.select_pane(pane)?;
+        Ok(true)
+    }
+
+    /// Mouse reporting state and focused pane rectangle for the attached client.
+    pub fn mouse_tracking(&self) -> MouseTracking {
+        let focused = self.active_pane_id();
+        let area = self.content_rect();
+        let rect = self.tabs[self.active_tab]
+            .geometry(area)
+            .panes
+            .into_iter()
+            .find(|pane| pane.pane_id == focused)
+            .map(|pane| pane.rect);
+        let Some(rect) = rect else {
+            return MouseTracking::default();
+        };
+        let enabled = self
+            .panes
+            .get(&focused)
+            .is_some_and(|pane| pane.terminal.mouse_tracking());
+        MouseTracking {
+            enabled,
+            row: rect.y,
+            col: rect.x,
+            rows: rect.height,
+            cols: rect.width,
+        }
+    }
+
+    /// Encode and deliver a mouse event to the focused pane when it enabled mouse reporting.
+    pub async fn mouse_input(
+        &mut self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        mods: Mods,
+        row: u16,
+        col: u16,
+    ) -> Result<(), SessionError> {
+        let focused = self.active_pane_id();
+        let area = self.content_rect();
+        let Some(rect) = self.tabs[self.active_tab]
+            .geometry(area)
+            .panes
+            .into_iter()
+            .find(|pane| pane.pane_id == focused)
+            .map(|pane| pane.rect)
+        else {
+            return Ok(());
+        };
+        if !rect.contains(col, row) {
+            return Ok(());
+        }
+        let Some(pane) = self.panes.get_mut(&focused) else {
+            return Ok(());
+        };
+        if !pane.terminal.mouse_tracking() {
+            return Ok(());
+        }
+        let bytes = pane.terminal.encode_mouse(
+            action,
+            button,
+            mods,
+            crate::terminal::MouseCell {
+                col: col - rect.x,
+                row: row - rect.y,
+                cell_w_px: self.cell_w_px,
+                cell_h_px: self.cell_h_px,
+            },
+        );
+        pane.terminal.scroll_to_bottom();
+        if !bytes.is_empty() {
+            pane.write_input(&bytes).await?;
+        }
+        Ok(())
     }
 
     pub fn snapshot_active(&mut self) -> Result<Snapshot, SessionError> {
@@ -1346,6 +1464,30 @@ mod tests {
         let (tab, focused) = manager.select_pane("work", 1).expect("select pane 1");
         assert_eq!((tab, focused), (1, 1));
         assert_eq!(manager.session("work").unwrap().active_pane_id(), 1);
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(
+            (session.mouse_tracking().row, session.mouse_tracking().col),
+            (1, 0)
+        );
+        assert_eq!(
+            (session.mouse_tracking().rows, session.mouse_tracking().cols),
+            (19, 29)
+        );
+        assert!(!session.mouse_tracking().enabled);
+        assert!(!session.focus_pane_at(2, 5).expect("already focused"));
+        assert!(!session.focus_pane_at(2, 29).expect("divider is not a pane"));
+        session
+            .active_pane_mut()
+            .terminal_mut()
+            .feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(session.mouse_tracking().enabled);
+        assert!(session.focus_pane_at(12, 31).expect("focus right pane"));
+        assert_eq!(session.active_pane_id(), 3);
+        assert!(!session.mouse_tracking().enabled);
+        assert_eq!(
+            (session.mouse_tracking().row, session.mouse_tracking().col),
+            (11, 30)
+        );
         manager.close_session("work").expect("close");
     }
 

@@ -38,6 +38,41 @@ impl fmt::Display for InitError {
 
 impl std::error::Error for InitError {}
 
+/// Normalized mouse event action for the libghostty mouse encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+/// Mouse buttons supported by terminal mouse reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    WheelUp,
+    WheelDown,
+}
+
+/// Modifier flags for a mouse event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MouseMods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// Zero-based local terminal cell and its rendered pixel size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MouseCell {
+    pub col: u16,
+    pub row: u16,
+    pub cell_w_px: u16,
+    pub cell_h_px: u16,
+}
+
 /// A colour from libghostty's cell style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Color {
@@ -317,6 +352,127 @@ impl Terminal {
 
     pub fn application_cursor_keys(&self) -> bool {
         self.mode_enabled(1, false)
+    }
+
+    /// Whether any terminal mouse tracking mode is active.
+    pub fn mouse_tracking(&self) -> bool {
+        let mut active = false;
+        let result = unsafe {
+            ffi::ghostty_terminal_get(
+                self.handle,
+                ffi::GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING,
+                (&mut active as *mut bool).cast::<c_void>(),
+            )
+        };
+        result == ffi::GHOSTTY_SUCCESS && active
+    }
+
+    /// Encode one mouse event for the terminal's active tracking mode and format.
+    ///
+    /// `col` and `row` are zero-based local cell coordinates inside this terminal.
+    pub fn encode_mouse(
+        &self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        mods: MouseMods,
+        cell: MouseCell,
+    ) -> Vec<u8> {
+        let cell_w = u32::from(cell.cell_w_px.max(1));
+        let cell_h = u32::from(cell.cell_h_px.max(1));
+        // SAFETY: the encoder and event handles are created and freed in this call.
+        unsafe {
+            let mut encoder: ffi::GhosttyMouseEncoder = std::ptr::null_mut();
+            if ffi::ghostty_mouse_encoder_new(std::ptr::null(), &mut encoder)
+                != ffi::GHOSTTY_SUCCESS
+                || encoder.is_null()
+            {
+                return Vec::new();
+            }
+            let mut event: ffi::GhosttyMouseEvent = std::ptr::null_mut();
+            if ffi::ghostty_mouse_event_new(std::ptr::null(), &mut event) != ffi::GHOSTTY_SUCCESS
+                || event.is_null()
+            {
+                ffi::ghostty_mouse_encoder_free(encoder);
+                return Vec::new();
+            }
+            ffi::ghostty_mouse_encoder_setopt_from_terminal(encoder, self.handle);
+            let size = ffi::GhosttyMouseEncoderSize {
+                size: size_of::<ffi::GhosttyMouseEncoderSize>(),
+                screen_width: u32::from(self.cols).saturating_mul(cell_w),
+                screen_height: u32::from(self.rows).saturating_mul(cell_h),
+                cell_width: cell_w,
+                cell_height: cell_h,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_right: 0,
+                padding_left: 0,
+            };
+            ffi::ghostty_mouse_encoder_setopt(
+                encoder,
+                ffi::GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
+                (&size as *const ffi::GhosttyMouseEncoderSize).cast::<c_void>(),
+            );
+            let any_button_pressed = matches!(action, MouseAction::Press)
+                || button.is_some() && action != MouseAction::Release;
+            ffi::ghostty_mouse_encoder_setopt(
+                encoder,
+                ffi::GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+                (&any_button_pressed as *const bool).cast::<c_void>(),
+            );
+            ffi::ghostty_mouse_event_set_action(
+                event,
+                match action {
+                    MouseAction::Press => ffi::GHOSTTY_MOUSE_ACTION_PRESS,
+                    MouseAction::Release => ffi::GHOSTTY_MOUSE_ACTION_RELEASE,
+                    MouseAction::Motion => ffi::GHOSTTY_MOUSE_ACTION_MOTION,
+                },
+            );
+            match button {
+                Some(MouseButton::Left) => {
+                    ffi::ghostty_mouse_event_set_button(event, ffi::GHOSTTY_MOUSE_BUTTON_LEFT);
+                }
+                Some(MouseButton::Right) => {
+                    ffi::ghostty_mouse_event_set_button(event, ffi::GHOSTTY_MOUSE_BUTTON_RIGHT);
+                }
+                Some(MouseButton::Middle) => {
+                    ffi::ghostty_mouse_event_set_button(event, ffi::GHOSTTY_MOUSE_BUTTON_MIDDLE);
+                }
+                Some(MouseButton::WheelUp) => {
+                    ffi::ghostty_mouse_event_set_button(event, ffi::GHOSTTY_MOUSE_BUTTON_FOUR);
+                }
+                Some(MouseButton::WheelDown) => {
+                    ffi::ghostty_mouse_event_set_button(event, ffi::GHOSTTY_MOUSE_BUTTON_FIVE);
+                }
+                None => ffi::ghostty_mouse_event_clear_button(event),
+            }
+            let mods_bits = ffi::GhosttyMods::from(
+                u16::from(mods.shift) | (u16::from(mods.ctrl) << 1) | (u16::from(mods.alt) << 2),
+            );
+            ffi::ghostty_mouse_event_set_mods(event, mods_bits);
+            ffi::ghostty_mouse_event_set_position(
+                event,
+                ffi::GhosttyMousePosition {
+                    x: (f32::from(cell.col) + 0.5) * cell_w as f32,
+                    y: (f32::from(cell.row) + 0.5) * cell_h as f32,
+                },
+            );
+            let mut out = [0u8; 256];
+            let mut written = 0usize;
+            let result = ffi::ghostty_mouse_encoder_encode(
+                encoder,
+                event,
+                out.as_mut_ptr().cast::<std::os::raw::c_char>(),
+                out.len(),
+                &mut written,
+            );
+            ffi::ghostty_mouse_event_free(event);
+            ffi::ghostty_mouse_encoder_free(encoder);
+            if result == ffi::GHOSTTY_SUCCESS && written <= out.len() {
+                out[..written].to_vec()
+            } else {
+                Vec::new()
+            }
+        }
     }
 
     pub fn cursor_visible(&self) -> bool {

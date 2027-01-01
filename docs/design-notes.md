@@ -442,11 +442,12 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Trap** — promising or half-implementing upload in TUI, or trying to intercept host-terminal
   file clipboards and drops.
 
-### Native selection and copy
+### Native selection, mouse and copy
 
 - **Decision** — in the native client, dragging selects visible terminal cells within one pane
-  (not tab bar or dividers), highlights them with `colors.selection`, and `ctrl+shift+c` copies
-  the selected text to the system clipboard. TUI selection/copy stays with the host terminal.
+  (not tab bar or dividers), highlights them with `colors.selection`, and `ctrl+shift+c` or
+  `ctrl+insert` copies the selected text to the system clipboard. TUI selection/copy stays with
+  the host terminal.
 - **Why** — completes the selection feature instead of leaving a highlight-only half-behavior;
   host terminals already implement their own selection.
 - **Trap** — leaving selection without copy, adding custom selection menus, letting a drag span
@@ -454,11 +455,29 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Mouse reporting to PTY applications
 
-- **Decision** — mouse reporting to applications inside panes is not part of v0.1.
-- **Why** — not requested; adding full SGR mouse protocol would enlarge the wire protocol and both
-  clients for no requirement.
-- **Trap** — sneaking in mouse protocol handling, or sending drag gestures both as selection and
-  as mouse reports. A later spec must define the tradeoff deliberately.
+- **Decision** — the focused pane's terminal mouse state drives reporting. The client sends
+  composed-cell `Mouse` events; the daemon maps them to the pane and encodes them with libghostty's
+  mouse encoder in the terminal's active format. A `MouseTracking` message tells the client when
+  the focused pane reports mouse input and where its pane rectangle is; otherwise wheel events
+  scroll scrollback and drag selects text. Shift-drag always stays native selection. Clicking a
+  pane sends `FocusPane`.
+- **Why** — reuses libghostty's mode/format handling (X10, UTF-8, SGR, URXVT, SGR-pixels) instead
+  of reimplementing it in the client, keeps selection reachable in mouse-aware apps, and keeps
+  keyboard routing aligned with click focus.
+- **Trap** — sending drag gestures both as selection and as mouse reports, hard-coding SGR in the
+  client, or ignoring local pane focus on click.
+
+### Paste, drop and path insertion
+
+- **Decision** — native clipboard text uses `Paste`, so the daemon applies bracketed paste framing
+  only when the focused terminal enabled mode 2004 and bypasses the keymap. Local `WM_DROPFILES`
+  drops and `CF_HDROP` pastes send `PastePaths`; the daemon quotes each path for the focused pane's
+  resolved shell family and wraps the result once when bracketed paste is enabled. Remote SSH
+  drops keep the existing upload flow.
+- **Why** — quoting and terminal mode belong to the pane's actual shell/terminal state; raw client
+  `Input` would execute multiline pastes and ignore local drops.
+- **Trap** — client-side shell quoting, pasting local path text without bracketed framing, or
+  uploading local paths when the user dropped a file into a local shell.
 
 ### Backpressure and frame coalescing
 

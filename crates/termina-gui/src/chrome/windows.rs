@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use termina_core::config::{Config, Rgb, TabsPosition};
 use termina_core::keymap::{KeyChord, KeyMapper, Keymap, MapperState};
 use termina_core::server::{read_client_message, write_client_message};
-use termina_proto::{Command, KeyCode, Message, Mods, Resize, UploadResult};
+use termina_proto::{
+    Command, KeyCode, Message, Mods, MouseAction, MouseButton, MouseTracking, Resize, UploadResult,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{Receiver, UnboundedSender, channel, unbounded_channel};
 
@@ -122,11 +124,18 @@ const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSCHAR: u32 = 0x0106;
 const WM_APP_UPDATE: u32 = 0x8001;
 const WM_APP_TICK: u32 = 0x8002;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_DROPFILES: u32 = 0x0233;
 const WM_ERASEBKGND: u32 = 0x0014;
 const VK_SHIFT: i32 = 0x10;
@@ -182,6 +191,7 @@ unsafe extern "system" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> Hglobal;
     fn GlobalLock(handle: Hglobal) -> *mut c_void;
     fn GlobalUnlock(handle: Hglobal) -> i32;
+    fn GlobalFree(handle: Hglobal) -> Hglobal;
     fn GlobalSize(handle: Hglobal) -> usize;
     fn FreeConsole() -> i32;
     fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
@@ -217,6 +227,7 @@ unsafe extern "system" {
     fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> Hdc;
     fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
     fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut c_void;
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn GetConsoleWindow() -> Hwnd;
@@ -423,6 +434,11 @@ struct WindowState {
     updates_rx: Receiver<ModelUpdate>,
     selection: Option<Selection>,
     dragging: bool,
+    mouse_tracking: MouseTracking,
+    app_mouse_button: Option<MouseButton>,
+    last_mouse_cell: Option<(u16, u16)>,
+    wheel_remainder: i32,
+    pending_high_surrogate: Option<u16>,
     cell_w: i32,
     cell_h: i32,
     fonts: BTreeMap<String, Hfont>,
@@ -461,6 +477,11 @@ impl WindowState {
             updates_rx,
             selection: None,
             dragging: false,
+            mouse_tracking: MouseTracking::default(),
+            app_mouse_button: None,
+            last_mouse_cell: None,
+            wheel_remainder: 0,
+            pending_high_surrogate: None,
             cell_w: i32::from(cw).max(1),
             cell_h: i32::from(ch).max(1),
             fonts: BTreeMap::new(),
@@ -490,6 +511,41 @@ impl WindowState {
 
     fn panes(&self) -> Vec<CellRect> {
         pane_rects(&self.grid, self.tab_bar_row())
+    }
+
+    fn mouse_pane_rect(&self) -> Option<CellRect> {
+        if !self.mouse_tracking.enabled {
+            return None;
+        }
+        Some(CellRect {
+            x: self.mouse_tracking.col,
+            y: self.mouse_tracking.row,
+            width: self.mouse_tracking.cols,
+            height: self.mouse_tracking.rows,
+        })
+    }
+
+    fn mouse_targets_app(&self, row: u16, col: u16) -> bool {
+        self.mouse_pane_rect()
+            .is_some_and(|pane| pane.contains(col, row))
+    }
+
+    fn grid_cell(&self, x: i32, y: i32) -> (u16, u16) {
+        let col = (x / self.cell_w.max(1)).max(0).min(i32::from(u16::MAX)) as u16;
+        let row = (y / self.cell_h.max(1)).max(0).min(i32::from(u16::MAX)) as u16;
+        (row, col)
+    }
+
+    fn clamp_mouse_cell(&self, row: u16, col: u16) -> (u16, u16) {
+        let Some(pane) = self.mouse_pane_rect() else {
+            return (row, col);
+        };
+        if pane.width == 0 || pane.height == 0 {
+            return (row, col);
+        }
+        let max_col = pane.x.saturating_add(pane.width - 1);
+        let max_row = pane.y.saturating_add(pane.height - 1);
+        (row.clamp(pane.y, max_row), col.clamp(pane.x, max_col))
     }
 
     fn content_rect(&self) -> CellRect {
@@ -555,6 +611,13 @@ impl WindowState {
             Message::GraphicsRemove(remove) => {
                 self.graphics.apply_remove(&remove);
                 self.dirty = true;
+            }
+            Message::MouseTracking(tracking) => {
+                self.mouse_tracking = tracking;
+                if !tracking.enabled {
+                    self.app_mouse_button = None;
+                    self.last_mouse_cell = None;
+                }
             }
             Message::UploadResult(UploadResult {
                 ok: false, message, ..
@@ -671,7 +734,18 @@ impl WindowState {
         self.fonts.clear();
     }
 
-    fn upload_paths(&mut self, paths: Vec<PathBuf>) {
+    fn handle_paths(&mut self, paths: Vec<PathBuf>) {
+        if !self.remote_ssh {
+            let paths: Vec<String> = paths
+                .into_iter()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            if !paths.is_empty() {
+                self.send(Message::PastePaths { paths });
+            }
+            return;
+        }
         if !upload::upload_allowed(self.remote_ssh) {
             return;
         }
@@ -1192,49 +1266,44 @@ unsafe extern "system" fn window_proc(
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse_xy(lparam);
-                WINDOW_STATE.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    if let Some(state) = borrow.as_mut() {
-                        let col = (x / state.cell_w.max(1)).max(0) as u16;
-                        let row = (y / state.cell_h.max(1)).max(0) as u16;
-                        let panes = state.panes();
-                        state.selection = selection::begin(&state.grid, &panes, row, col);
-                        state.dragging = state.selection.is_some();
-                        state.dirty = true;
-                    }
-                });
-                if is_dragging() {
-                    SetCapture(hwnd);
-                }
+                begin_mouse_button(hwnd, MouseButton::Left, x, y);
+                0
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = mouse_xy(lparam);
+                begin_mouse_button(hwnd, MouseButton::Right, x, y);
+                0
+            }
+            WM_MBUTTONDOWN => {
+                let (x, y) = mouse_xy(lparam);
+                begin_mouse_button(hwnd, MouseButton::Middle, x, y);
                 0
             }
             WM_MOUSEMOVE => {
                 let (x, y) = mouse_xy(lparam);
-                WINDOW_STATE.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    if let Some(state) = borrow.as_mut()
-                        && state.dragging
-                        && let Some(selection) = state.selection
-                    {
-                        let col = (x / state.cell_w.max(1)).max(0) as u16;
-                        let row = (y / state.cell_h.max(1)).max(0) as u16;
-                        state.selection = Some(selection::update(selection, row, col));
-                        state.dirty = true;
-                    }
-                });
+                move_mouse(x, y);
                 0
             }
             WM_LBUTTONUP => {
-                WINDOW_STATE.with(|cell| {
-                    if let Some(state) = cell.borrow_mut().as_mut() {
-                        state.dragging = false;
-                        state.dirty = true;
-                    }
-                });
-                ReleaseCapture();
+                let (x, y) = mouse_xy(lparam);
+                end_mouse_button(MouseButton::Left, x, y);
                 0
             }
-            WM_KEYDOWN => {
+            WM_RBUTTONUP => {
+                let (x, y) = mouse_xy(lparam);
+                end_mouse_button(MouseButton::Right, x, y);
+                0
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = mouse_xy(lparam);
+                end_mouse_button(MouseButton::Middle, x, y);
+                0
+            }
+            WM_MOUSEWHEEL => {
+                handle_mouse_wheel(hwnd, wparam, lparam);
+                0
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let posted = handle_keydown(hwnd, wparam as i32);
                 if posted {
                     0
@@ -1242,6 +1311,7 @@ unsafe extern "system" fn window_proc(
                     DefWindowProcW(hwnd, message, wparam, lparam)
                 }
             }
+            WM_SYSCHAR => 0,
             WM_CHAR => {
                 WINDOW_STATE.with(|cell| {
                     if let Some(state) = cell.borrow_mut().as_mut() {
@@ -1249,12 +1319,27 @@ unsafe extern "system" fn window_proc(
                             state.suppress_char = false;
                             return;
                         }
-                        if let Some(character) = char::from_u32(wparam as u32)
+                        let unit = wparam as u16;
+                        let character = if (0xD800..=0xDBFF).contains(&unit) {
+                            state.pending_high_surrogate = Some(unit);
+                            None
+                        } else if (0xDC00..=0xDFFF).contains(&unit) {
+                            state.pending_high_surrogate.take().and_then(|high| {
+                                let code = 0x1_0000
+                                    + ((u32::from(high - 0xD800)) << 10)
+                                    + u32::from(unit - 0xDC00);
+                                char::from_u32(code)
+                            })
+                        } else {
+                            state.pending_high_surrogate = None;
+                            char::from_u32(u32::from(unit))
+                        };
+                        if let Some(character) = character
                             && character >= ' '
                         {
                             let mut bytes = [0u8; 4];
                             let encoded = character.encode_utf8(&mut bytes);
-                            state.send(upload::paste_text_message(encoded));
+                            state.send(upload::typed_text_message(encoded));
                         }
                     }
                 });
@@ -1266,7 +1351,7 @@ unsafe extern "system" fn window_proc(
                 DragFinish(hdrop);
                 WINDOW_STATE.with(|cell| {
                     if let Some(state) = cell.borrow_mut().as_mut() {
-                        state.upload_paths(paths);
+                        state.handle_paths(paths);
                     }
                 });
                 0
@@ -1276,13 +1361,175 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-fn is_dragging() -> bool {
+fn begin_mouse_button(hwnd: Hwnd, button: MouseButton, x: i32, y: i32) -> bool {
+    let shift = key_down(VK_SHIFT);
+    let mods = current_mods();
+    let capture = WINDOW_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return false;
+        };
+        let (row, col) = state.grid_cell(x, y);
+        if state.panes().iter().any(|pane| pane.contains(col, row)) {
+            state.send(Message::FocusPane { row, col });
+        }
+        if state.mouse_targets_app(row, col) && !shift {
+            state.selection = None;
+            state.dragging = false;
+            state.app_mouse_button = Some(button);
+            state.last_mouse_cell = Some((row, col));
+            state.send(Message::Mouse {
+                action: MouseAction::Press,
+                button: Some(button),
+                mods,
+                row,
+                col,
+            });
+            state.dirty = true;
+            return true;
+        }
+        if button != MouseButton::Left {
+            return false;
+        }
+        let panes = state.panes();
+        state.selection = selection::begin(&state.grid, &panes, row, col);
+        state.dragging = state.selection.is_some();
+        state.dirty = true;
+        state.dragging
+    });
+    if capture {
+        // SAFETY: hwnd is valid while the mouse message is handled.
+        unsafe {
+            SetCapture(hwnd);
+        }
+    }
+    capture
+}
+
+fn end_mouse_button(button: MouseButton, x: i32, y: i32) {
+    let mods = current_mods();
     WINDOW_STATE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|state| state.dragging)
-            .unwrap_or(false)
-    })
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        let (row, col) = state.grid_cell(x, y);
+        if state.app_mouse_button == Some(button) {
+            let (row, col) = state.clamp_mouse_cell(row, col);
+            state.send(Message::Mouse {
+                action: MouseAction::Release,
+                button: Some(button),
+                mods,
+                row,
+                col,
+            });
+            state.app_mouse_button = None;
+            state.last_mouse_cell = None;
+            state.dirty = true;
+        } else if button == MouseButton::Left && state.dragging {
+            state.dragging = false;
+            state.dirty = true;
+        }
+    });
+    // SAFETY: ReleaseCapture is safe even when this window was not capturing.
+    unsafe {
+        ReleaseCapture();
+    }
+}
+
+fn move_mouse(x: i32, y: i32) {
+    let mods = current_mods();
+    WINDOW_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        let (row, col) = state.grid_cell(x, y);
+        if state.dragging
+            && let Some(selection) = state.selection
+        {
+            state.selection = Some(selection::update(selection, row, col));
+            state.dirty = true;
+        }
+        if let Some(button) = state.app_mouse_button {
+            let (row, col) = state.clamp_mouse_cell(row, col);
+            if state.last_mouse_cell != Some((row, col)) {
+                state.last_mouse_cell = Some((row, col));
+                state.send(Message::Mouse {
+                    action: MouseAction::Motion,
+                    button: Some(button),
+                    mods,
+                    row,
+                    col,
+                });
+            }
+        }
+    });
+}
+
+fn handle_mouse_wheel(hwnd: Hwnd, wparam: Wparam, lparam: Lparam) {
+    let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    let (mut x, mut y) = mouse_xy(lparam);
+    let mut point = Point { x, y };
+    // SAFETY: hwnd is valid and point receives the converted screen coordinates.
+    unsafe {
+        if ScreenToClient(hwnd, &mut point) != 0 {
+            x = point.x;
+            y = point.y;
+        }
+    }
+    let mods = current_mods();
+    let shift = key_down(VK_SHIFT);
+    WINDOW_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        state.wheel_remainder = state.wheel_remainder.saturating_add(delta);
+        let notches = state.wheel_remainder / 120;
+        state.wheel_remainder %= 120;
+        if notches == 0 {
+            return;
+        }
+        let (row, col) = state.grid_cell(x, y);
+        let to_app = state.mouse_targets_app(row, col) && !shift;
+        let direction = notches.signum();
+        for _ in 0..notches.abs() {
+            if to_app {
+                let button = if direction > 0 {
+                    MouseButton::WheelUp
+                } else {
+                    MouseButton::WheelDown
+                };
+                let (row, col) = state.clamp_mouse_cell(row, col);
+                state.send(Message::Mouse {
+                    action: MouseAction::Press,
+                    button: Some(button),
+                    mods,
+                    row,
+                    col,
+                });
+            } else {
+                state.send(Message::Scroll {
+                    delta_lines: direction * 3,
+                });
+            }
+        }
+    });
+}
+
+fn current_mods() -> Mods {
+    let mut mods = Mods::default();
+    if key_down(VK_CONTROL) {
+        mods = mods.union(Mods::CTRL);
+    }
+    if key_down(VK_MENU) {
+        mods = mods.union(Mods::ALT);
+    }
+    if key_down(VK_SHIFT) {
+        mods = mods.union(Mods::SHIFT);
+    }
+    mods
 }
 
 fn mouse_xy(lparam: Lparam) -> (i32, i32) {
@@ -1293,7 +1540,19 @@ fn mouse_xy(lparam: Lparam) -> (i32, i32) {
 
 fn key_down(vk: i32) -> bool {
     // SAFETY: GetKeyState is valid for any virtual-key code.
-    (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0
+    if (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0 {
+        return true;
+    }
+    // Generic modifier keys can miss the right-side variants on Windows.
+    let sides: &[i32] = match vk {
+        VK_SHIFT => &[0xA0, 0xA1],
+        VK_CONTROL => &[0xA2, 0xA3],
+        VK_MENU => &[0xA4, 0xA5],
+        _ => &[],
+    };
+    sides
+        .iter()
+        .any(|code| (unsafe { GetKeyState(*code) } as u16 & 0x8000) != 0)
 }
 
 fn vk_to_key(vk: i32) -> Option<KeyCode> {
@@ -1342,7 +1601,15 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
         copy_selection_to_clipboard(hwnd);
         return true;
     }
+    if ctrl && !alt && vk == VK_INSERT {
+        copy_selection_to_clipboard(hwnd);
+        return true;
+    }
     if ctrl && !alt && vk == VK_V {
+        paste_clipboard(hwnd);
+        return true;
+    }
+    if !ctrl && !alt && shift && vk == VK_INSERT {
         paste_clipboard(hwnd);
         return true;
     }
@@ -1366,6 +1633,10 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     if plain_key_bypasses_keymap(printable, ctrl, alt, leader_pending) {
         // Plain typing is delivered through WM_CHAR as literal input.
         return false;
+    }
+    if printable && ctrl && alt && !leader_pending {
+        // AltGr reports Ctrl+Alt; let WM_CHAR deliver the composed character once.
+        return true;
     }
     let chord = KeyChord { mods, key };
     let mut detach = false;
@@ -1430,6 +1701,7 @@ fn copy_selection_to_clipboard(hwnd: Hwnd) {
         }
         let pointer = GlobalLock(memory) as *mut u16;
         if pointer.is_null() {
+            GlobalFree(memory);
             CloseClipboard();
             return;
         }
@@ -1437,6 +1709,7 @@ fn copy_selection_to_clipboard(hwnd: Hwnd) {
         GlobalUnlock(memory);
         EmptyClipboard();
         if SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+            GlobalFree(memory);
             CloseClipboard();
             return;
         }
@@ -1501,7 +1774,7 @@ fn paste_clipboard(hwnd: Hwnd) {
             CloseClipboard();
             WINDOW_STATE.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
-                    state.upload_paths(paths);
+                    state.handle_paths(paths);
                 }
             });
             return;

@@ -410,7 +410,8 @@ THE SYSTEM SHALL start the local session owner and wait for readiness before exe
 
 ### R64 — Native selection copy
 
-WHEN text is selected in the native client and the copy shortcut (`ctrl+shift+c`) is pressed
+WHEN text is selected in the native client and the copy shortcut (`ctrl+shift+c` or `ctrl+insert`)
+is pressed
 THE SYSTEM SHALL copy the selected terminal text to the system clipboard.
 
 ### R65 — Stable pane identity
@@ -531,6 +532,39 @@ WHEN an upload starts
 THE SYSTEM SHALL create its temporary file exclusively in the upload directory with create-new
 semantics and remove it on abort, failure or after the final file is in place.
 
+### R85 — Native click focus
+
+WHEN the user clicks a pane in the native client
+THE SYSTEM SHALL focus that pane and route subsequent keyboard and terminal input to it.
+
+### R86 — Native mouse input
+
+WHILE the focused pane's terminal application has mouse reporting enabled
+THE SYSTEM SHALL deliver button, motion, modifier and wheel events to that application in its
+active reporting format; otherwise THE SYSTEM SHALL keep native drag selection and wheel
+scrollback, and Shift-drag SHALL remain native selection while reporting is active.
+
+### R87 — Bracketed paste framing
+
+WHEN text or local paths are pasted or dropped in the native client
+THE SYSTEM SHALL bypass the keymap and wrap the payload in bracketed-paste markers only when the
+focused terminal has bracketed paste mode enabled.
+
+### R88 — Local drop and clipboard path insertion
+
+WHEN files or directories are dropped, or a file list is pasted from the clipboard, on the native
+client in a local session
+THE SYSTEM SHALL insert their shell-quoted local paths into the focused pane; in a remote SSH
+session files still upload per R21–R25.
+
+### R89 — Native keyboard input
+
+WHEN the native client receives printable Unicode (including surrogate pairs and AltGr), control
+or Alt chords, navigation/function keys, or copy/paste shortcuts
+THE SYSTEM SHALL deliver the corresponding terminal input to the focused pane, copy selected text
+with `ctrl+shift+c` or `ctrl+insert`, and paste system clipboard text with `ctrl+v`,
+`ctrl+shift+v` or `shift+insert`.
+
 ## Non-goals
 
 | Not doing | Because |
@@ -538,14 +572,13 @@ semantics and remove it on abort, failure or after the final file is in place.
 | built-in AI agents, agent orchestration, prompt/chat panes, workflow dashboards, cloud accounts, sync | termina is deliberately not an agentic terminal multiplexer; the brief forbids AI/cloud features and clutter |
 | describing or marketing termina as an agentic terminal multiplexer | the product is simple and capable, not an agent harness |
 | sidebars, drawers, status bars, session badges, a persistent session list | the brief requires zero session indicators; sessions are addressed by name |
-| local file-drop copy or upload | the brief asks for automatic upload only on remote SSH targets |
+| local file upload or copy | local drops and file-list pastes insert shell-quoted paths (R88); only remote SSH targets upload (R21) |
 | multiple attached viewers on one session | not requested; one attached client keeps keymap and viewport state unambiguous, but headless control connections are allowed and do not count as attached |
 | session resurrection after a daemon/server restart or machine reboot | that restart or reboot ends the processes; no tabs, processes, layouts, scrollback or terminal contents are restored from disk (R47) |
 | manual split-direction, ratio-resize, zoom or floating-pane commands | panes auto-tile BSP-style from the single new-pane action; no layout command surface or clutter |
 | starting a pane without its shell (`pane new -- command`) | panes run the resolved shell; commands are sent with `pane run` |
 | controlling arbitrary connected apps or a plugin automation API like Rex app control | termina commands only its own sessions, panes and processes |
 | JSON or coloured CLI output | headless output stays plain line-oriented text/tab-separated fields for simple scripting; no serialization dependency |
-| mouse reporting to PTY applications | not in the brief; native drag selection is client-side only |
 | configuration hot reload | config is read once at startup |
 | configurable action set or runtime keymap editing | the action set is fixed by the product; bindings are configured at startup |
 | translations | the repository has no localization and the brief asks for none |
@@ -561,7 +594,7 @@ semantics and remove it on abort, failure or after the final file is in place.
 | Who owns appearance config on a remote attach? | the local client owns chrome, font, colours, opacity and tab-bar edge; the remote session owner owns shell and upload directory | decided |
 | What happens when the configured shell is missing? | fall back through the documented order, never fail if any shell exists | decided: yes |
 | What happens when a second client attaches to a busy session? | reject with a message and leave the session untouched | decided |
-| Are local file drops uploaded? | no; remote SSH targets only | decided: no |
+| Are local file drops uploaded? | no; local drops and file-list pastes insert quoted local paths (R88), while remote SSH targets upload (R21) | decided: local path, remote upload |
 | Is config parsing strict? | yes: unknown keys, bad types, out-of-range values and bad key bindings fail startup | decided: yes |
 | May a single-stroke binding be a bare printable key? | no; single-stroke bindings need ctrl or alt or be a function key, so typing is never stolen; bare keys are valid only as the second stroke of a leader binding | decided: no bare printable single-stroke keys |
 | Which keybinding actions exist? | `new-tab`, `new-pane`, `next-tab`, `prev-tab`, `select-tab-1`…`select-tab-9`, `close-tab`, `next-pane`, `close-pane`, `detach` | decided |
