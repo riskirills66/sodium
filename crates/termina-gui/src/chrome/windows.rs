@@ -253,6 +253,8 @@ unsafe extern "system" {
         pitch_and_family: u32,
         face: *const u16,
     ) -> Hfont;
+    fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+    fn DeleteDC(hdc: Hdc) -> i32;
     fn SelectObject(hdc: Hdc, object: Hgdiobj) -> Hgdiobj;
     fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
     fn SetTextColor(hdc: Hdc, color: u32) -> u32;
@@ -265,6 +267,7 @@ unsafe extern "system" {
         flags: u32,
     ) -> u32;
     fn GetTextFaceW(hdc: Hdc, count: i32, face: *mut u16) -> i32;
+    fn GetTextExtentPoint32W(hdc: Hdc, text: *const u16, count: i32, size: *mut Size) -> i32;
     fn FillRect(hdc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
     fn StretchDIBits(
         hdc: Hdc,
@@ -459,28 +462,10 @@ impl WindowState {
         let first = utf16.first().copied().unwrap_or(b' ' as u16);
         let font_height = -i32::from(self.theme.font_px());
         for family in &families {
-            let font = *self.fonts.entry(family.clone()).or_insert_with(|| {
-                let face = wide(family);
-                // SAFETY: face is a NUL-terminated wide string valid for the call.
-                unsafe {
-                    CreateFontW(
-                        font_height,
-                        0,
-                        0,
-                        0,
-                        400,
-                        0,
-                        0,
-                        0,
-                        1,
-                        0,
-                        0,
-                        CLEARTYPE_QUALITY,
-                        FIXED_PITCH | FF_MODERN,
-                        face.as_ptr(),
-                    )
-                }
-            });
+            let font = *self
+                .fonts
+                .entry(family.clone())
+                .or_insert_with(|| create_named_font(family, font_height));
             if font.is_null() {
                 continue;
             }
@@ -813,8 +798,8 @@ fn run_window_loop(
     };
     let style = chrome::win32_style(chrome_enabled) | chrome::WS_VISIBLE;
     let ex_style = chrome::win32_ex_style(chrome_enabled, opacity);
-    let width = i32::from(cw) * 80;
-    let height = i32::from(ch) * 24;
+    let width = cw * 80;
+    let height = ch * 24;
     // SAFETY: class_name/title are NUL-terminated wide strings; widths are positive.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -1491,6 +1476,14 @@ mod tests {
                 .iter()
                 .all(|family| !family.eq_ignore_ascii_case("monospace"))
         );
+    }
+
+    #[test]
+    fn zoom_steps_clamp_temporary_font_size() {
+        assert_eq!(zoomed_font_size(13.0, ZOOM_STEP), 14.0);
+        assert_eq!(zoomed_font_size(13.0, -ZOOM_STEP), 12.0);
+        assert_eq!(zoomed_font_size(MAX_FONT_SIZE, ZOOM_STEP), MAX_FONT_SIZE);
+        assert_eq!(zoomed_font_size(MIN_FONT_SIZE, -ZOOM_STEP), MIN_FONT_SIZE);
     }
 
     #[test]
