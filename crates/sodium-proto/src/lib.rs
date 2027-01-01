@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_CELL_TEXT_LEN: usize = 16 * 1024;
 pub const MAX_UPLOAD_CHUNK_LEN: usize = 64 * 1024;
@@ -14,7 +14,6 @@ pub const TAB_BAR_ROWS: u8 = 1;
 /// Error envelope codes.
 pub mod error_code {
     pub const BAD_HANDSHAKE: u16 = 1;
-    pub const SESSION_BUSY: u16 = 2;
     pub const INVALID_MESSAGE: u16 = 3;
     pub const UPLOAD_FAILED: u16 = 4;
     pub const SHELL_UNAVAILABLE: u16 = 5;

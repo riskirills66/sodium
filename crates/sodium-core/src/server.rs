@@ -648,7 +648,6 @@ fn compose_for_client(
 fn session_error_to_proto(error: &SessionError) -> (u16, String) {
     let message = error.to_string();
     let code = match error {
-        SessionError::Busy(_) => error_code::SESSION_BUSY,
         SessionError::NoShell => error_code::SHELL_UNAVAILABLE,
         SessionError::Backend(_) => error_code::DAEMON_IO,
         SessionError::InvalidName(_)
@@ -2428,33 +2427,12 @@ mod tests {
         drop(first);
         wait_session_attached(&endpoint, "default", false).await;
 
-        // Busy: a second attach while a client is attached is rejected with code 2.
         let mut busy = connect(&endpoint).await;
         attach(&mut busy, "default", 60, 12, false).await;
         let mut second = connect(&endpoint).await;
-        send(
-            &mut second,
-            Message::Hello(Hello {
-                version: PROTOCOL_VERSION,
-                session: "default".to_string(),
-                cols: 60,
-                rows: 12,
-                cell_metrics: CellMetrics::default(),
-                viewport: ViewportMetrics::default(),
-                tabs_position: tabs_position::TOP,
-                kitty_graphics: false,
-            }),
-        )
-        .await;
-        match recv(&mut second).await.expect("busy error") {
-            Message::Error(error) => {
-                assert_eq!(error.code, error_code::SESSION_BUSY);
-                assert_eq!(error.message, "session 'default' is already attached");
-            }
-            other => panic!("expected busy error, got {other:?}"),
-        }
-        drop(busy);
+        attach(&mut second, "default", 60, 12, false).await;
         drop(second);
+        drop(busy);
         wait_session_attached(&endpoint, "default", false).await;
 
         // Detach leaves the session running; reattach resumes its output unchanged (R3).
@@ -2722,26 +2700,9 @@ mod tests {
             matches!(m, Message::Full(_) | Message::Cells(_))
         })
         .await;
-        // Another attach is still busy because the slot is held by `attached`.
+        // Another viewer can attach alongside `attached`.
         let mut busy = connect(&endpoint).await;
-        send(
-            &mut busy,
-            Message::Hello(Hello {
-                version: PROTOCOL_VERSION,
-                session: "work".to_string(),
-                cols: 60,
-                rows: 12,
-                cell_metrics: CellMetrics::default(),
-                viewport: ViewportMetrics::default(),
-                tabs_position: tabs_position::TOP,
-                kitty_graphics: false,
-            }),
-        )
-        .await;
-        match recv(&mut busy).await.expect("busy") {
-            Message::Error(error) => assert_eq!(error.code, error_code::SESSION_BUSY),
-            other => panic!("expected busy error, got {other:?}"),
-        }
+        attach(&mut busy, "work", 60, 12, false).await;
         drop(busy);
 
         // Pane input run and key through control.

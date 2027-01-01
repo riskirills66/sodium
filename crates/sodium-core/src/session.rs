@@ -45,7 +45,6 @@ pub enum FocusDirection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionError {
     InvalidName(String),
-    Busy(String),
     NotFound(String),
     Duplicate(String),
     NoShell,
@@ -61,7 +60,6 @@ impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SessionError::InvalidName(name) => write!(f, "session name '{name}' is invalid"),
-            SessionError::Busy(name) => write!(f, "session '{name}' is already attached"),
             SessionError::NotFound(name) => write!(f, "session '{name}' not found"),
             SessionError::Duplicate(name) => write!(f, "session '{name}' already exists"),
             SessionError::NoShell => f.write_str(shell::NO_USABLE_SHELL),
@@ -409,7 +407,7 @@ pub struct Session {
     tabs: Vec<Tab>,
     panes: HashMap<u32, Pane>,
     active_tab: usize,
-    attached: bool,
+    viewers: u32,
     grid_cols: u16,
     grid_rows: u16,
     cell_metrics: CellMetrics,
@@ -431,7 +429,7 @@ impl Session {
     }
 
     pub fn is_attached(&self) -> bool {
-        self.attached
+        self.viewers > 0
     }
 
     pub fn tab_count(&self) -> usize {
@@ -1356,18 +1354,15 @@ impl SessionManager {
             ));
         }
         if let Some(session) = self.sessions.get_mut(name) {
-            if session.attached {
-                return Err(SessionError::Busy(name.to_string()));
-            }
             session.resize(cols, rows)?;
-            session.attached = true;
+            session.viewers = session.viewers.saturating_add(1);
             return Ok(AttachInfo {
                 pane_id: session.active_pane_id(),
                 created: false,
             });
         }
 
-        let pane_id = self.create_session_storage(name, cols, rows, true)?;
+        let pane_id = self.create_session_storage(name, cols, rows, 1)?;
         Ok(AttachInfo {
             pane_id,
             created: true,
@@ -1385,7 +1380,7 @@ impl SessionManager {
                 "terminal dimensions must be non-zero".to_string(),
             ));
         }
-        self.create_session_storage(name, cols, rows, false)
+        self.create_session_storage(name, cols, rows, 0)
     }
 
     fn create_session_storage(
@@ -1393,7 +1388,7 @@ impl SessionManager {
         name: &str,
         cols: u16,
         rows: u16,
-        attached: bool,
+        viewers: u32,
     ) -> Result<u32, SessionError> {
         let area = content_rect(cols, rows, TabsPosition::Top);
         let pane_cols = area.width.max(1);
@@ -1407,7 +1402,7 @@ impl SessionManager {
             tabs: vec![Tab::new(pane_id)],
             panes: HashMap::from([(pane_id, pane)]),
             active_tab: 0,
-            attached,
+            viewers,
             grid_cols: cols,
             grid_rows: rows,
             cell_metrics: CellMetrics::default(),
@@ -1471,10 +1466,10 @@ impl SessionManager {
         crate::command::dispatch(self, session, line)
     }
 
-    /// Release the attached client slot while keeping the session's processes alive (R3).
+    /// Release one attached viewer while keeping the session's processes alive (R9).
     pub fn detach(&mut self, name: &str) -> Result<(), SessionError> {
         let session = self.session_mut_named(name)?;
-        session.attached = false;
+        session.viewers = session.viewers.saturating_sub(1);
         Ok(())
     }
 
@@ -2041,17 +2036,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_attach_is_busy_and_detach_allows_reattach() {
+    async fn session_multi_attach_and_detach_counts() {
         let mut manager = SessionManager::new(None);
         let first = manager.attach("work", 80, 24).expect("attach");
-        let error = manager.attach("work", 80, 24).unwrap_err();
-        assert_eq!(error.to_string(), "session 'work' is already attached");
-        assert_eq!(error, SessionError::Busy("work".to_string()));
-        assert!(manager.session("work").unwrap().is_attached());
-
-        manager.detach("work").expect("detach");
-        assert!(!manager.session("work").unwrap().is_attached());
-        let second = manager.attach("work", 100, 30).expect("reattach");
+        let second = manager.attach("work", 100, 30).expect("second attach");
         assert!(!second.created);
         assert_eq!(second.pane_id, first.pane_id);
         assert!(manager.session("work").unwrap().is_attached());
@@ -2060,9 +2048,25 @@ mod tests {
             .unwrap()
             .snapshot_active()
             .unwrap();
-        assert_eq!(snapshot.cols, 100);
-        assert_eq!(snapshot.rows, 29);
+        assert_eq!((snapshot.cols, snapshot.rows), (100, 29));
+
+        manager.detach("work").expect("detach first viewer");
+        assert!(manager.session("work").unwrap().is_attached());
+        manager.detach("work").expect("detach last viewer");
+        assert!(!manager.session("work").unwrap().is_attached());
+        manager.detach("work").expect("detach below zero");
+        assert!(!manager.session("work").unwrap().is_attached());
+
+        let third = manager.attach("work", 100, 30).expect("reattach");
+        assert!(!third.created);
+        assert_eq!(third.pane_id, first.pane_id);
+        assert!(manager.session("work").unwrap().is_attached());
+
+        // Control-created sessions start unattached and are not viewers (R20).
+        manager.new_session("control", 80, 24).expect("control session");
+        assert!(!manager.session("control").unwrap().is_attached());
         manager.close_session("work").expect("close");
+        manager.close_session("control").expect("close");
     }
 
     #[tokio::test]
@@ -2895,7 +2899,7 @@ mod tests {
             tabs: (1..=MAX_TABS as u32).map(Tab::new).collect(),
             panes: HashMap::new(),
             active_tab: 0,
-            attached: false,
+            viewers: 0,
             grid_cols: 80,
             grid_rows: 24,
             cell_metrics: CellMetrics::default(),
