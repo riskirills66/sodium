@@ -77,6 +77,7 @@ pub struct Theme {
     pub selection: Rgb,
     pub palette: [Rgb; 16],
     pub opacity: f64,
+    pub unfocused_dim: f64,
 }
 
 impl Theme {
@@ -89,6 +90,7 @@ impl Theme {
             selection: config.colors.selection,
             palette: config.colors.palette,
             opacity: config.background.opacity,
+            unfocused_dim: config.colors.unfocused_dim,
         }
     }
 
@@ -120,6 +122,23 @@ pub fn resolve_color(color: Color, palette: &[Rgb; 16], default: Rgb) -> Rgb {
         Color::Indexed(index) => resolve_indexed(index, palette),
         Color::Rgb(r, g, b) => Rgb::new(r, g, b),
     }
+}
+
+/// Blend `color` toward `background` by `amount` (0 = unchanged, 1 = background).
+pub fn dim_color(color: Rgb, background: Rgb, amount: f64) -> Rgb {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount <= 0.0 {
+        return color;
+    }
+    let factor = 1.0 - amount;
+    let blend = |value: u8, base: u8| -> u8 {
+        (f64::from(base) + (f64::from(value) - f64::from(base)) * factor).round() as u8
+    };
+    Rgb::new(
+        blend(color.r, background.r),
+        blend(color.g, background.g),
+        blend(color.b, background.b),
+    )
 }
 
 /// Standard xterm-256 fallback for indices above the 16 configured palette entries.
@@ -836,5 +855,20 @@ mod tests {
         // Bottom-up DIB: bottom row first, BGRA byte order.
         assert_eq!(&stored.bgra[0..4], &[255, 0, 0, 255]);
         assert_eq!(&stored.bgra[8..12], &[0, 0, 255, 255]);
+    }
+    #[test]
+    fn dims_colors_toward_background_for_unfocused_panes() {
+        let bg = Rgb::new(10, 20, 30);
+        assert_eq!(
+            dim_color(Rgb::new(110, 120, 130), bg, 0.0),
+            Rgb::new(110, 120, 130)
+        );
+        assert_eq!(dim_color(Rgb::new(110, 120, 130), bg, 1.0), bg);
+        let half = dim_color(Rgb::new(110, 120, 130), bg, 0.5);
+        assert_eq!(half, Rgb::new(60, 70, 80));
+        let mut config = Config::default();
+        config.colors.unfocused_dim = 0.3;
+        let theme = Theme::from_config(&config);
+        assert_eq!(theme.unfocused_dim, 0.3);
     }
 }

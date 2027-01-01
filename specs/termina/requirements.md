@@ -26,10 +26,11 @@ capture terminal output without opening a window or a TUI.
 
 ## Product stance
 
-- **Simple but capable.** The surface stays small and focused: tabs, auto-tiled panes, a
-  cell-rendered tab bar, config, Kitty graphics, remote upload and headless CLI control of
-  sessions, panes and the processes inside them. Every feature must earn its screen space and code
-  against a concrete terminal-user need; headless capability adds commands, not UI.
+- **Simple but capable.** The surface stays small and focused: tabs, auto-tiled panes, one
+  cell-rendered status/tab row, config (TOML plus optional Lua overrides/plugins), Kitty graphics,
+  remote upload, a tmux-like command prompt and headless CLI control of sessions, panes and the
+  processes inside them. Every feature must earn its screen space and code against a concrete
+  terminal-user need; headless capability adds commands, not extra panels.
 - **BSP-style panes.** One new-pane action tiles automatically from the focused pane: when that
   pane is at least as wide as tall, the new pane opens to its right; when it is taller than wide,
   the new pane opens below it. There are no manual split-direction or layout commands.
@@ -94,15 +95,17 @@ the OS supports it) and remove the tab from the tab bar.
 WHEN the last tab of a session is closed
 THE SYSTEM SHALL end the session.
 
-### R9 — Cell-rendered tab bar
+### R9 — Cell-rendered status/tab row
 
-THE SYSTEM SHALL render the tab bar as character cells inside the terminal grid using the
-rendering client's terminal font, never as a separate UI widget.
+THE SYSTEM SHALL render the tab labels and any configured status line as character cells inside
+the terminal grid using the rendering client's terminal font, never as a separate UI widget. Tab
+labels remain ordinal until renamed; unfocused panes may be dimmed by `colors.unfocused_dim`.
 
 ### R10 — No surrounding UI
 
-THE SYSTEM SHALL NOT display sidebars, persistent session lists, status widgets or session-count
-badges.
+THE SYSTEM SHALL NOT display sidebars, persistent session lists, dashboards, session-count badges
+or a separate status HUD; configured status widgets appear only inside the single cell-rendered
+status/tab row.
 
 ### R11 — No telemetry
 
@@ -573,13 +576,13 @@ with `ctrl+shift+c` or `ctrl+insert`, and paste system clipboard text with `ctrl
 |---|---|
 | built-in AI agents, agent orchestration, prompt/chat panes, workflow dashboards, cloud accounts, sync | termina is deliberately not an agentic terminal multiplexer; the brief forbids AI/cloud features and clutter |
 | describing or marketing termina as an agentic terminal multiplexer | the product is simple and capable, not an agent harness |
-| sidebars, drawers, status bars, session badges, a persistent session list | the brief requires zero session indicators; sessions are addressed by name |
+| sidebars, drawers, separate status bars/HUD, dashboards, session badges, a persistent session list | the brief requires zero session indicators; sessions are addressed by name; configured widgets live only in the single cell status/tab row |
 | local file upload or copy | local drops and file-list pastes insert shell-quoted paths (R88); only remote SSH targets upload (R21) |
 | multiple attached viewers on one session | not requested; one attached client keeps keymap and viewport state unambiguous, but headless control connections are allowed and do not count as attached |
 | session resurrection after a daemon/server restart or machine reboot | that restart or reboot ends the processes; no tabs, processes, layouts, scrollback or terminal contents are restored from disk (R47) |
 | manual split-direction, ratio-resize, zoom or floating-pane commands | panes auto-tile BSP-style from the single new-pane action; no layout command surface or clutter |
 | starting a pane without its shell (`pane new -- command`) | panes run the resolved shell; commands are sent with `pane run` |
-| controlling arbitrary connected apps or a plugin automation API like Rex app control | termina commands only its own sessions, panes and processes |
+| controlling arbitrary connected apps or a plugin automation API like Rex app control | termina commands only its own sessions, panes and processes; local Lua plugins are user scripts under the config directory, not an app-automation platform or marketplace |
 | JSON or coloured CLI output | headless output stays plain line-oriented text/tab-separated fields for simple scripting; no serialization dependency |
 | configuration hot reload | config is read once at startup |
 | configurable action set or runtime keymap editing | the action set is fixed by the product; bindings are configured at startup |

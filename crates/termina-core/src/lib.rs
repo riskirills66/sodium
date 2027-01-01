@@ -1,13 +1,16 @@
+pub mod command;
 pub mod compositor;
 pub mod config;
 pub mod control;
 pub mod graphics;
 pub mod keymap;
 pub mod layout;
+pub mod lua;
 pub mod pty;
 pub mod server;
 pub mod session;
 pub mod shell;
+pub mod status;
 pub mod tabs;
 pub mod terminal;
 pub mod transport;

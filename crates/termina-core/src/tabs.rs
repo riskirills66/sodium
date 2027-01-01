@@ -12,6 +12,7 @@ pub const MAX_PANES_PER_SESSION: usize = 64;
 pub struct Tab {
     layout: Layout,
     focused: u32,
+    title: String,
 }
 
 impl Tab {
@@ -19,7 +20,16 @@ impl Tab {
         Self {
             layout: Layout::leaf(pane_id),
             focused: pane_id,
+            title: String::new(),
         }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn set_title(&mut self, title: String) {
+        self.title = title;
     }
 
     pub fn layout(&self) -> &Layout {

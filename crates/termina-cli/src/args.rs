@@ -49,6 +49,17 @@ pub fn parse(args: &[String]) -> Result<CommandLine, CliError> {
     if rest[0] == "pane" {
         return parse_pane(&rest[1..], ssh);
     }
+    if rest[0] == "command" {
+        if rest.len() < 3 {
+            return Err(usage("command <session> <line>"));
+        }
+        let session = validate_session(&rest[1])?;
+        let line = rest[2..].join(" ");
+        return Ok(CommandLine::Control {
+            action: ControlAction::Command { session, line },
+            ssh,
+        });
+    }
     parse_attach(&rest, ssh)
 }
 
@@ -167,6 +178,15 @@ fn parse_session(args: &[String], ssh: Option<String>) -> Result<CommandLine, Cl
                 name: validate_session(name)?,
             }
         }
+        "rename" => {
+            if rest.len() != 2 {
+                return Err(usage("session rename <name> <new-name>"));
+            }
+            ControlAction::SessionRename {
+                name: validate_session(&rest[0])?,
+                new_name: validate_session(&rest[1])?,
+            }
+        }
         other => return Err(usage(format!("unknown session subcommand '{other}'"))),
     };
     Ok(CommandLine::Control { action, ssh })
@@ -200,6 +220,26 @@ fn parse_tab(args: &[String], ssh: Option<String>) -> Result<CommandLine, CliErr
                 ControlAction::TabSelect { session, index }
             } else {
                 ControlAction::TabClose { session, index }
+            }
+        }
+        "rename" => {
+            if rest.len() < 3 {
+                return Err(usage("tab rename <session> <index|active> <title>"));
+            }
+            let session = validate_session(&rest[0])?;
+            let index = if rest[1] == "active" {
+                None
+            } else {
+                Some(parse_u16(&rest[1], "tab index")?)
+            };
+            let title = rest[2..].join(" ");
+            if title.trim().is_empty() {
+                return Err(usage("tab rename <session> <index|active> <title>"));
+            }
+            ControlAction::TabRename {
+                session,
+                index,
+                title,
             }
         }
         other => return Err(usage(format!("unknown tab subcommand '{other}'"))),
@@ -561,6 +601,51 @@ mod tests {
                 ssh: None
             }
         );
+        assert_eq!(
+            parse_ok(&["session", "rename", "old", "new"]),
+            CommandLine::Control {
+                action: ControlAction::SessionRename {
+                    name: "old".to_string(),
+                    new_name: "new".to_string()
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["tab", "rename", "s", "active", "build logs"]),
+            CommandLine::Control {
+                action: ControlAction::TabRename {
+                    session: "s".to_string(),
+                    index: None,
+                    title: "build logs".to_string()
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["tab", "rename", "s", "2", "tests"]),
+            CommandLine::Control {
+                action: ControlAction::TabRename {
+                    session: "s".to_string(),
+                    index: Some(2),
+                    title: "tests".to_string()
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["command", "work", "rename-tab", "build"]),
+            CommandLine::Control {
+                action: ControlAction::Command {
+                    session: "work".to_string(),
+                    line: "rename-tab build".to_string()
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(parse_err(&["tab", "rename", "s", "active", ""]).code, 2);
+        assert_eq!(parse_err(&["session", "rename", "only"]).code, 2);
+        assert_eq!(parse_err(&["command", "work"]).code, 2);
         assert_eq!(parse_err(&["tab", "select", "s", "x"]).code, 2);
         assert_eq!(parse_err(&["session", "new", "-bad"]).code, 2);
         assert_eq!(parse_err(&["session", "list", "extra"]).code, 2);

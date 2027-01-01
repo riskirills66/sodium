@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use termina_proto::{
     Cell, Cells, Command, ControlResult, ControlValue, Cursor, Error, Full, GraphicsImage,
@@ -80,12 +80,15 @@ impl Server {
     /// Bind the local endpoint and prepare the session manager from loaded config.
     pub fn bind(endpoint: &Path, config: &Config) -> io::Result<Self> {
         let listener = Listener::bind(endpoint)?;
+        let manager = SessionManager::from_config(config)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let shared = Shared {
-            sessions: ControlCore::new(SessionManager::new(config.shell.clone())),
+            sessions: ControlCore::new(manager),
             upload: config.upload.clone(),
             attached: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shutdown: Arc::new(Notify::new()),
             had_session: Arc::new(AtomicBool::new(false)),
+            status_tick: Arc::new(std::sync::Mutex::new(None)),
         };
         Ok(Self { listener, shared })
     }
@@ -140,13 +143,36 @@ struct Shared {
     attached: Arc<std::sync::Mutex<HashMap<String, Arc<ClientWake>>>>,
     shutdown: Arc<Notify>,
     had_session: Arc<AtomicBool>,
+    status_tick: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl Shared {
     fn register_attached(&self, name: String, wake: Arc<ClientWake>) {
+        wake.set_session_name(&name);
         if let Ok(mut map) = self.attached.lock() {
             map.insert(name, wake);
         }
+    }
+
+    async fn rename_attached(&self, old: &str, new: &str) -> Option<Arc<ClientWake>> {
+        let wake = if let Ok(mut map) = self.attached.lock() {
+            let wake = map.remove(old);
+            if let Some(wake) = &wake {
+                wake.set_session_name(new);
+                map.insert(new.to_string(), wake.clone());
+            }
+            wake
+        } else {
+            None
+        };
+        if let Some(wake) = &wake {
+            let _ = wake
+                .write_messages(&[Message::SessionRenamed {
+                    name: new.to_string(),
+                }])
+                .await;
+        }
+        wake
     }
 
     fn unregister_attached(&self, name: &str, wake: &Arc<ClientWake>) {
@@ -198,6 +224,20 @@ impl Shared {
     async fn pump_all(&self) {
         let mut changed_names: Vec<String> = Vec::new();
         let mut ended_names: Vec<String> = Vec::new();
+        let refresh_status = {
+            let now = Instant::now();
+            match self.status_tick.lock() {
+                Ok(mut last) => {
+                    let due =
+                        last.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(500));
+                    if due {
+                        *last = Some(now);
+                    }
+                    due
+                }
+                Err(_) => false,
+            }
+        };
         {
             let mut manager = self.sessions.manager().lock().await;
             let names: Vec<String> = manager
@@ -207,6 +247,12 @@ impl Shared {
                 .collect();
             for name in names {
                 let mut changed = false;
+                if refresh_status
+                    && let Some(session) = manager.session_mut(&name)
+                    && session.refresh_status()
+                {
+                    changed = true;
+                }
                 let pane_ids = match manager.session(&name) {
                     Some(session) => session.pane_ids(),
                     None => continue,
@@ -264,6 +310,7 @@ struct ClientWake {
     stopped: AtomicBool,
     notify: Notify,
     writer: SharedWriter,
+    name: std::sync::Mutex<String>,
 }
 
 impl ClientWake {
@@ -273,7 +320,21 @@ impl ClientWake {
             stopped: AtomicBool::new(false),
             notify: Notify::new(),
             writer,
+            name: std::sync::Mutex::new(String::new()),
         }
+    }
+
+    fn set_session_name(&self, name: &str) {
+        if let Ok(mut current) = self.name.lock() {
+            *current = name.to_string();
+        }
+    }
+
+    fn session_name(&self) -> String {
+        self.name
+            .lock()
+            .map(|name| name.clone())
+            .unwrap_or_default()
     }
 
     fn wake(&self) {
@@ -561,7 +622,8 @@ fn session_error_to_proto(error: &SessionError) -> (u16, String) {
         | SessionError::Limit(_)
         | SessionError::Layout(_)
         | SessionError::PaneNotFound { .. }
-        | SessionError::TabNotFound { .. } => error_code::INVALID_MESSAGE,
+        | SessionError::TabNotFound { .. }
+        | SessionError::InvalidTabTitle(_) => error_code::INVALID_MESSAGE,
     };
     (code, message)
 }
@@ -592,6 +654,8 @@ fn control_session_name(action: &termina_proto::ControlAction) -> Option<&str> {
         | A::PaneInput { session, .. }
         | A::PaneKey { session, .. }
         | A::PaneCapture { session, .. } => Some(session),
+        A::SessionRename { name, .. } => Some(name),
+        A::TabRename { session, .. } | A::Command { session, .. } => Some(session),
     }
 }
 
@@ -769,6 +833,7 @@ async fn handle_attach(
                         .resize_px(hello.cols, hello.rows, hello.cell_w_px, hello.cell_h_px)
                         .and_then(|_| session.set_tabs_position(tabs_position))
                         .and_then(|_| {
+                            session.refresh_status();
                             session.graphics_mut().reset_attach();
                             compose_for_client(session, hello.kitty_graphics)
                         })
@@ -896,6 +961,10 @@ async fn cleanup_attached(name: &str, wake: &Arc<ClientWake>, shared: &Shared) {
 }
 
 async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
+    let live_name = state.wake.session_name();
+    if !live_name.is_empty() {
+        state.name = live_name;
+    }
     let composed = {
         let mut manager = shared.sessions.manager().lock().await;
         let Some(session) = manager.session_mut(&state.name) else {
@@ -928,6 +997,10 @@ async fn process_attached(
     shared: &Shared,
     message: Message,
 ) -> AttachedAction {
+    let live_name = state.wake.session_name();
+    if !live_name.is_empty() {
+        state.name = live_name;
+    }
     match message {
         Message::Input { bytes } => {
             let result = {
@@ -987,6 +1060,7 @@ async fn process_attached(
             }
         }
         Message::Command(command) => handle_command(state, shared, command).await,
+        Message::CommandLine { line } => handle_command_line(state, shared, &line).await,
         Message::Resize(resize) => {
             if resize.cols == 0
                 || resize.rows == 0
@@ -1394,6 +1468,72 @@ async fn handle_command(state: &ClientState, shared: &Shared, command: Command) 
     }
 }
 
+async fn handle_command_line(
+    state: &mut ClientState,
+    shared: &Shared,
+    line: &str,
+) -> AttachedAction {
+    let result = {
+        let mut manager = shared.sessions.manager().lock().await;
+        manager.dispatch_command(&state.name, line)
+    };
+    let reply = match result {
+        Ok(reply) => reply,
+        Err(message) => {
+            let _ = state
+                .wake
+                .write_messages(&[Message::CommandResult {
+                    ok: false,
+                    message,
+                    detach: false,
+                }])
+                .await;
+            return AttachedAction::Continue;
+        }
+    };
+    if let Some((old, new)) = &reply.renamed_session {
+        let _ = shared.rename_attached(old, new).await;
+        state.name = new.clone();
+    }
+    {
+        let mut manager = shared.sessions.manager().lock().await;
+        if let Some(session) = manager.session_mut(&state.name) {
+            session.refresh_status();
+        }
+    }
+    let _ = state
+        .wake
+        .write_messages(&[Message::CommandResult {
+            ok: true,
+            message: reply.message,
+            detach: reply.detach,
+        }])
+        .await;
+    if let Some(ended) = reply.ended_session {
+        shared.unregister_attached(&ended, &state.wake);
+        shared.unregister_attached(&state.name, &state.wake);
+        state
+            .wake
+            .terminate(Message::Error(Error::new(
+                error_code::SESSION_ENDED,
+                "session ended",
+            )))
+            .await;
+        return AttachedAction::Close;
+    }
+    if reply.detach {
+        shared.unregister_attached(&state.name, &state.wake);
+        let mut manager = shared.sessions.manager().lock().await;
+        if manager.session(&state.name).is_some() {
+            let _ = manager.detach(&state.name);
+        }
+        return AttachedAction::Close;
+    }
+    shared.notify_session(&state.name);
+    state.wake.wake();
+    AttachedAction::Continue
+}
+
 async fn finish_close(
     state: &ClientState,
     shared: &Shared,
@@ -1479,12 +1619,17 @@ async fn handle_control(
                 if creates_session {
                     shared.had_session.store(true, Ordering::SeqCst);
                 }
+                let mut notify_name = target.clone();
+                if let Some((old, new)) = &outcome.renamed_session {
+                    let _ = shared.rename_attached(old, new).await;
+                    notify_name = Some(new.clone());
+                }
                 if let Some(name) = &outcome.ended_session {
                     shared.disconnect_session(name).await;
                 }
                 if outcome.ended_session.is_none()
                     && mutation
-                    && let Some(name) = &target
+                    && let Some(name) = &notify_name
                 {
                     shared.notify_session(name);
                 }
@@ -2610,6 +2755,34 @@ mod tests {
             .await;
         }
         wait_text(&shared, "cmd", Some(active_pane), "scroll-10").await;
+        // Wait for the shell to finish the last command and return to its prompt before scrolling;
+        // matching only the echoed command text can race with later prompt output resetting the
+        // viewport under load.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let session = manager.session_mut("cmd").expect("session");
+                pane_text(session, active_pane)
+            };
+            let output_seen = text.lines().any(|line| line == "scroll-10");
+            let prompt_seen = text
+                .lines()
+                .rev()
+                .find(|line| !line.is_empty())
+                .is_some_and(|line| {
+                    let line = line.trim_end();
+                    line.ends_with('>') || line.ends_with('$') || line.ends_with('#')
+                });
+            if output_seen && prompt_seen {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for scroll-10 prompt, viewport: {text:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let before = control_ok(
             &mut control_stream,
             30,
@@ -2646,6 +2819,177 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_status_row_uses_configured_templates() {
+        let mut config = default_config();
+        config.status.left = "L".to_string();
+        config.status.right = "#{session}:#{tab_index}:#{tab}".to_string();
+        let endpoint = unique_endpoint("status");
+        let (handle, _shared) = start_server(&endpoint, config).await;
+        let mut stream = connect(&endpoint).await;
+        send(
+            &mut stream,
+            Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                session: "stat".to_string(),
+                cols: 40,
+                rows: 6,
+                cell_w_px: 0,
+                cell_h_px: 0,
+                tabs_position: tabs_position::TOP,
+                kitty_graphics: false,
+            }),
+        )
+        .await;
+        let full = match recv(&mut stream).await.expect("hello reply") {
+            Message::HelloOk(_) => recv_until(&mut stream, |m| matches!(m, Message::Full(_))).await,
+            other => panic!("unexpected hello reply: {other:?}"),
+        };
+        let Message::Full(full) = full else {
+            panic!("expected Full");
+        };
+        let row: String = full.cells[..40]
+            .iter()
+            .filter(|cell| cell.width != 0)
+            .map(|cell| cell.text.as_str())
+            .collect();
+        let row = row.trim_end();
+        assert!(row.starts_with("L 1"), "{row:?}");
+        assert!(row.ends_with("stat:1:1"), "{row:?}");
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "stat".to_string(),
+            },
+        )
+        .await;
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_command_line_renames_tabs_and_sessions_and_keeps_connection() {
+        let endpoint = unique_endpoint("cmdline");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut stream = connect(&endpoint).await;
+        attach(&mut stream, "cmd", 40, 10, false).await;
+
+        send(
+            &mut stream,
+            Message::CommandLine {
+                line: "rename-tab build logs".to_string(),
+            },
+        )
+        .await;
+        let result = recv_until(&mut stream, |m| matches!(m, Message::CommandResult { .. })).await;
+        let Message::CommandResult {
+            ok,
+            message,
+            detach,
+        } = result
+        else {
+            panic!("expected CommandResult");
+        };
+        assert!(ok, "{message}");
+        assert!(!detach);
+        assert!(message.contains("build logs"));
+        {
+            let manager = shared.sessions.manager().lock().await;
+            assert_eq!(
+                manager.session("cmd").unwrap().tabs()[0].title(),
+                "build logs"
+            );
+        }
+
+        send(
+            &mut stream,
+            Message::CommandLine {
+                line: "unknown-command".to_string(),
+            },
+        )
+        .await;
+        let result = recv_until(&mut stream, |m| matches!(m, Message::CommandResult { .. })).await;
+        let Message::CommandResult { ok, message, .. } = result else {
+            panic!("expected CommandResult");
+        };
+        assert!(!ok);
+        assert!(message.contains("unknown command"), "{message}");
+
+        send(
+            &mut stream,
+            Message::CommandLine {
+                line: "rename-session renamed".to_string(),
+            },
+        )
+        .await;
+        let mut renamed_seen = false;
+        let result = loop {
+            let message = recv(&mut stream).await.expect("frame");
+            match message {
+                Message::SessionRenamed { name } => {
+                    assert_eq!(name, "renamed");
+                    renamed_seen = true;
+                }
+                Message::CommandResult { .. } => break message,
+                _ => {}
+            }
+        };
+        assert!(renamed_seen);
+        let Message::CommandResult { ok, .. } = result else {
+            panic!("expected CommandResult");
+        };
+        assert!(ok);
+        {
+            let manager = shared.sessions.manager().lock().await;
+            assert!(manager.session("cmd").is_none());
+            let session = manager.session("renamed").expect("renamed session");
+            assert!(session.is_attached());
+            assert_eq!(session.tabs()[0].title(), "build logs");
+        }
+
+        // The attached connection continues to target the renamed session.
+        send(
+            &mut stream,
+            Message::CommandLine {
+                line: "rename-tab 1 final".to_string(),
+            },
+        )
+        .await;
+        let result = recv_until(&mut stream, |m| matches!(m, Message::CommandResult { .. })).await;
+        let Message::CommandResult { ok, .. } = result else {
+            panic!("expected CommandResult");
+        };
+        assert!(ok);
+        {
+            let manager = shared.sessions.manager().lock().await;
+            assert_eq!(
+                manager.session("renamed").unwrap().tabs()[0].title(),
+                "final"
+            );
+        }
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "renamed".to_string(),
+            },
+        )
+        .await;
+        drop(stream);
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("daemon exits")

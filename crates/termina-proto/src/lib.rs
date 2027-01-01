@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_CELL_TEXT_LEN: usize = 16 * 1024;
 pub const MAX_UPLOAD_CHUNK_LEN: usize = 64 * 1024;
@@ -376,6 +376,19 @@ pub enum ControlAction {
         pane: Option<u32>,
         lines: Option<u32>,
     },
+    SessionRename {
+        name: String,
+        new_name: String,
+    },
+    TabRename {
+        session: String,
+        index: Option<u16>,
+        title: String,
+    },
+    Command {
+        session: String,
+        line: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,6 +466,17 @@ pub enum Message {
         col: u16,
     },
     MouseTracking(MouseTracking),
+    CommandLine {
+        line: String,
+    },
+    CommandResult {
+        ok: bool,
+        message: String,
+        detach: bool,
+    },
+    SessionRenamed {
+        name: String,
+    },
     UploadStart(UploadStart),
     UploadChunk {
         id: u32,
@@ -494,6 +518,9 @@ impl Message {
             Message::FocusPane { .. } => 25,
             Message::Mouse { .. } => 26,
             Message::MouseTracking(_) => 27,
+            Message::CommandLine { .. } => 28,
+            Message::CommandResult { .. } => 29,
+            Message::SessionRenamed { .. } => 30,
             Message::UploadStart(_) => 7,
             Message::UploadChunk { .. } => 8,
             Message::UploadEnd { .. } => 9,
@@ -607,6 +634,17 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
             writer.u16(tracking.rows);
             writer.u16(tracking.cols);
         }
+        Message::CommandLine { line } => writer.string(line),
+        Message::CommandResult {
+            ok,
+            message,
+            detach,
+        } => {
+            writer.bool(*ok);
+            writer.string(message);
+            writer.bool(*detach);
+        }
+        Message::SessionRenamed { name } => writer.string(name),
         Message::UploadStart(start) => {
             writer.u32(start.id);
             writer.string(&start.name);
@@ -801,6 +839,17 @@ pub fn decode_body(body: &[u8]) -> Result<Message, ProtoError> {
             rows: reader.u16()?,
             cols: reader.u16()?,
         }),
+        28 => Message::CommandLine {
+            line: reader.string()?,
+        },
+        29 => Message::CommandResult {
+            ok: reader.bool()?,
+            message: reader.string()?,
+            detach: reader.bool()?,
+        },
+        30 => Message::SessionRenamed {
+            name: reader.string()?,
+        },
         7 => Message::UploadStart(UploadStart {
             id: reader.u32()?,
             name: reader.string()?,
@@ -1173,6 +1222,32 @@ impl Writer {
                     None => self.u8(0),
                 }
             }
+            ControlAction::SessionRename { name, new_name } => {
+                self.u8(14);
+                self.string(name);
+                self.string(new_name);
+            }
+            ControlAction::TabRename {
+                session,
+                index,
+                title,
+            } => {
+                self.u8(15);
+                self.string(session);
+                match index {
+                    Some(index) => {
+                        self.u8(1);
+                        self.u16(*index);
+                    }
+                    None => self.u8(0),
+                }
+                self.string(title);
+            }
+            ControlAction::Command { session, line } => {
+                self.u8(16);
+                self.string(session);
+                self.string(line);
+            }
         }
     }
 
@@ -1516,6 +1591,32 @@ impl<'a> Reader<'a> {
                     lines,
                 })
             }
+            14 => Ok(ControlAction::SessionRename {
+                name: self.string()?,
+                new_name: self.string()?,
+            }),
+            15 => {
+                let session = self.string()?;
+                let index = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.u16()?),
+                    other => {
+                        return Err(ProtoError::InvalidPayload(format!(
+                            "invalid option flag {other}"
+                        )));
+                    }
+                };
+                let title = self.string()?;
+                Ok(ControlAction::TabRename {
+                    session,
+                    index,
+                    title,
+                })
+            }
+            16 => Ok(ControlAction::Command {
+                session: self.string()?,
+                line: self.string()?,
+            }),
             other => Err(ProtoError::UnknownTag(other)),
         }
     }
@@ -1664,6 +1765,22 @@ mod tests {
             mods: Mods::default(),
             row: 0,
             col: 0,
+        });
+        roundtrip(Message::CommandLine {
+            line: "rename-tab build".to_string(),
+        });
+        roundtrip(Message::CommandResult {
+            ok: true,
+            message: "renamed".to_string(),
+            detach: false,
+        });
+        roundtrip(Message::CommandResult {
+            ok: false,
+            message: "unknown command 'x'".to_string(),
+            detach: true,
+        });
+        roundtrip(Message::SessionRenamed {
+            name: "renamed".to_string(),
         });
         roundtrip(Message::MouseTracking(MouseTracking {
             enabled: true,
@@ -1901,6 +2018,24 @@ mod tests {
                 session: "work".to_string(),
                 pane: Some(2),
                 lines: Some(10_000),
+            },
+            ControlAction::SessionRename {
+                name: "work".to_string(),
+                new_name: "renamed".to_string(),
+            },
+            ControlAction::TabRename {
+                session: "work".to_string(),
+                index: None,
+                title: "active".to_string(),
+            },
+            ControlAction::TabRename {
+                session: "work".to_string(),
+                index: Some(2),
+                title: "second".to_string(),
+            },
+            ControlAction::Command {
+                session: "work".to_string(),
+                line: "rename-tab build".to_string(),
             },
         ];
         for action in &actions {

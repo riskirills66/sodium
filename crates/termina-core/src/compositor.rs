@@ -4,6 +4,7 @@ use termina_proto as proto;
 
 use crate::config::TabsPosition;
 use crate::layout::{DividerOrientation, Layout, Rect};
+use crate::status::StatusLine;
 use crate::terminal::{Color as TermColor, CursorShape as TermCursorShape, Snapshot};
 
 pub const TAB_BAR_ROWS: u16 = 1;
@@ -88,6 +89,17 @@ pub struct ComposeParams<'a> {
     pub focused_pane: u32,
 }
 
+/// Optional rendering features layered on the base composed grid.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposeOptions {
+    /// Mark cells of unfocused panes with the terminal DIM attribute.
+    pub dim_unfocused: bool,
+    /// Optional title per tab (empty keeps the ordinal label).
+    pub tab_titles: Vec<String>,
+    /// Configured left/right status text rendered on the tab bar row.
+    pub status: StatusLine,
+}
+
 fn blank_cell() -> proto::Cell {
     proto::Cell {
         text: " ".to_string(),
@@ -98,8 +110,17 @@ fn blank_cell() -> proto::Cell {
     }
 }
 
-/// Compose the active tab into a `cols` x `rows` cell grid.
+/// Compose the active tab into a `cols` x `rows` cell grid with default styling.
 pub fn compose(params: &ComposeParams<'_>, panes: &[PaneSnapshot<'_>]) -> ComposedGrid {
+    compose_with(params, panes, &ComposeOptions::default())
+}
+
+/// Compose the active tab, applying status texts, tab titles and unfocused dimming.
+pub fn compose_with(
+    params: &ComposeParams<'_>,
+    panes: &[PaneSnapshot<'_>],
+    options: &ComposeOptions,
+) -> ComposedGrid {
     let ComposeParams {
         cols,
         rows,
@@ -130,10 +151,13 @@ pub fn compose(params: &ComposeParams<'_>, panes: &[PaneSnapshot<'_>]) -> Compos
                 if dest_col >= cols as u32 {
                     continue;
                 }
-                let source = snapshot
+                let mut source = snapshot
                     .cell(row, col)
                     .map(map_cell)
                     .unwrap_or_else(blank_cell);
+                if options.dim_unfocused && pane_rect.pane_id != focused_pane {
+                    source.attrs |= proto::attrs::DIM;
+                }
                 cells[dest_row as usize * cols as usize + dest_col as usize] = source;
             }
         }
@@ -184,9 +208,15 @@ pub fn compose(params: &ComposeParams<'_>, panes: &[PaneSnapshot<'_>]) -> Compos
         }
     }
 
-    // Render the single tab-bar row.
+    // Render the single tab-bar row: optional left status, tabs, right status.
     if let Some(bar_row) = tab_bar_row(rows, position) {
-        let bar = tab_bar_cells(cols, tab_count, active_tab_index);
+        let bar = status_bar_cells(
+            cols,
+            tab_count,
+            active_tab_index,
+            &options.tab_titles,
+            &options.status,
+        );
         for (col, cell) in bar.into_iter().enumerate() {
             cells[bar_row as usize * cols as usize + col] = cell;
         }
@@ -287,32 +317,91 @@ fn divider_glyph(
 /// Labels are 1-based ordinals separated by one space, the active tab is reversed,
 /// and the contiguous window keeps the active tab visible when tabs overflow.
 pub fn tab_bar_cells(width: u16, tab_count: usize, active_index: usize) -> Vec<proto::Cell> {
+    status_bar_cells(width, tab_count, active_index, &[], &StatusLine::default())
+}
+
+fn status_bar_cells(
+    width: u16,
+    tab_count: usize,
+    active_index: usize,
+    titles: &[String],
+    status: &StatusLine,
+) -> Vec<proto::Cell> {
     let width = width as usize;
     let mut cells = vec![blank_cell(); width];
-    if width == 0 || tab_count == 0 {
+    if width == 0 {
         return cells;
     }
+    let left: Vec<char> = status.left.chars().take(width).collect();
+    let right: Vec<char> = status.right.chars().take(width).collect();
+    let text_cell = |ch: char| proto::Cell {
+        text: ch.to_string(),
+        width: 1,
+        fg: proto::Color::Default,
+        bg: proto::Color::Default,
+        attrs: 0,
+    };
+    for (index, ch) in left.iter().enumerate() {
+        cells[index] = text_cell(*ch);
+    }
+    let right_start = width.saturating_sub(right.len());
+    for (index, ch) in right.iter().enumerate() {
+        if right_start + index < width {
+            cells[right_start + index] = text_cell(*ch);
+        }
+    }
+    if tab_count == 0 {
+        return cells;
+    }
+    let tabs_start = if left.is_empty() {
+        0
+    } else {
+        (left.len() + 1).min(width)
+    };
+    let tabs_end = if right.is_empty() {
+        width
+    } else {
+        right_start.saturating_sub(1)
+    };
+    if tabs_start >= tabs_end {
+        return cells;
+    }
+    let available = tabs_end - tabs_start;
     let active = active_index.min(tab_count - 1);
-    let labels: Vec<String> = (1..=tab_count).map(|index| index.to_string()).collect();
-    let total: usize = labels.iter().map(String::len).sum::<usize>() + tab_count.saturating_sub(1);
+    let labels: Vec<String> = (0..tab_count)
+        .map(|index| {
+            let ordinal = index + 1;
+            let title = titles.get(index).map(|title| title.trim()).unwrap_or("");
+            if title.is_empty() {
+                ordinal.to_string()
+            } else {
+                format!("{ordinal}:{title}")
+            }
+        })
+        .collect();
+    let total: usize = labels
+        .iter()
+        .map(|label| label.chars().count())
+        .sum::<usize>()
+        + tab_count.saturating_sub(1);
 
-    let (start, end) = if total <= width {
+    let (start, end) = if total <= available {
         (0, tab_count)
     } else {
         let mut start = active;
         let mut end = active + 1;
-        let mut used = labels[active].len();
+        let mut used = labels[active].chars().count();
         while start > 0 {
-            let add = 1 + labels[start - 1].len();
-            if used + add > width {
+            let add = 1 + labels[start - 1].chars().count();
+            if used + add > available {
                 break;
             }
             start -= 1;
             used += add;
         }
         while end < tab_count {
-            let add = 1 + labels[end].len();
-            if used + add > width {
+            let add = 1 + labels[end].chars().count();
+            if used + add > available {
                 break;
             }
             end += 1;
@@ -321,10 +410,10 @@ pub fn tab_bar_cells(width: u16, tab_count: usize, active_index: usize) -> Vec<p
         (start, end)
     };
 
-    let mut x = 0usize;
+    let mut x = tabs_start;
     for (position, index) in (start..end).enumerate() {
         if position > 0 {
-            if x >= width {
+            if x >= tabs_end {
                 break;
             }
             x += 1;
@@ -335,7 +424,7 @@ pub fn tab_bar_cells(width: u16, tab_count: usize, active_index: usize) -> Vec<p
             0
         };
         for ch in labels[index].chars() {
-            if x >= width {
+            if x >= tabs_end {
                 break;
             }
             cells[x] = proto::Cell {
@@ -681,5 +770,59 @@ mod tests {
         assert_eq!(grid.cell(1, 0).unwrap().width, 2);
         assert_eq!(grid.cell(1, 1).unwrap().width, 0);
         assert_eq!(grid.cell(1, 1).unwrap().text, "");
+    }
+    #[test]
+    fn compose_options_dim_unfocused_panes_and_draw_status_and_titles() {
+        let content = content_rect(30, 6, TabsPosition::Top);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, content).expect("split");
+        let mut snap1 = blank_snapshot(14, 5);
+        set_text(&mut snap1, 0, 0, "A");
+        snap1.cells[0].attrs = proto::attrs::BOLD;
+        let mut snap2 = blank_snapshot(15, 5);
+        set_text(&mut snap2, 0, 0, "B");
+        let options = ComposeOptions {
+            dim_unfocused: true,
+            tab_titles: vec!["build".to_string(), String::new()],
+            status: StatusLine {
+                left: "L".to_string(),
+                right: "R".to_string(),
+            },
+        };
+        let grid = compose_with(
+            &ComposeParams {
+                cols: 30,
+                rows: 6,
+                position: TabsPosition::Top,
+                tab_count: 2,
+                active_tab_index: 0,
+                layout: &layout,
+                focused_pane: 2,
+            },
+            &[
+                PaneSnapshot {
+                    pane_id: 1,
+                    snapshot: &snap1,
+                },
+                PaneSnapshot {
+                    pane_id: 2,
+                    snapshot: &snap2,
+                },
+            ],
+            &options,
+        );
+        // Pane 1 is unfocused: its cell gains DIM; focused pane 2 keeps its attrs.
+        let left = grid.cell(1, 0).expect("pane 1 cell");
+        assert_eq!(left.text, "A");
+        assert_eq!(left.attrs, proto::attrs::BOLD | proto::attrs::DIM);
+        let right = grid.cell(1, 15).expect("pane 2 cell");
+        assert_eq!(right.attrs, 0);
+        // Status left and right sit on the tab row around the tab list.
+        let row = grid.row_text(0);
+        assert!(row.starts_with("L 1:build 2"), "{row:?}");
+        assert!(row.ends_with('R'), "{row:?}");
+        assert_eq!(grid.cell(0, 2).unwrap().text, "1");
+        assert_eq!(grid.cell(0, 2).unwrap().attrs, proto::attrs::REVERSE);
+        assert_eq!(grid.cell(0, 29).unwrap().text, "R");
     }
 }

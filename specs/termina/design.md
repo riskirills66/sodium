@@ -6,14 +6,18 @@ implements; where the brief left a choice open it is decided in this file, not d
 
 ## Product stance
 
-Simple but capable, not cluttered: the shipped surface is tabs, auto-tiled panes, a cell-rendered
-tab bar, config, Kitty graphics, remote upload and headless CLI control of sessions, panes and
-their processes, and every added feature must pay for its screen space and code against a
-concrete terminal-user need. Capability adds CLI commands, not UI. Panes tile BSP-style from the
-single new-pane action: split the focused pane, new pane right when it is visually at least as
-wide as tall, below otherwise; no manual layout commands (R66). Never describe `termina` as an "agentic terminal
-multiplexer"; there are no agent/AI/workflow/plugin/cloud crates or surfaces, no prompt/chat panes
-and no sidebars, status widgets, session lists or badges (R10, R48). While the daemon still holds a
+Simple but capable, not cluttered: the shipped surface is tabs, auto-tiled panes, one
+cell-rendered status/tab row (tabs, optional titles, configurable `status.left`/`status.right`
+widgets), config (TOML plus optional Lua overrides/plugins), Kitty graphics, remote upload, a
+tmux-like command prompt and headless CLI control of sessions, panes and their processes, and
+every added feature must pay for its screen space and code against a concrete terminal-user
+need. Capability adds CLI commands and opt-in cell-grid features, not separate UI panels. Panes
+tile BSP-style from the single new-pane action: split the focused pane, new pane right when it is
+visually at least as wide as tall, below otherwise; no manual layout commands (R66). Unfocused
+panes are dimmed toward the configured background (`colors.unfocused_dim`). Never describe
+`termina` as an "agentic terminal multiplexer"; there are no agent/AI/workflow/cloud crates, no
+prompt/chat panes, no plugin marketplace and no sidebars, persistent session lists, dashboards or
+badges (R10, R48). Local Lua plugins are trusted user scripts next to the config file. While the daemon still holds a
 session's processes, resume is a normal reattach: the same tabs, live panes, scrollback and
 terminal contents (R3). There is no resurrect/snapshot persistence: after a daemon/server restart
 or machine reboot the in-memory sessions are gone and the next attach starts fresh (R47). The
@@ -158,7 +162,8 @@ token: an ASCII letter/digit or a named key (`enter`, `tab`, `backspace`, `escap
 `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, `f1`–`f12`). A
 **direct chord** must contain `ctrl` or `alt`, or be a function key; `shift` alone with a
 letter/digit is text and is rejected. A **leader binding** is the literal token `leader` followed
-by one plain key token (no modifiers). No `super` modifier and no punctuation chords exist.
+by one plain key token (no modifiers); that token may be a single printable punctuation character
+(for example `:` for `command-prompt`). No `super` modifier and no direct punctuation chords exist.
 
 Default leader is `ctrl+b` and the default action table below implements R43. Default `keys.bind`
 table (each action may be overridden; missing actions keep defaults):
@@ -174,6 +179,7 @@ table (each action may be overridden; missing actions keep defaults):
 | `next-pane` | `leader o` |
 | `close-pane` | `leader k` |
 | `detach` | `leader d` |
+| `command-prompt` | `leader :` |
 
 Validation rejects: unknown action, malformed chord, bare printable direct chord, `leader` binding
 that is not one plain key, duplicate direct chords, duplicate leader sequences, duplicate with the
@@ -444,14 +450,16 @@ correlates by `id`. A connection close mid-upload aborts and removes the temp fi
 
 ### Screen states
 
-Both clients render the same composed grid: one tab-bar row at the configured edge (R35) plus the
-active tab's BSP pane layout (R66, R68). The tab bar is always present, even with one tab, so layout
-never jumps; labels are 1-based ordinal numbers separated by one space, and the active tab is drawn
-reversed in the default foreground/background. When tabs exceed the width, the bar shows a
-contiguous window that keeps the active tab visible. Pane separators are single composed-grid cells
-(`│`, `─`, with box junctions); they are structural grid cells, not widgets. Only the focused pane's
-cursor is visible and input goes to it (R67). There are no sidebars, session lists, status widgets
-or count badges (R10).
+Both clients render the same composed grid: one status/tab row at the configured edge (R35) plus
+the active tab's BSP pane layout (R66, R68). The row is always present, even with one tab, so layout
+never jumps: configured `status.left` text at the left edge, tab labels after it (untitled tabs are
+1-based ordinals; renamed tabs are `N:title`; active tab reversed), and configured `status.right`
+right-aligned. When tabs exceed the remaining width, the bar shows a contiguous window that keeps
+the active tab visible. The command prompt temporarily replaces this row while editing. Pane
+separators are single composed-grid cells (`│`, `─`, with box junctions); structural grid cells,
+not widgets. Only the focused pane's cursor is visible and input goes to it (R67); unfocused pane
+cells carry DIM when `colors.unfocused_dim > 0` and the native renderer blends them toward the
+background. There are no sidebars, persistent session lists, dashboards or count badges (R10).
 
 | State | Native GUI | TUI |
 |---|---|---|
@@ -668,7 +676,7 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | control vs attached viewers | separate control role; any number of control connections; control never consumes the attached slot | counting control as an attached client; daemon that rejects commands while attached | scripts must inspect and drive a live session without kicking the user off (R49) |
 | pane identity | stable daemon-unique `PaneId(u32)`, never reused; tab position is separate display data | reusing tab indexes as pane identity | closing earlier panes otherwise retargets scripts at the wrong process (R65) |
 | pane layout | one BSP binary tree per tab; new pane splits the focused pane equally by visual pixel size (`width*cell_w >= height*cell_h`), right or below otherwise; new pane focused; one-cell dividers in the grid; no manual split/layout commands | one pane per tab; manual split directions; largest-leaf placement | this is the user's BSPWM-style single-bind behavior; deterministic, balanced, no layout command surface (R66, R67, R68) |
-| pane close/focus | close collapses to sibling; focus moves to previous leaf or first; next-pane cycles wrapping; focus remembered per tab; cursor only in focused pane | closing to another tab; multiple visible cursors | simple, predictable keyboard model without status widgets (R56, R67) |
+| pane close/focus | close collapses to sibling; focus moves to previous leaf or first; next-pane cycles wrapping; focus remembered per tab; cursor only in focused pane | closing to another tab; multiple visible cursors | simple, predictable keyboard model; unfocused pane dimming makes focus visible without extra chrome (R56, R67) |
 | run/send/key semantics | `pane run` takes one verbatim `<command>` argument after `--`, appends CR and returns; `send` writes literal text; `key` encodes one chord via terminal modes; all bypass keymap | argv joining with spaces; blocking on shell prompts; sending through keymap | preserves shell syntax exactly, avoids lossy argument joining, and shell prompts are not machine-readable (R57–R59) |
 | pane capture | pane viewport by default; `--lines` 1..=10000 including scrollback; tab bar/dividers/other panes excluded; strip trailing blank cells/lines | capturing composed UI cells; unbounded line counts | scripts need one pane's terminal text, not chrome or padding; bounded memory (R60, R79) |
 | control errors/output | plain stdout text, stderr errors, exit 0/1/2; no colours or JSON | rich ANSI/JSON output | headless and clutter-free; no serialization dependency |
@@ -685,10 +693,14 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | PTY implementation | `portable-pty` for Unix PTY/Windows ConPTY plus `nix` process-group signals on Unix | hand-written fork/ptsname/ioctl/ConPTY FFI | removes the highest-risk unsafe platform code while keeping the dependency list small (R7, R52, R56) |
 | session state | in-memory daemon map, no persistence | SQLite/files | nothing in the brief asks for restart survival; in-memory is simpler and matches detach semantics |
 | clients per session | one attached client | multiple clients | avoids viewport/keymap/scrollback conflicts; second attach gets a clear error (R12) |
-| tabs | always one cell-rendered row, ordinal labels, active reversed, scroll window keeps active visible | tab bar only when >1 tab; titles | deterministic layout, no extra UI text or session indicators |
+| tabs/status row | always one cell-rendered row: configured `status.left`, ordinal or `N:title` tabs (active reversed), right-aligned `status.right` with `#{token}` widgets; scroll window keeps active visible | tab row only when >1 tab; separate status HUD; titles hidden | deterministic layout with tmux-like configured widgets inside the grid only |
+| unfocused panes | compositor marks unfocused pane cells DIM; native blends fg/bg toward background by `colors.unfocused_dim` (default 0.45); TUI forwards SGR 2 | focus border/sidebar; rewriting colors in the compositor | focus readable at a glance while sharing compose logic and honoring client theme |
 | tab-bar edge | client `tabs.position`, sent in `Hello` | daemon config | the client renders the grid; a remote attach uses the local user's preference |
-| keymap | client-side shared state machine; per-action direct chord or `leader <key>`; default leader `ctrl+b` | daemon-side keymap; global-only style | local config works on remote attach; both styles allowed per action; simple default |
-| keymap safety | direct chords require ctrl/alt or F-key; leader second key is a plain key; unbound leader chords discarded; no `super` or punctuation chords | bare-letter single-stroke; `super`/punctuation chords; forward unknown leader chords | never steal plain typing; keep the parser small for TUI parity (R41–R46) |
+| keymap | client-side shared state machine; per-action direct chord or `leader <key>`; default leader `ctrl+b`; `leader :` opens the local command prompt | daemon-side keymap; global-only style | local config works on remote attach; both styles allowed per action; tmux-compatible prompt default |
+| keymap safety | direct chords require ctrl/alt or F-key and letters/digits/named keys; leader second key is one plain key token (single punctuation allowed, e.g. `:`); unbound leader chords discarded; no `super` | bare-letter single-stroke; `super`/direct punctuation chords; forward unknown leader chords | never steal plain typing; keep parser small for TUI parity and allow tmux prompt (R41–R46) |
+| command prompt | client-local one-line prompt rendered on the status row; Enter sends `CommandLine`; daemon dispatcher supports rename/new/close/select/detach and Lua plugin commands; `CommandResult` shows errors as notice without disconnect; GUI updates switch spec on `SessionRenamed` | client-only rename; disconnect on prompt error; daemon prompt state | daemon owns names/layout so GUI/TUI/CLI stay consistent; prompt is a client editing surface |
+| status widgets | daemon composes `status.left`/`status.right` `#{token}` templates (session/tab/user/host/cwd/git_branch/git_status/git_dirty/Lua `widget:name`) refreshed ≤2 Hz with per-cwd git cache; cwd from initial cwd plus OSC 7/OSC 9;9 | per-frame git/Lua; client-side daemon state queries | tmux-like widgets without extra backend calls or UI chrome; remote clients see remote values |
+| Lua | optional `init.lua` calls `termina.set(path,value)` under strict revalidation; daemon loads `plugins/*.lua` via vendored Lua 5.4 (`mlua`) registering `command` and `widget`; context fields session/tab/cwd/user/host | system Lua; plugin marketplace; client-side plugin host; unvalidated config mutation | user-requested local extensibility without adding a platform; strict validation and embedded build stay intact |
 | keymap conflicts | reject duplicates and direct chord equal to leader | last binding wins | deterministic config errors (R30) |
 | default shell | `$SHELL` on Unix; `pwsh`, `powershell`, `cmd` on Windows; then platform fallbacks | `execvp("sh")` only | respects user env, prefers PowerShell on Windows, works on Linux/macOS |
 | missing configured shell | fallback order, no failure | fail startup | user asked for fallback to any available shell (R38); only zero shells is an error (R39) |

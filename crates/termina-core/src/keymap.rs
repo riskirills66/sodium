@@ -57,6 +57,7 @@ pub enum Action {
     NextPane,
     ClosePane,
     Detach,
+    CommandPrompt,
 }
 
 impl Action {
@@ -71,6 +72,7 @@ impl Action {
             Action::NextPane => "next-pane".to_string(),
             Action::ClosePane => "close-pane".to_string(),
             Action::Detach => "detach".to_string(),
+            Action::CommandPrompt => "command-prompt".to_string(),
         }
     }
 
@@ -84,6 +86,7 @@ impl Action {
             "next-pane" => Some(Action::NextPane),
             "close-pane" => Some(Action::ClosePane),
             "detach" => Some(Action::Detach),
+            "command-prompt" => Some(Action::CommandPrompt),
             _ => {
                 let suffix = name.strip_prefix("select-tab-")?;
                 if suffix.len() == 1 {
@@ -97,9 +100,9 @@ impl Action {
         }
     }
 
-    /// Protocol command for this action.
-    pub fn to_command(self) -> Command {
-        match self {
+    /// Protocol command for this action, or `None` for client-local actions such as the prompt.
+    pub fn to_command(self) -> Option<Command> {
+        Some(match self {
             Action::NewTab => Command::NewTab,
             Action::NewPane => Command::NewPane,
             Action::NextTab => Command::NextTab,
@@ -109,7 +112,8 @@ impl Action {
             Action::NextPane => Command::NextPane,
             Action::ClosePane => Command::ClosePane,
             Action::Detach => Command::Detach,
-        }
+            Action::CommandPrompt => return None,
+        })
     }
 }
 
@@ -217,6 +221,7 @@ fn default_specs() -> BTreeMap<Action, Binding> {
     specs.insert(Action::NextPane, leader_binding(b'o'));
     specs.insert(Action::ClosePane, leader_binding(b'k'));
     specs.insert(Action::Detach, leader_binding(b'd'));
+    specs.insert(Action::CommandPrompt, leader_binding(b':'));
     specs
 }
 
@@ -269,7 +274,7 @@ pub fn parse_plain_key(spec: &str) -> Result<KeyCode, KeymapError> {
             "plain key '{spec}' must not contain modifiers"
         )));
     }
-    parse_key_token(spec)
+    parse_key_token(spec, true)
 }
 
 fn parse_key(spec: &str) -> Result<KeyChord, KeymapError> {
@@ -281,7 +286,7 @@ fn parse_key(spec: &str) -> Result<KeyChord, KeymapError> {
         return Err(KeymapError::new(format!("malformed chord '{spec}'")));
     }
     let key_token = parts[parts.len() - 1];
-    let key = parse_key_token(key_token)
+    let key = parse_key_token(key_token, false)
         .map_err(|error| KeymapError::new(format!("{error} in chord '{spec}'")))?;
     let mut bits = 0u8;
     for modifier in &parts[..parts.len() - 1] {
@@ -309,11 +314,11 @@ fn parse_key(spec: &str) -> Result<KeyChord, KeymapError> {
     })
 }
 
-fn parse_key_token(token: &str) -> Result<KeyCode, KeymapError> {
+fn parse_key_token(token: &str, allow_punctuation: bool) -> Result<KeyCode, KeymapError> {
     let lower = token.to_ascii_lowercase();
     if lower.len() == 1 {
         let byte = lower.as_bytes()[0];
-        if byte.is_ascii_alphanumeric() {
+        if byte.is_ascii_alphanumeric() || (allow_punctuation && byte.is_ascii_graphic()) {
             return Ok(KeyCode::Char(byte));
         }
         return Err(KeymapError::new(format!("invalid key '{token}'")));
@@ -387,6 +392,8 @@ pub enum MapperState {
 pub enum KeyOutcome {
     /// A bound action mapped to its protocol command.
     Command(Command),
+    /// A client-local command prompt action.
+    Prompt,
     /// Literal input forwarded to the terminal, including a doubled leader.
     Literal(KeyChord),
     /// Input consumed with no effect.
@@ -423,7 +430,10 @@ impl KeyMapper {
                     self.state = MapperState::Leader;
                     KeyOutcome::Waiting
                 } else if let Some(action) = keymap.direct_action(chord) {
-                    KeyOutcome::Command(action.to_command())
+                    match action.to_command() {
+                        Some(command) => KeyOutcome::Command(command),
+                        None => KeyOutcome::Prompt,
+                    }
                 } else {
                     KeyOutcome::Literal(chord)
                 }
@@ -434,7 +444,10 @@ impl KeyMapper {
                     KeyOutcome::Literal(chord)
                 } else if chord.mods == Mods::default() {
                     match keymap.leader_action(chord.key) {
-                        Some(action) => KeyOutcome::Command(action.to_command()),
+                        Some(action) => match action.to_command() {
+                            Some(command) => KeyOutcome::Command(command),
+                            None => KeyOutcome::Prompt,
+                        },
                         None => KeyOutcome::Discard,
                     }
                 } else {
@@ -521,16 +534,24 @@ mod tests {
             assert_eq!(map.leader_action(key), Some(Action::SelectTab(digit)));
         }
         assert_eq!(map.leader_action(KeyCode::Char(b'q')), None);
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b':')),
+            Some(Action::CommandPrompt)
+        );
+        assert_eq!(Action::CommandPrompt.to_command(), None);
         assert_eq!(map.direct_action(chord("ctrl+b")), None);
-        assert_eq!(Action::NewTab.to_command(), Command::NewTab);
-        assert_eq!(Action::NewPane.to_command(), Command::NewPane);
-        assert_eq!(Action::SelectTab(3).to_command(), Command::SelectTab(3));
-        assert_eq!(Action::CloseTab.to_command(), Command::CloseTab);
-        assert_eq!(Action::NextPane.to_command(), Command::NextPane);
-        assert_eq!(Action::ClosePane.to_command(), Command::ClosePane);
-        assert_eq!(Action::Detach.to_command(), Command::Detach);
-        assert_eq!(Action::NextTab.to_command(), Command::NextTab);
-        assert_eq!(Action::PrevTab.to_command(), Command::PrevTab);
+        assert_eq!(Action::NewTab.to_command(), Some(Command::NewTab));
+        assert_eq!(Action::NewPane.to_command(), Some(Command::NewPane));
+        assert_eq!(
+            Action::SelectTab(3).to_command(),
+            Some(Command::SelectTab(3))
+        );
+        assert_eq!(Action::CloseTab.to_command(), Some(Command::CloseTab));
+        assert_eq!(Action::NextPane.to_command(), Some(Command::NextPane));
+        assert_eq!(Action::ClosePane.to_command(), Some(Command::ClosePane));
+        assert_eq!(Action::Detach.to_command(), Some(Command::Detach));
+        assert_eq!(Action::NextTab.to_command(), Some(Command::NextTab));
+        assert_eq!(Action::PrevTab.to_command(), Some(Command::PrevTab));
     }
 
     #[test]
@@ -587,6 +608,17 @@ mod tests {
         assert_eq!(
             mapper.feed(&map, chord("p")),
             KeyOutcome::Command(Command::PrevTab)
+        );
+        mapper.feed(&map, leader);
+        assert_eq!(
+            mapper.feed(
+                &map,
+                KeyChord {
+                    mods: Mods::default(),
+                    key: KeyCode::Char(b':'),
+                },
+            ),
+            KeyOutcome::Prompt
         );
     }
 

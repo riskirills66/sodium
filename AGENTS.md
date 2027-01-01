@@ -90,7 +90,7 @@ Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`,
 |---|---|
 |`crates/termina-ghostty-sys`|Pinned libghostty-vt source build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. No workspace dependency; the only crate that calls libghostty.|
 |`crates/termina-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
-|`crates/termina-core`|Config load/validation, shell resolution, session names, PTY/ConPTY with process-group signals, session/tab/BSP state, compositor, keymap, Kitty image store, upload sink, headless control, coalescing server and transports.|
+|`crates/termina-core`|Config load/validation (including Lua overrides/plugins via `lua.rs`), shell resolution, session names, PTY/ConPTY with process-group signals, session/tab/BSP state, status row (`status.rs`), tmux-like command dispatch (`command.rs`), compositor, keymap, Kitty image store, upload sink, headless control, coalescing server and transports.|
 |`crates/termina-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
 |`crates/termina-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, drag selection and copy, drop/clipboard upload capture.|
 |`crates/termina-cli`|Bins `termina` and `terminad`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, headless `session`/`tab`/`pane` control and plain output.|
@@ -101,8 +101,9 @@ The dependency list is exhaustive; adding a crate needs an explicit ask. Std com
 
 - `tokio` — async IPC, PTY/process IO, signals and timers in `termina-core`, `termina-tui`,
   `termina-gui` and `termina-cli`.
-- `toml` and `sha2` — hand-validated config parsing and SHA-256 upload integrity in
-  `termina-core`.
+- `toml`, `sha2` and `mlua` (`lua54`, `vendored`, `send`) — hand-validated config parsing,
+  SHA-256 upload integrity, and local Lua config overrides/plugin commands and status widgets in
+  `termina-core`. Lua is embedded from the vendored source; no system Lua is required.
 - `png` — libghostty's Kitty PNG decode callback in `termina-ghostty-sys` and clipboard bitmap
   encoding in `termina-gui`.
 - `portable-pty` — Unix PTY and Windows ConPTY creation/resize/child handling in `termina-core`.
@@ -131,18 +132,21 @@ The dependency list is exhaustive; adding a crate needs an explicit ask. Std com
 ## Product Stance — Simple but Capable, Not Agentic
 
 `termina` is deliberately simple in surface and capable in what a terminal user needs: tabs, panes,
-a cell-rendered tab bar, config, Kitty graphics and remote upload. Keep the interface and codebase
-small; every feature must justify its screen space and complexity against a concrete terminal-user
-need.
+a single cell-rendered status/tab row, config, Kitty graphics, remote upload, a tmux-like command
+prompt and optional local Lua config/plugins. Keep the interface and codebase small; every feature
+must justify its screen space and complexity against a concrete terminal-user need.
 
 - **Never call it agentic.** `termina` is not an "agentic terminal multiplexer". Do not describe
   it that way in docs, strings or comments, and do not add AI agents, agent orchestration,
-  prompt/chat panes, workflow dashboards, plugin marketplaces or cloud accounts.
+  prompt/chat panes, workflow dashboards, plugin marketplaces or cloud accounts. Local Lua
+  plugins are user scripts in the config directory, not an app platform.
 - **Capable also means headless CLI control.** Sessions, panes and the processes inside them are
-  drivable from `termina session ...`, `termina tab ...` and `termina pane ...` without a GUI, TUI
-  or TTY. Output is plain line-oriented text; headless control adds no dashboards, status bars,
-  spinners or chrome. A control connection is not an attached viewer and does not consume the
-  one-attached-client slot.
+  drivable from `termina session ...`, `termina tab ...`, `termina pane ...` and
+  `termina command ...` without a GUI, TUI or TTY. Output is plain line-oriented text; headless
+  control adds no dashboards, spinners or chrome. A control connection is not an attached viewer
+  and does not consume the one-attached-client slot. The tmux-like prompt (`leader :`, or a
+  configured binding) runs the same command dispatcher (`rename-session`, `rename-tab`, layout,
+  tab/pane and Lua plugin commands).
 - **BSP-style panes.** One new-pane action splits the focused pane: the new pane opens to its right
   when the focused pane is at least as wide as tall, otherwise below it. No manual split-direction
   or ratio-layout commands; pane ids are stable, never reused.
@@ -158,16 +162,21 @@ need.
   later using the same plain-window rule.
 - **Uploads and keymap stay small.** Uploads accept any regular file (documents, images, plaintext)
   up to `upload.max_mb` (default 20, configurable 1…4096), created exclusively and never injected on
-  failure. Keybinding modifiers are `ctrl`/`alt`/`shift` only with letters, digits and named keys;
-  no `super` or punctuation chords.
+  failure. Keybinding modifiers are `ctrl`/`alt`/`shift` only; direct chords use letters, digits,
+  named keys or function keys (no `super`/punctuation), while a leader second key may be a single
+  plain punctuation token such as `:` for `leader :`.
 - **Resume is normal while the server lives.** If the daemon/session owner still holds the
   session's processes, reattaching resumes it normally: the same tabs, live panes, scrollback and
   terminal contents are there. Detaching never kills them.
 - **No resurrect once the processes are gone.** After a daemon/server restart or a machine reboot,
   the processes are gone. Never restore exited processes, tabs, layouts or scrollback from disk;
   attaching to that session name starts a fresh session.
-- **No clutter.** No sidebars, status widgets, session lists, badges, dashboards or custom window
-  chrome; terminal behaviour lives in the cell grid and config.
+- **No clutter.** No sidebars, persistent session lists, badges, dashboards or custom window
+  chrome. The only chrome is the existing single cell-rendered status/tab row: tabs, optional tab
+  titles, and opt-in configured `status.left`/`status.right` `#{token}` widgets (user, host, git
+  branch/status, cwd, Lua widgets). Unfocused panes dim toward the background (`colors.unfocused_dim`)
+  via the cell DIM attribute. Lua (`init.lua` + `plugins/*.lua`) is opt-in local config/plugins for
+  `termina.set`, `termina.command` and `termina.widget`.
 
 ## Code Generation Rules — Ponytail
 

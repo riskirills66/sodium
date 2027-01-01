@@ -127,11 +127,14 @@ Unknown keys or tables anywhere, wrong types, out-of-range values and invalid ke
 |macOS|`$HOME/Library/Application Support/termina/config.toml`|
 |Windows|`%APPDATA%\termina\config.toml`|
 
-With no file, all defaults apply. Remote ownership: the client's local config owns
-`chrome.enabled`, `font.*`, `colors.*`, `background.opacity`, `tabs.position` and `keys.*`;
-`tabs.position` is sent in the protocol handshake. The daemon host's config owns `shell`,
-`upload.remote_dir` and `upload.max_mb` (for remote uploads the daemon's `upload.max_mb` is
-authoritative).
+With no file, all defaults apply. Optional `init.lua` and `plugins/*.lua` live next to
+`config.toml`; see **Lua configuration and plugins** below. Remote ownership: the client's local
+config owns `chrome.enabled`, `font.*`, `colors.*` (including `colors.unfocused_dim`),
+`background.opacity`, `tabs.position` and `keys.*`; `tabs.position` is sent in the protocol
+handshake. The daemon host's config owns `shell`, `status.*`, `upload.remote_dir`,
+`upload.max_mb` and the Lua plugin host (`lua.*`, `plugins/*.lua`); for remote uploads the
+daemon's `upload.max_mb` is authoritative. Config-level Lua overrides run in both clients and
+daemon, so a local `init.lua` can adjust local appearance/keybindings over SSH.
 
 ### Schema
 
@@ -146,13 +149,19 @@ authoritative).
 |`colors.background`|string|`"#000000"`|`#rrggbb`.|
 |`colors.cursor`|string|`"#ffffff"`|`#rrggbb`.|
 |`colors.selection`|string|`"#44475a"`|`#rrggbb`; native drag selection highlight.|
+|`colors.unfocused_dim`|float|`0.45`|finite, `0.0..=1.0`; `0.0` disables unfocused-pane dimming, `1.0` blends fully to `colors.background`. Daemon marks unfocused pane cells with DIM; native blends colors, TUI forwards SGR 2.|
 |`background.opacity`|float|`1.0`|finite, `0.0..=1.0`; `0.0` fully transparent, `1.0` opaque.|
 |`tabs.position`|string|`"top"`|`top` or `bottom`.|
 |`upload.remote_dir`|string|`"/tmp/termina-uploads"`|non-empty, no NUL, absolute POSIX (`/…`) or Windows (`C:\…`, `\\…`) path.|
 |`upload.max_mb`|integer|`20`|`1..=4096`; larger uploads fail with `upload too large`.|
 |`shell`|string (optional)|absent|non-empty, no NUL; path or command name. Existence is not a config error; resolution happens at terminal start.|
 |`keys.leader`|string chord|`"ctrl+b"`|direct-chord grammar; must include `ctrl` or `alt`, or be `f1`–`f12`.|
-|`keys.bind.<action>`|string|defaults below|direct-chord grammar or `leader <key>`; known action; no duplicate sequences; direct chord cannot equal the leader.|
+|`keys.bind.<action>`|string|defaults below|direct-chord grammar or `leader <key>`; known action; no duplicate sequences; direct chord cannot equal the leader. Leader second key may be a single printable punctuation token (for example `leader :`).|
+|`status.left`|string|`""`|single-line status text at the row's left edge; `#{token}` placeholders; max 1024 chars, no control characters.|
+|`status.right`|string|`""`|single-line status text right-aligned on the same row; same validation as `status.left`.|
+|`lua.enabled`|bool|`true`|`false` disables `init.lua` config overrides and daemon plugin loading.|
+|`lua.init`|string (optional)|absent|relative to the config directory or absolute; when set the file must exist. When absent, `init.lua` next to `config.toml` is loaded if present.|
+|`lua.plugins_dir`|string (optional)|absent|relative to the config directory or absolute directory of `*.lua` files loaded sorted into the daemon Lua host. When absent, `plugins/` next to `config.toml` is loaded if present; an explicit missing directory is a config/startup error.|
 
 ### Shell resolution
 
@@ -186,6 +195,7 @@ Kinds are client-side (`termina-core::keymap`), so local bindings work over SSH.
 |`next-pane`|`leader o`|
 |`close-pane`|`leader k`|
 |`detach`|`leader d`|
+|`command-prompt`|`leader :`|
 
 Overriding `keys.bind.<action>` replaces only that action; missing actions keep their defaults.
 Reduced chord grammar:
@@ -195,21 +205,123 @@ Reduced chord grammar:
   `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`,
   `delete`, `f1`–`f12`.
 - A direct chord must include `ctrl` or `alt`, or be a function key; `shift` alone with a
-  letter/digit is text and rejected. No `super` modifier and no punctuation chords exist.
+  letter/digit is text and rejected. No `super` modifier and no direct punctuation chords exist.
 - A leader binding is the literal token `leader` followed by one plain key token with no
-  modifiers.
+  modifiers; that token may be one printable punctuation character (for example `:` for
+  `command-prompt`, the tmux-style prefix prompt).
 - Validation rejects unknown actions, malformed chords, bare printable direct chords, bad
   `leader` bindings, duplicate direct chords, duplicate leader sequences, any direct chord equal
   to the leader, and any leader binding when the leader itself is invalid.
 
 State machine: normal state forwards unmatched input unchanged to the active terminal. The
-leader chord enters waiting; the next bound second key performs that action, the leader chord
-itself sends one literal leader input and returns to normal, and any other key is discarded and
-returns to normal. Bracketed paste bypasses the keymap entirely. Native GUI receives full chords
+leader chord enters waiting; the next bound second key performs that action (or opens the local
+command prompt for `command-prompt`), the leader chord itself sends one literal leader input and
+returns to normal, and any other key is discarded and returns to normal. Bracketed paste bypasses
+the keymap entirely. Native GUI receives full chords
 from platform key events; TUI decodes the byte stream (control bytes, `ESC` prefix as alt, common
 CSI/SS3 keys, F-keys, UTF-8 printable text, bracketed paste). Chords the host terminal intercepts
 or encodes ambiguously (for example `ctrl+shift+t`) simply never match a different binding — the
 full chord set is native-GUI only.
+
+## Command prompt
+
+`command-prompt` (default `ctrl+b` then `:`) opens a one-line prompt on the status row (`:` prefix,
+reverse video, block cursor). Typing inserts text; Backspace deletes; Enter submits; Escape or
+Ctrl+C cancels. Empty input closes the prompt without sending anything. The native client and TUI
+both send `Message::CommandLine` and render the daemon's `CommandResult` as a temporary status-row
+notice when non-empty (errors do not disconnect). A prompt `detach`/`detach-client` sends the detach
+result and returns/closes the client like `leader d`.
+
+Supported commands (arguments are whitespace-separated with single/double quotes and backslash
+escapes):
+
+|Command|Effect|
+|---|---|
+|`rename-session <name>`|Rename the current session; validates the session name; attached clients stay connected and the GUI updates its local switch endpoint.|
+|`rename-tab [index] <title>` / `rename-window`|Set a tab title (1-based optional index, default active tab; title ≤ 64 chars, no control characters). Labels render as `index:title`.|
+|`new-tab` / `new-window`|Create and activate a tab.|
+|`new-pane` / `split-window`|Split the focused pane using the BSP auto-placement rule.|
+|`close-tab` / `kill-tab`, `close-pane` / `kill-pane`|Close the active tab or focused pane (respecting the session-end rules).|
+|`select-tab <index>` / `select-window`, `next-tab`, `prev-tab`|Change the active tab.|
+|`next-pane`, `select-pane <pane-id>`|Change focused pane.|
+|`detach` / `detach-client`|Detach the current client.|
+|`<plugin command> [args…]`|Invoke a command registered by a Lua plugin.|
+
+## Status row and widgets
+
+The existing single cell-rendered row doubles as a tmux-like status line: `status.left` is drawn
+at the left edge, tabs follow it (untitled tabs show ordinals; titled tabs show `N:title`; active
+tab reversed), and `status.right` is right-aligned. Overflow keeps the active tab visible.
+
+Templates expand `#{token}` placeholders; unknown tokens expand to empty:
+
+|Token|Value|
+|---|---|
+|`#{session}`|Attached session name.|
+|`#{tab}`, `#{tab_index}`, `#{tab_title}`|Active tab label (`index` or `index:title`), 1-based index, title.|
+|`#{user}`, `#{host}`|`USERNAME`/`USER` (fallback `user`), `COMPUTERNAME`/`HOSTNAME` (fallback `host`).|
+|`#{cwd}`|Focused pane's working directory: initial daemon cwd, updated when the shell emits OSC 7 (`file://…`) or OSC 9;9 path sequences; shows `-` when empty.|
+|`#{git_branch}`|`git` branch in that cwd (`HEAD` when detached, `-` outside a repo).|
+|`#{git_status}`|`clean`, `dirty`, or `-` outside a repo.|
+|`#{git_dirty}`|`*` when dirty, else empty.|
+|`#{widget:name}` / `#{lua:name}`|Return value of a Lua plugin widget; empty when missing or on runtime error (warning on daemon stderr).|
+
+The daemon refreshes status at most twice per second (and on attach/command) so git is not run per
+frame; git results are cached per cwd for one second. Status is composed on the daemon, so a
+remote client sees the remote pane's user/cwd/git values.
+
+Example `config.toml`:
+
+```toml
+[colors]
+unfocused_dim = 0.5
+
+[status]
+left = "#{session} #{user}@#{host}"
+right = "#{git_branch}#{git_dirty} #{git_status}"
+```
+
+## Lua configuration and plugins
+
+Lua is embedded (Lua 5.4 via vendored `mlua`); no system Lua is required. `[lua] enabled = false`
+disables all Lua loading.
+
+- **Config overrides (`init.lua`):** loaded next to `config.toml` (or `[lua] init = "path"`) during
+  config load in every process. It calls `termina.set(path, value)` for any strict config key;
+  dotted paths address nested tables, e.g. `termina.set("font.size", 16)`,
+  `termina.set("status.right", "#{git_branch}#{git_dirty}")`,
+  `termina.set("keys.bind.new-tab", "leader t")`. After the script runs, the full table is
+  re-parsed through the same strict validation, so unknown keys/bad values are config errors.
+- **Plugins (`plugins/*.lua`):** loaded sorted into the daemon's Lua host (plus `init.lua` again
+  for plugin registration). Available API:
+  - `termina.command(name, function(args, ctx) return "text" end)` registers a prompt/CLI command.
+    `args` is a 1-based array; `ctx` has `session`, `tab`, `tab_index`, `tab_title`, `cwd`, `user`,
+    `host`. Returned string/number/bool becomes the command result; nil is empty.
+  - `termina.widget(name, function(ctx) return "text" end)` registers a status widget referenced
+    by `#{widget:name}` in `status.left`/`status.right`.
+  - `termina.log(message)` writes `[lua] <message>` to daemon stderr. `termina.set` is a no-op in
+    the daemon plugin pass (config overrides already ran during config load).
+- Script load/syntax errors fail daemon startup with a `lua '<path>'` error (and config init
+  errors exit 2 with `config error: lua ...`). Widget runtime errors warn and render empty; plugin
+  command errors display in the prompt notice.
+- Scripts are trusted local user code with Lua standard libraries; `package.path` includes each
+  script's directory so `require` works for local modules.
+
+Example `plugins/hello.lua`:
+
+```lua
+termina.command("greet", function(args, ctx)
+    return "hi " .. tostring(args[1] or "") .. " from " .. ctx.session
+end)
+termina.widget("clock", function(ctx)
+    return os.date("%H:%M")
+end)
+```
+
+```toml
+[status]
+right = " #{widget:clock}"
+```
 
 ## Headless control CLI
 
@@ -235,10 +347,13 @@ remote daemon.
 |`termina session new <name>`|Create a session with one tab/one pane running the resolved shell and no attached client; print nothing. Duplicate name fails with `session '<name>' already exists`.|
 |`termina session list`|Lines `<name>\t<panes>\t<attached as 0 or 1>`, sorted by name. No sessions: print nothing and exit 0.|
 |`termina session kill <name>`|Close every pane and its process group where supported, remove the session, disconnect any attached client with `session ended`. Print nothing.|
+|`termina session rename <name> <new-name>`|Rename a session; attached client(s) stay attached and the GUI updates its switch endpoint. Print nothing.|
+|`termina tab rename <session> <index|active> <title…>`|Set a tab title (index 1-based, or `active`). Print nothing.|
 |`termina tab list <session>`|Lines `<index>\t<active or inactive>\t<panes>`, sorted by index.|
 |`termina tab new <session>`|Create a tab with one pane running the resolved shell, make it active, print `<index>\t<pane-id>`.|
 |`termina tab select <session> <index>`|Make the tab active and show its focused pane to any attached client. Print nothing.|
 |`termina tab close <session> <index>`|Close all panes in the tab and remove it; the last tab ends the session and disconnects any client. Print nothing.|
+|`termina command <session> <line…>`|Run the same tmux-like command dispatcher as the prompt (rename/new/close/select, Lua plugin commands) against the session; print the command result text plus `\n` when non-empty (empty for silent commands).|
 |`termina pane list <session>`|Lines `<pane-id>\t<tab-index>\t<focused or unfocused>\t<pid>`, sorted by pane id.|
 |`termina pane new <session>`|Auto-split the focused pane of the active tab, focus the new pane, print `<pane-id>`.|
 |`termina pane select <session> <pane-id>`|Select the tab containing that pane and focus it; an attached client follows. Print nothing.|
@@ -260,12 +375,14 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
   `session '<name>' is already attached` and leaves the session unchanged. Detaching or losing
   the connection leaves processes, tabs, scrollback and terminal contents running until the
   daemon or session ends.
-- **Tabs** are ordered starting at 1 and shown as one cell-rendered row (always present, even with
-  one tab) at `tabs.position`. Labels are ordinal numbers separated by one space; the active tab
-  is drawn reversed. When tabs exceed the width, a contiguous window keeps the active tab
-  visible. Opening a tab starts the resolved shell in one pane; closing a tab ends all its pane
-  processes (signalling each pane's process group where supported) and removes it; closing the
-  last tab ends the session.
+- **Tabs** are ordered starting at 1 and shown on one cell-rendered status/tab row (always
+  present, even with one tab) at `tabs.position`. Untitled labels are ordinal numbers; renamed
+  tabs display `N:title`; the active tab is drawn reversed. Optional configured `status.left` /
+  `status.right` widgets flank the tab list on the same row (see **Status row and widgets**). When
+  tabs exceed the available width, a contiguous window keeps the active tab visible. Opening a
+  tab starts the resolved shell in one pane; closing a tab ends all its pane processes
+  (signalling each pane's process group where supported) and removes it; closing the last tab
+  ends the session. Unfocused panes are dimmed per `colors.unfocused_dim`.
 - **Panes** are single terminal processes with a daemon-unique monotonic `PaneId(u32)`. Ids are
   never reused and stay valid until the pane closes. Each tab has one binary space-partition
   (BSP) tree: `Split { axis: LeftRight | TopBottom, first, second }`, equal shares, with one
@@ -354,7 +471,8 @@ single attached client receives view frames; control connections receive results
   4..=72 pt, client-process lifetime only; `config.toml` is not rewritten). The
   renderer uses configured
   font family/size and fallback glyphs, configured foreground/background/palette/cursor colours,
-  and window-level alpha for `background.opacity`. RGBA Kitty images are composited at
+  window-level alpha for `background.opacity`, and blends DIM-attributed cells (unfocused panes)
+  toward `colors.background` using `colors.unfocused_dim`. RGBA Kitty images are composited at
   `GraphicsPlace` cells through scrollback, clipped to each pane rect, and placements outside the
   viewport are hidden. Virtual Kitty unicode placeholders (`U=1`) render their per-row placements
   using the supplied pixel rectangle and source crop; placeholder `U+10EEEE` glyph cells are
@@ -367,7 +485,8 @@ single attached client receives view frames; control connections receive results
 - **Keyboard:** native printable Unicode (including UTF-16 surrogate pairs and AltGr), control
   and Alt chords, arrows/navigation and F-keys are delivered to the focused pane. Alt chords use
   `WM_SYSKEYDOWN`; AltGr text is delivered once through `WM_CHAR`. `ctrl++`/`ctrl+-` zoom the
-  client temporarily.
+  client temporarily. While the command prompt is open, printable keys edit its one-line buffer
+  instead of reaching the pane, and Enter/Escape/Backspace/Ctrl+C control the prompt.
 - **Mouse selection and copy:** dragging selects visible terminal cells within one pane (not the
   tab bar or dividers) and highlights them with `colors.selection`. `ctrl+shift+c` and
   `ctrl+insert` copy the selected text to the system clipboard. Clicking any pane focuses it
@@ -439,22 +558,31 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
    termina pane list smoke                    # id<TAB>tab<TAB>focused|unfocused<TAB>pid lines
    termina pane run smoke -- 'echo hello'
    termina pane capture smoke --lines 20      # eventually contains hello
-   termina session kill smoke                 # prints nothing; daemon exits
+   termina command smoke 'rename-tab build logs'   # renamed tab 1 ...
+   termina tab rename smoke active tests             # prints nothing
+   termina session rename smoke renamed               # prints nothing
+   termina session list                                # renamed<TAB>...<TAB>0
+   termina command renamed 'greet world'              # Lua plugin output, if configured
+   termina session kill renamed                       # prints nothing; daemon exits
    ```
 
 3. **TUI:** `termina` in an existing terminal outside termina (and `termina --tui` anywhere)
-   attaches in the host terminal; verify tab bar row, `ctrl+b s` splits right/below per BSP rule,
-   `ctrl+b o` cycles focus, `ctrl+b d` detaches and restores terminal modes/cursor, and attaching
-   again resumes the same tabs and panes. `termina --gui` still opens the native window on Windows.
+   attaches in the host terminal; verify the status/tab row, `ctrl+b s` splits right/below per BSP
+   rule, `ctrl+b o` cycles focus, `ctrl+b :` opens the `:` prompt (try `rename-tab build` and
+   `rename-session work`), `ctrl+b d` detaches and restores terminal modes/cursor, and attaching
+   again resumes the same tabs and panes. `termina --gui` still opens the native window on
+   Windows.
 4. **Native (Windows):** `termina --gui` (or launching `termina.exe` from Explorer) opens the
    minimal Win32 window with standard title bar; `chrome.enabled = false` hides decorations;
    verify configured colours/font/opacity, drag selection with `ctrl+shift+c`/`ctrl+insert`,
    click-to-focus between panes, wheel scrollback, mouse reporting to an app that enables mode
    1002/1006, `ctrl+v`/`shift+insert` bracketed paste, local file drop/file-list paste inserting
    quoted paths, Kitty image alignment while scrolling, and remote drop/paste upload over
-   `--ssh`. In a pane run `termina <other-session>`: the same window switches to that session and
-   the command exits; exiting/detaching it returns to the first session. `termina --tui <session>`
-   in a pane runs a nested TUI instead.
+   `--ssh`. Verify unfocused panes are dimmed, the status row shows configured `#{user}` /
+   `#{git_branch}` / `#{git_status}` widgets, and `ctrl+b :` opens the prompt (try `rename-tab
+   build` and `rename-session work`; Esc/Ctrl+C cancels). In a pane run `termina <other-session>`:
+   the same window switches to that session and the command exits; exiting/detaching it returns
+   to the first session. `termina --tui <session>` in a pane runs a nested TUI instead.
 5. **Remote SSH:** with a reachable host that has `termina` on `PATH` and the submodule built,
    from another terminal `termina --ssh <target>` attaches as TUI and `termina --ssh <target>
    --gui` opens the native GUI locally (on Windows); inside the current GUI pane `termina --ssh

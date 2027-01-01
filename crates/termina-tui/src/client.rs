@@ -411,6 +411,7 @@ where
 
     let mut view = SessionView::new();
     let mut mapper = KeyMapper::new();
+    let mut prompt = PromptState::default();
     let mut result: Result<(), TuiError> = Ok(());
 
     let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<Size>();
@@ -419,7 +420,7 @@ where
 
     'outer: loop {
         if view.dirty {
-            match view.draw(&mut guard, kitty_supported, config.tabs.position) {
+            match view.draw(&mut guard, kitty_supported, config.tabs.position, &prompt) {
                 Ok(()) => {}
                 Err(error) => {
                     result = Err(error);
@@ -430,8 +431,11 @@ where
 
         let events = std::mem::take(&mut initial_events);
         if !events.is_empty() {
-            match process_events(events, &keymap, &mut mapper, &mut writer).await {
-                Ok(EventAction::Continue) => continue,
+            match process_events(events, &keymap, &mut mapper, &mut prompt, &mut writer).await {
+                Ok(EventAction::Continue) => {
+                    view.dirty = true;
+                    continue;
+                }
                 Ok(EventAction::Detach) => break 'outer,
                 Err(error) => {
                     result = Err(error);
@@ -443,15 +447,31 @@ where
         tokio::select! {
             frame = read_client_message(&mut reader) => {
                 match frame {
-                    Ok(Some(message)) => {
-                        match view.apply_message(message, kitty_supported) {
-                            Ok(changed) => view.dirty |= changed,
-                            Err(error) => {
-                                result = Err(error);
+                    Ok(Some(message)) => match message {
+                        Message::CommandResult { ok, message, detach } => {
+                            if !message.is_empty() {
+                                prompt.notice = Some((message, Instant::now()));
+                            } else if ok {
+                                prompt.notice = None;
+                            }
+                            view.dirty = true;
+                            if detach {
                                 break 'outer;
                             }
                         }
-                    }
+                        Message::SessionRenamed { .. } => {
+                            view.dirty = true;
+                        }
+                        other => {
+                            match view.apply_message(other, kitty_supported) {
+                                Ok(changed) => view.dirty |= changed,
+                                Err(error) => {
+                                    result = Err(error);
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    },
                     Ok(None) => {
                         result = Err(TuiError::ConnectionLost("server closed the connection".to_string()));
                         break 'outer;
@@ -467,8 +487,10 @@ where
                     Ok(0) => break 'outer,
                     Ok(count) => {
                         let events = decoder.feed(&input_buf[..count]);
-                        match process_events(events, &keymap, &mut mapper, &mut writer).await {
-                            Ok(EventAction::Continue) => {}
+                        match process_events(events, &keymap, &mut mapper, &mut prompt, &mut writer).await {
+                            Ok(EventAction::Continue) => {
+                                view.dirty = true;
+                            }
                             Ok(EventAction::Detach) => break 'outer,
                             Err(error) => {
                                 result = Err(error);
@@ -547,18 +569,137 @@ fn content_grid(screen: &Screen, tab_bar_row: Option<u16>) -> CellRect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventAction {
     Continue,
     Detach,
+}
+
+#[derive(Debug, Default)]
+struct PromptState {
+    input: Option<String>,
+    notice: Option<(String, Instant)>,
+}
+
+impl PromptState {
+    fn active(&self) -> bool {
+        self.input.is_some()
+    }
+
+    fn open(&mut self) {
+        self.input = Some(String::new());
+        self.notice = None;
+    }
+
+    fn close(&mut self) {
+        self.input = None;
+    }
+
+    fn append_char(&mut self, ch: char) {
+        if let Some(input) = self.input.as_mut()
+            && input.chars().count() < 512
+        {
+            input.push(ch);
+        }
+    }
+
+    fn append_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch >= ' ' && ch != '\x7f' {
+                self.append_char(ch);
+            }
+        }
+    }
+
+    fn backspace(&mut self) {
+        if let Some(input) = self.input.as_mut() {
+            input.pop();
+        }
+    }
+
+    fn overlay(
+        &self,
+        screen: &Screen,
+        position: TabsPosition,
+    ) -> Option<(u16, Vec<char>, Option<usize>)> {
+        if screen.cols == 0 || screen.rows == 0 {
+            return None;
+        }
+        let row = tab_bar_row(screen, position)?;
+        if let Some(input) = &self.input {
+            let text: Vec<char> = format!(":{input}")
+                .chars()
+                .take(usize::from(screen.cols))
+                .collect();
+            let cursor = text.len().min(usize::from(screen.cols).saturating_sub(1));
+            Some((row, text, Some(cursor)))
+        } else if let Some((notice, at)) = &self.notice
+            && at.elapsed() < Duration::from_secs(4)
+        {
+            let text = notice
+                .chars()
+                .take(usize::from(screen.cols))
+                .collect::<Vec<_>>();
+            Some((row, text, None))
+        } else {
+            None
+        }
+    }
 }
 
 async fn process_events<W: AsyncWrite + Unpin>(
     events: Vec<DecodedInput>,
     keymap: &Keymap,
     mapper: &mut KeyMapper,
+    prompt: &mut PromptState,
     writer: &mut W,
 ) -> Result<EventAction, TuiError> {
     for event in events {
+        if prompt.active() {
+            match event {
+                DecodedInput::Bytes(bytes) => {
+                    if bytes.starts_with(termina_core::keymap::BRACKETED_PASTE_START)
+                        && bytes.ends_with(termina_core::keymap::BRACKETED_PASTE_END)
+                    {
+                        let content = &bytes[termina_core::keymap::BRACKETED_PASTE_START.len()
+                            ..bytes.len() - termina_core::keymap::BRACKETED_PASTE_END.len()];
+                        prompt.append_text(&String::from_utf8_lossy(content));
+                    } else {
+                        prompt.append_text(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+                DecodedInput::Key(decoded) => {
+                    let mods = decoded.chord.mods;
+                    let key = decoded.chord.key;
+                    if mods == Mods::default() {
+                        match key {
+                            KeyCode::Enter => {
+                                if let Some(input) = prompt.input.take() {
+                                    let line = input.trim().to_string();
+                                    if !line.is_empty() {
+                                        write_client_message(
+                                            writer,
+                                            &Message::CommandLine { line },
+                                        )
+                                        .await?;
+                                    }
+                                }
+                            }
+                            KeyCode::Escape => prompt.close(),
+                            KeyCode::Backspace => prompt.backspace(),
+                            KeyCode::Char(ch) => prompt.append_char(char::from(ch)),
+                            KeyCode::Space => prompt.append_char(' '),
+                            _ => {}
+                        }
+                    } else if mods == Mods::CTRL && key == KeyCode::Char(b'c') {
+                        prompt.close();
+                    } else if mods == Mods::CTRL && key == KeyCode::Char(b'h') {
+                        prompt.backspace();
+                    }
+                }
+            }
+            continue;
+        }
         match event {
             DecodedInput::Bytes(bytes) => {
                 write_client_message(writer, &Message::Input { bytes }).await?;
@@ -569,6 +710,9 @@ async fn process_events<W: AsyncWrite + Unpin>(
                     if command == Command::Detach {
                         return Ok(EventAction::Detach);
                     }
+                }
+                KeyOutcome::Prompt => {
+                    prompt.open();
                 }
                 KeyOutcome::Literal(_) => {
                     write_client_message(writer, &Message::Input { bytes: decoded.raw }).await?;
@@ -610,6 +754,7 @@ impl SessionView {
         guard: &mut TermGuard<W>,
         kitty_supported: bool,
         position: TabsPosition,
+        prompt: &PromptState,
     ) -> Result<(), TuiError> {
         let mut output = render::render_body(&self.screen);
         if kitty_supported {
@@ -655,7 +800,28 @@ impl SessionView {
                     .push((place.image_id, clipped.placement_id));
             }
         }
-        output.extend_from_slice(&render::cursor_sequence(&self.screen));
+        let overlay = prompt.overlay(&self.screen, position);
+        if let Some((row, text, cursor_col)) = overlay {
+            let cols = usize::from(self.screen.cols);
+            let mut line: Vec<char> = text;
+            line.resize(cols, ' ');
+            output.extend_from_slice(format!("\x1b[{};1H\x1b[7m", row + 1).as_bytes());
+            let mut encoded = String::with_capacity(cols);
+            for ch in line {
+                encoded.push(ch);
+            }
+            output.extend_from_slice(encoded.as_bytes());
+            output.extend_from_slice(b"\x1b[0m");
+            if let Some(col) = cursor_col {
+                output.extend_from_slice(
+                    format!("\x1b[{};{}H\x1b[?25h", row + 1, col + 1).as_bytes(),
+                );
+            } else {
+                output.extend_from_slice(&render::cursor_sequence(&self.screen));
+            }
+        } else {
+            output.extend_from_slice(&render::cursor_sequence(&self.screen));
+        }
         guard.write_all(&output).map_err(TuiError::Io)?;
         self.dirty = false;
         Ok(())
@@ -952,5 +1118,59 @@ mod tests {
             decoder.feed(paste),
             vec![DecodedInput::Bytes(paste.to_vec())]
         );
+    }
+    #[tokio::test]
+    async fn prompt_edits_input_renders_overlay_and_sends_command_line() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let mut mapper = KeyMapper::new();
+        let mut prompt = PromptState::default();
+        let mut writer = Vec::new();
+        let mut decoder = InputDecoder::new();
+
+        // Leader + ':' opens the prompt and does not forward ':' to the pane.
+        let open = decoder.feed(b"\x02:");
+        assert_eq!(
+            process_events(open, &keymap, &mut mapper, &mut prompt, &mut writer)
+                .await
+                .expect("open prompt"),
+            EventAction::Continue
+        );
+        assert!(prompt.active());
+        assert!(writer.is_empty());
+
+        let mut screen = Screen::new();
+        screen
+            .apply_full(&termina_proto::Full {
+                cols: 40,
+                rows: 4,
+                cells: vec![
+                    termina_proto::Cell::blank(
+                        termina_proto::Color::Default,
+                        termina_proto::Color::Default
+                    );
+                    160
+                ],
+            })
+            .expect("screen");
+        let (row, text, cursor) = prompt
+            .overlay(&screen, TabsPosition::Top)
+            .expect("prompt overlay");
+        assert_eq!(row, 0);
+        assert_eq!(text.first(), Some(&':'));
+        assert_eq!(cursor, Some(1));
+
+        // Backspace, edit, Enter sends CommandLine and closes the prompt.
+        let typed = decoder.feed(b"x\x7frename-tab build\r");
+        assert_eq!(
+            process_events(typed, &keymap, &mut mapper, &mut prompt, &mut writer)
+                .await
+                .expect("submit prompt"),
+            EventAction::Continue
+        );
+        assert!(!prompt.active());
+        let encoded = String::from_utf8_lossy(&writer);
+        assert!(encoded.contains("CommandLine") || encoded.contains("rename-tab build"));
+        assert!(encoded.contains("rename-tab build"));
     }
 }

@@ -2,18 +2,22 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use termina_ghostty_sys::InitError;
 use termina_proto::{Mods, MouseAction, MouseButton, MouseTracking};
 
-use crate::compositor::{self, ComposeParams, ComposedGrid, PaneSnapshot, content_rect};
-use crate::config::TabsPosition;
+use crate::compositor::{
+    self, ComposeOptions, ComposeParams, ComposedGrid, PaneSnapshot, content_rect,
+};
+use crate::config::{Config, TabsPosition};
 use crate::graphics::GraphicsStore;
 use crate::layout::{LayoutError, Rect, placeholder_pane_id};
 use crate::pty::{PtyError, PtyPoll, PtyProcess};
 use crate::shell::{self, ResolvedShell, ShellError};
+use crate::status::{StatusContext, StatusEngine, StatusLine, current_host, current_user};
 use crate::tabs::{Tab, check_pane_limit, check_tab_limit};
 use crate::terminal::{Snapshot, TerminalState};
 use crate::upload::{self, FinishedUpload, ShellFamily, UploadError};
@@ -37,6 +41,7 @@ pub enum SessionError {
     Layout(LayoutError),
     PaneNotFound { pane: u32, session: String },
     TabNotFound { index: u16, session: String },
+    InvalidTabTitle(String),
     Backend(String),
 }
 
@@ -56,6 +61,7 @@ impl fmt::Display for SessionError {
             SessionError::TabNotFound { index, session } => {
                 write!(f, "tab {index} not found in session '{session}'")
             }
+            SessionError::InvalidTabTitle(detail) => write!(f, "invalid tab title: {detail}"),
             SessionError::Backend(message) => f.write_str(message),
         }
     }
@@ -115,6 +121,8 @@ pub struct Pane {
     terminal: TerminalState,
     pty: PtyProcess,
     shell_family: ShellFamily,
+    cwd: String,
+    osc_tail: Vec<u8>,
 }
 
 impl Pane {
@@ -146,11 +154,49 @@ impl Pane {
         self.shell_family
     }
 
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    fn observe_cwd(&mut self, bytes: &[u8]) {
+        self.osc_tail.extend_from_slice(bytes);
+        if self.osc_tail.len() > 8192 {
+            let keep_from = self.osc_tail.len() - 4096;
+            self.osc_tail.drain(..keep_from);
+        }
+        loop {
+            let Some((start, prefix_len, osc7)) = find_cwd_sequence(&self.osc_tail) else {
+                // Keep a short tail in case a sequence was split across reads.
+                if self.osc_tail.len() > 8 {
+                    let keep_from = self.osc_tail.len() - 8;
+                    self.osc_tail.drain(..keep_from);
+                }
+                return;
+            };
+            let after = &self.osc_tail[start + prefix_len..];
+            let Some(end) = find_osc_terminator(after) else {
+                if start > 0 {
+                    self.osc_tail.drain(..start);
+                }
+                return;
+            };
+            let payload = &after[..end.0];
+            if let Ok(text) = std::str::from_utf8(payload)
+                && let Some(path) = parse_cwd_payload(text, osc7)
+            {
+                self.cwd = path;
+            }
+            let consume = start + prefix_len + end.1;
+            self.osc_tail.drain(..consume);
+        }
+    }
+
     /// Feed one PTY output chunk into the terminal and answer terminal queries.
     pub async fn pump_once(&mut self) -> bool {
         let Some(bytes) = self.pty.read().await else {
             return false;
         };
+        self.observe_cwd(&bytes);
         self.terminal.feed(&bytes);
         let responses = self.terminal.take_responses();
         if !responses.is_empty() {
@@ -182,6 +228,7 @@ impl Pane {
                 PtyPoll::Data(bytes) => {
                     bytes_pumped = bytes_pumped.saturating_add(bytes.len());
                     chunks_pumped += 1;
+                    self.observe_cwd(&bytes);
                     self.terminal.feed(&bytes);
                     changed = true;
                     if bytes_pumped >= MAX_PUMP_BYTES_PER_CYCLE
@@ -320,11 +367,16 @@ impl PaneFactory {
             ("TERMINA_PANE", pane_id.as_str()),
         ];
         let pty = PtyProcess::spawn_shell_env(&resolved.path, cols, rows, &envs)?;
+        let cwd = std::env::current_dir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Ok(Pane {
             id,
             terminal,
             pty,
             shell_family: upload::shell_family_for(&resolved.path),
+            cwd,
+            osc_tail: Vec::new(),
         })
     }
 }
@@ -342,6 +394,9 @@ pub struct Session {
     cell_h_px: u16,
     tabs_position: TabsPosition,
     factory: PaneFactory,
+    status: Arc<StatusEngine>,
+    status_line: StatusLine,
+    dim_unfocused: bool,
     graphics: GraphicsStore,
     graphics_removes: Vec<termina_proto::GraphicsRemove>,
 }
@@ -366,6 +421,53 @@ impl Session {
 
     pub fn tabs(&self) -> &[Tab] {
         &self.tabs
+    }
+
+    pub fn tab_titles(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .map(|tab| tab.title().to_string())
+            .collect()
+    }
+
+    /// Rename one tab (1-based index, or the active tab when `None`).
+    pub fn rename_tab(&mut self, index: Option<u16>, title: &str) -> Result<u16, SessionError> {
+        let title = validate_tab_title(title)?;
+        let index0 = match index {
+            Some(index) => self.validate_tab_index(index)?,
+            None => self.active_tab,
+        };
+        self.tabs[index0].set_title(title);
+        Ok(index0 as u16 + 1)
+    }
+
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+
+    pub fn status_context(&self) -> StatusContext {
+        let tab = &self.tabs[self.active_tab];
+        let pane = self.active_pane();
+        StatusContext {
+            session: self.name.clone(),
+            tab_index: self.active_tab as u16 + 1,
+            tab_title: tab.title().to_string(),
+            cwd: (!pane.cwd.is_empty()).then(|| PathBuf::from(&pane.cwd)),
+            user: current_user(),
+            host: current_host(),
+        }
+    }
+
+    /// Recompute the configured status row; returns whether the rendered text changed.
+    pub fn refresh_status(&mut self) -> bool {
+        let ctx = self.status_context();
+        let line = self.status.render(&ctx);
+        if line != self.status_line {
+            self.status_line = line;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn tab(&self, index: usize) -> Option<&Tab> {
@@ -680,7 +782,12 @@ impl Session {
             })
             .collect();
         let focused = self.tabs[self.active_tab].focused_pane_id();
-        Ok(compositor::compose(
+        let options = ComposeOptions {
+            dim_unfocused: self.dim_unfocused,
+            tab_titles: self.tab_titles(),
+            status: self.status_line.clone(),
+        };
+        Ok(compositor::compose_with(
             &ComposeParams {
                 cols: self.grid_cols,
                 rows: self.grid_rows,
@@ -691,6 +798,7 @@ impl Session {
                 focused_pane: focused,
             },
             &refs,
+            &options,
         ))
     }
 
@@ -872,6 +980,8 @@ impl Session {
 pub struct SessionManager {
     sessions: HashMap<String, Session>,
     factory: PaneFactory,
+    status: Arc<StatusEngine>,
+    dim_unfocused: bool,
 }
 
 impl Default for SessionManager {
@@ -885,7 +995,20 @@ impl SessionManager {
         Self {
             sessions: HashMap::new(),
             factory: PaneFactory::new(configured_shell),
+            status: StatusEngine::default_engine(),
+            dim_unfocused: true,
         }
+    }
+
+    /// Build a manager from a validated configuration, loading Lua plugins once.
+    pub fn from_config(config: &Config) -> Result<Self, String> {
+        let status = StatusEngine::from_config(config)?;
+        Ok(Self {
+            sessions: HashMap::new(),
+            factory: PaneFactory::new(config.shell.clone()),
+            status,
+            dim_unfocused: config.colors.unfocused_dim > 0.0,
+        })
     }
 
     /// Create a manager with an injected shell resolver for tests.
@@ -896,6 +1019,8 @@ impl SessionManager {
         Self {
             sessions: HashMap::new(),
             factory: PaneFactory::with_resolver(configured_shell, resolver),
+            status: StatusEngine::default_engine(),
+            dim_unfocused: true,
         }
     }
 
@@ -978,7 +1103,7 @@ impl SessionManager {
         let pane = self
             .factory
             .create_pane(name, pane_id, pane_cols, pane_rows, 0, 0)?;
-        let session = Session {
+        let mut session = Session {
             name: name.to_string(),
             tabs: vec![Tab::new(pane_id)],
             panes: HashMap::from([(pane_id, pane)]),
@@ -990,11 +1115,59 @@ impl SessionManager {
             cell_h_px: 0,
             tabs_position: TabsPosition::Top,
             factory: self.factory.clone(),
+            status: self.status.clone(),
+            status_line: StatusLine::default(),
+            dim_unfocused: self.dim_unfocused,
             graphics: GraphicsStore::default(),
             graphics_removes: Vec::new(),
         };
+        session.refresh_status();
         self.sessions.insert(name.to_string(), session);
         Ok(pane_id)
+    }
+
+    /// Rename a session, preserving its panes and attached state.
+    pub fn rename_session(&mut self, old: &str, new: &str) -> Result<(), SessionError> {
+        validate_session_name(new)?;
+        if old == new {
+            if self.sessions.contains_key(old) {
+                return Ok(());
+            }
+            return Err(SessionError::NotFound(old.to_string()));
+        }
+        if self.sessions.contains_key(new) {
+            return Err(SessionError::Duplicate(new.to_string()));
+        }
+        let mut session = self
+            .sessions
+            .remove(old)
+            .ok_or_else(|| SessionError::NotFound(old.to_string()))?;
+        session.set_name(new.to_string());
+        self.sessions.insert(new.to_string(), session);
+        Ok(())
+    }
+
+    /// Rename a tab in a session (1-based index, or active when `None`).
+    pub fn rename_tab(
+        &mut self,
+        name: &str,
+        index: Option<u16>,
+        title: &str,
+    ) -> Result<u16, SessionError> {
+        self.session_mut_named(name)?.rename_tab(index, title)
+    }
+
+    pub fn status_engine(&self) -> &Arc<StatusEngine> {
+        &self.status
+    }
+
+    /// Execute a tmux-like command line against a session (prompt and CLI control).
+    pub fn dispatch_command(
+        &mut self,
+        session: &str,
+        line: &str,
+    ) -> Result<crate::command::CommandReply, String> {
+        crate::command::dispatch(self, session, line)
     }
 
     /// Release the attached client slot while keeping the session's processes alive (R3).
@@ -1056,6 +1229,108 @@ impl SessionManager {
     pub fn next_pane(&mut self, name: &str) -> Result<u32, SessionError> {
         Ok(self.session_mut_named(name)?.next_pane())
     }
+}
+
+fn validate_tab_title(title: &str) -> Result<String, SessionError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(SessionError::InvalidTabTitle(
+            "title must not be empty".to_string(),
+        ));
+    }
+    if title.chars().count() > 64 {
+        return Err(SessionError::InvalidTabTitle(
+            "title must be at most 64 characters".to_string(),
+        ));
+    }
+    if title.chars().any(|ch| ch.is_control()) {
+        return Err(SessionError::InvalidTabTitle(
+            "title must not contain control characters".to_string(),
+        ));
+    }
+    Ok(title.to_string())
+}
+
+fn find_cwd_sequence(bytes: &[u8]) -> Option<(usize, usize, bool)> {
+    const OSC7: &[u8] = b"\x1b]7;";
+    const OSC99: &[u8] = b"\x1b]9;9;";
+    let mut best: Option<(usize, usize, bool)> = None;
+    for (needle, osc7) in [(OSC7, true), (OSC99, false)] {
+        if let Some(pos) = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            let candidate = (pos, needle.len(), osc7);
+            if best.is_none_or(|current| candidate.0 < current.0) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best
+}
+
+fn find_osc_terminator(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            0x07 => return Some((index, 1)),
+            0x1b if bytes.get(index + 1) == Some(&b'\\') => return Some((index, 2)),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn parse_cwd_payload(payload: &str, osc7: bool) -> Option<String> {
+    let raw = if osc7 {
+        let rest = payload.strip_prefix("file://")?;
+        let slash = rest.find('/')?;
+        &rest[slash..]
+    } else {
+        payload
+    };
+    let decoded = percent_decode(raw)?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    let candidate = if cfg!(windows) {
+        let without_leading = decoded
+            .strip_prefix('/')
+            .filter(|rest| {
+                let bytes = rest.as_bytes();
+                bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+            })
+            .unwrap_or(&decoded);
+        without_leading.replace('/', "\\")
+    } else {
+        decoded
+    };
+    let path = PathBuf::from(&candidate);
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+            let value = u8::from_str_radix(hex, 16).ok()?;
+            out.push(value);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -1621,6 +1896,9 @@ mod tests {
             cell_h_px: 0,
             tabs_position: TabsPosition::Top,
             factory,
+            status: StatusEngine::default_engine(),
+            status_line: StatusLine::default(),
+            dim_unfocused: true,
             graphics: GraphicsStore::default(),
             graphics_removes: Vec::new(),
         };

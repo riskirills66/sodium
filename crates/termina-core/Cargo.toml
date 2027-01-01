@@ -10,6 +10,7 @@ termina-proto = { path = "../termina-proto" }
 termina-ghostty-sys = { path = "../termina-ghostty-sys" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal", "io-std"] }
 portable-pty = { workspace = true }
+mlua = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["signal", "process", "user"] }

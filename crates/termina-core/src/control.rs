@@ -50,6 +50,7 @@ impl From<SessionError> for ControlError {
 pub struct ControlOutcome {
     pub value: ControlValue,
     pub ended_session: Option<String>,
+    pub renamed_session: Option<(String, String)>,
 }
 
 impl ControlOutcome {
@@ -57,6 +58,7 @@ impl ControlOutcome {
         Self {
             value,
             ended_session: None,
+            renamed_session: None,
         }
     }
 }
@@ -110,6 +112,7 @@ impl ControlCore {
                 Ok(ControlOutcome {
                     value: ControlValue::None,
                     ended_session: Some(name),
+                    renamed_session: None,
                 })
             }
             ControlAction::TabList { session } => {
@@ -141,7 +144,8 @@ impl ControlCore {
                 Ok(ControlOutcome {
                     value: ControlValue::None,
                     ended_session: (outcome == crate::session::CloseOutcome::SessionEnded)
-                        .then_some(session),
+                        .then_some(session.clone()),
+                    renamed_session: None,
                 })
             }
             ControlAction::PaneList { session } => {
@@ -163,7 +167,8 @@ impl ControlCore {
                 Ok(ControlOutcome {
                     value: ControlValue::None,
                     ended_session: (outcome == crate::session::CloseOutcome::SessionEnded)
-                        .then_some(session),
+                        .then_some(session.clone()),
+                    renamed_session: None,
                 })
             }
             ControlAction::PaneInput {
@@ -229,6 +234,53 @@ impl ControlCore {
                         }
                     })?;
                 Ok(ControlOutcome::value(ControlValue::Text(text)))
+            }
+            ControlAction::SessionRename { name, new_name } => {
+                manager.rename_session(&name, &new_name)?;
+                if let Some(session) = manager.session_mut(&new_name) {
+                    session.refresh_status();
+                }
+                Ok(ControlOutcome {
+                    value: ControlValue::None,
+                    ended_session: None,
+                    renamed_session: Some((name, new_name)),
+                })
+            }
+            ControlAction::TabRename {
+                session,
+                index,
+                title,
+            } => {
+                manager.rename_tab(&session, index, &title)?;
+                if let Some(session) = manager.session_mut(&session) {
+                    session.refresh_status();
+                }
+                Ok(ControlOutcome::value(ControlValue::None))
+            }
+            ControlAction::Command { session, line } => {
+                let reply = manager
+                    .dispatch_command(&session, &line)
+                    .map_err(ControlError::InvalidArgument)?;
+                let current = reply
+                    .renamed_session
+                    .as_ref()
+                    .map(|(_, new)| new.as_str())
+                    .unwrap_or(&session);
+                if reply.ended_session.is_none()
+                    && let Some(session) = manager.session_mut(current)
+                {
+                    session.refresh_status();
+                }
+                let text = if reply.message.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", reply.message)
+                };
+                Ok(ControlOutcome {
+                    value: ControlValue::Text(text),
+                    ended_session: reply.ended_session,
+                    renamed_session: reply.renamed_session,
+                })
             }
         }
     }
@@ -1146,5 +1198,107 @@ mod tests {
             .map(|info| info.id)
             .collect();
         assert_eq!(ids, vec![first_pane, second_pane]);
+    }
+    #[tokio::test]
+    async fn control_commands_rename_tabs_and_sessions_and_surface_errors() {
+        let core = ControlCore::new(SessionManager::new(None));
+        new_named(&core, "work").await;
+        let outcome = call(
+            &core,
+            ControlAction::Command {
+                session: "work".to_string(),
+                line: "rename-tab build logs".to_string(),
+            },
+        )
+        .await
+        .expect("rename-tab command");
+        assert_eq!(
+            outcome.value,
+            ControlValue::Text("renamed tab 1 to 'build logs'\n".to_string())
+        );
+        {
+            let manager = core.manager().lock().await;
+            let session = manager.session("work").expect("work");
+            assert_eq!(session.tabs()[0].title(), "build logs");
+        }
+
+        call(
+            &core,
+            ControlAction::Command {
+                session: "work".to_string(),
+                line: "new-tab".to_string(),
+            },
+        )
+        .await
+        .expect("new-tab command");
+        call(
+            &core,
+            ControlAction::Command {
+                session: "work".to_string(),
+                line: "rename-tab 2 tests".to_string(),
+            },
+        )
+        .await
+        .expect("rename-tab index");
+        {
+            let manager = core.manager().lock().await;
+            let session = manager.session("work").expect("work");
+            assert_eq!(session.tabs()[1].title(), "tests");
+        }
+
+        call(
+            &core,
+            ControlAction::TabRename {
+                session: "work".to_string(),
+                index: Some(1),
+                title: "first".to_string(),
+            },
+        )
+        .await
+        .expect("tab rename control");
+        {
+            let manager = core.manager().lock().await;
+            assert_eq!(manager.session("work").unwrap().tabs()[0].title(), "first");
+        }
+
+        let outcome = call(
+            &core,
+            ControlAction::Command {
+                session: "work".to_string(),
+                line: "rename-session renamed".to_string(),
+            },
+        )
+        .await
+        .expect("rename-session command");
+        assert_eq!(
+            outcome.renamed_session,
+            Some(("work".to_string(), "renamed".to_string()))
+        );
+        {
+            let manager = core.manager().lock().await;
+            assert!(manager.session("work").is_none());
+            let session = manager.session("renamed").expect("renamed");
+            assert_eq!(session.tabs()[0].title(), "first");
+            assert_eq!(session.tabs()[1].title(), "tests");
+        }
+
+        let error = call(
+            &core,
+            ControlAction::Command {
+                session: "renamed".to_string(),
+                line: "not-a-command".to_string(),
+            },
+        )
+        .await
+        .expect_err("unknown command");
+        assert!(error.message().contains("unknown command"), "{error}");
+        call(
+            &core,
+            ControlAction::SessionKill {
+                name: "renamed".to_string(),
+            },
+        )
+        .await
+        .expect("kill renamed");
     }
 }

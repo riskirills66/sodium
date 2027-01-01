@@ -14,8 +14,8 @@ use termina_core::keymap::{KeyChord, KeyMapper, Keymap, MapperState};
 use termina_core::server::{read_client_message, write_client_message};
 use termina_core::transport::{ClientStream, Listener};
 use termina_proto::{
-    Command, KeyCode, Message, Mods, MouseAction, MouseButton, MouseTracking, Resize, UploadResult,
-    error_code,
+    Cell, Color, Command, KeyCode, Message, Mods, MouseAction, MouseButton, MouseTracking, Resize,
+    UploadResult, attrs, error_code,
 };
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::chrome::{self, layered_alpha};
 use crate::control::{self, ConnectionSpec};
-use crate::render::{CellRect, GraphicsState, Grid, Theme, pane_rects, resolve_color};
+use crate::render::{CellRect, GraphicsState, Grid, Theme, dim_color, pane_rects, resolve_color};
 use crate::selection::{self, Selection};
 use crate::upload::{self, UploadCandidate};
 use crate::{GuiError, KeyAction, handle_key_chord};
@@ -164,8 +164,13 @@ const VK_F1: i32 = 0x70;
 const VK_F12: i32 = 0x7B;
 const VK_C: i32 = 0x43;
 const VK_V: i32 = 0x56;
+const VK_OEM_1: i32 = 0xBA;
 const VK_OEM_PLUS: i32 = 0xBB;
+const VK_OEM_COMMA: i32 = 0xBC;
 const VK_OEM_MINUS: i32 = 0xBD;
+const VK_OEM_PERIOD: i32 = 0xBE;
+const VK_OEM_2: i32 = 0xBF;
+const VK_OEM_3: i32 = 0xC0;
 const VK_ADD: i32 = 0x6B;
 const VK_SUBTRACT: i32 = 0x6D;
 const CF_DIB: u32 = 8;
@@ -359,6 +364,10 @@ enum ConnectionCommand {
         return_mode: bool,
         reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     },
+    Renamed {
+        old: String,
+        new: String,
+    },
 }
 
 struct ConnectionState {
@@ -511,6 +520,8 @@ struct WindowState {
     next_upload_id: u32,
     dirty: bool,
     suppress_char: bool,
+    prompt: Option<String>,
+    notice: Option<(String, Instant)>,
     last_update: Option<Instant>,
 }
 
@@ -561,6 +572,8 @@ impl WindowState {
             next_upload_id: 1,
             dirty: true,
             suppress_char: false,
+            prompt: None,
+            notice: None,
             last_update: None,
         }
     }
@@ -685,6 +698,39 @@ impl WindowState {
                     self.last_mouse_cell = None;
                 }
             }
+            Message::CommandResult {
+                ok,
+                message,
+                detach,
+            } => {
+                if !message.is_empty() {
+                    self.notice = Some((message, Instant::now()));
+                } else if ok {
+                    self.notice = None;
+                }
+                if detach {
+                    if !self.return_stack.is_empty() {
+                        self.begin_return();
+                    } else {
+                        self.should_quit = true;
+                    }
+                }
+                self.dirty = true;
+            }
+            Message::SessionRenamed { name } => {
+                let old = self.current_spec.session.clone();
+                if old != name {
+                    for previous in &mut self.return_stack {
+                        if previous.session == old {
+                            previous.session = name.clone();
+                        }
+                    }
+                    self.current_spec.session = name.clone();
+                    let _ = self
+                        .switch_tx
+                        .send(ConnectionCommand::Renamed { old, new: name });
+                }
+            }
             Message::UploadResult(UploadResult {
                 ok: false, message, ..
             }) => {
@@ -738,8 +784,47 @@ impl WindowState {
         self.should_quit = false;
         self.next_upload_id = 1;
         self.suppress_char = false;
+        self.prompt = None;
+        self.notice = None;
         self.last_update = None;
         self.dirty = true;
+    }
+
+    fn overlay_status(&self) -> Option<(u16, Vec<Cell>)> {
+        if self.grid.cols == 0 {
+            return None;
+        }
+        let bar_row = self.tab_bar_row()?;
+        let cols = usize::from(self.grid.cols);
+        let (text, prompt) = if let Some(input) = &self.prompt {
+            (format!(":{input}"), true)
+        } else if let Some((notice, at)) = &self.notice
+            && at.elapsed() < Duration::from_secs(4)
+        {
+            (notice.clone(), false)
+        } else {
+            return None;
+        };
+        let chars: Vec<char> = text.chars().take(cols).collect();
+        let mut cells = vec![
+            Cell {
+                text: " ".to_string(),
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: attrs::REVERSE,
+            };
+            cols
+        ];
+        for (index, ch) in chars.iter().enumerate() {
+            cells[index].text = ch.to_string();
+        }
+        if prompt {
+            let cursor = chars.len().min(cols.saturating_sub(1));
+            cells[cursor].attrs = 0;
+            cells[cursor].text = " ".to_string();
+        }
+        Some((bar_row, cells))
     }
 
     fn resize_client(&mut self, hwnd: Hwnd) {
@@ -1221,11 +1306,19 @@ async fn run_connections(
                 let Some(command) = command else {
                     break;
                 };
-                let ConnectionCommand::Switch {
-                    spec,
-                    return_mode,
-                    reply,
-                } = command;
+                match command {
+                    ConnectionCommand::Renamed { old, new } => {
+                        if current.spec.session == old {
+                            current.spec.session = new;
+                            sync_ipc(&mut ipc, &current.spec, &cmd_tx).await;
+                        }
+                        continue;
+                    }
+                    ConnectionCommand::Switch {
+                        spec,
+                        return_mode,
+                        reply,
+                    } => {
                 if pending.is_some() {
                     let error = "switch already in progress".to_string();
                     if let Some(reply) = reply {
@@ -1257,6 +1350,8 @@ async fn run_connections(
                     return_mode,
                     reply,
                 });
+                    }
+                }
             }
             result = wait_open(&mut open_rx), if pending.is_some() => {
                 let pending = pending.take().expect("pending switch");
@@ -1693,12 +1788,24 @@ unsafe extern "system" fn window_proc(
                             state.pending_high_surrogate = None;
                             char::from_u32(u32::from(unit))
                         };
-                        if let Some(character) = character
-                            && character >= ' '
-                        {
-                            let mut bytes = [0u8; 4];
-                            let encoded = character.encode_utf8(&mut bytes);
-                            state.send(upload::typed_text_message(encoded));
+                        if let Some(character) = character {
+                            if state.prompt.is_some() {
+                                if character >= ' '
+                                    && character != '\x7f'
+                                    && state
+                                        .prompt
+                                        .as_ref()
+                                        .is_some_and(|line| line.chars().count() < 512)
+                                    && let Some(line) = state.prompt.as_mut()
+                                {
+                                    line.push(character);
+                                    state.dirty = true;
+                                }
+                            } else if character >= ' ' {
+                                let mut bytes = [0u8; 4];
+                                let encoded = character.encode_utf8(&mut bytes);
+                                state.send(upload::typed_text_message(encoded));
+                            }
                         }
                     }
                 });
@@ -1914,8 +2021,8 @@ fn key_down(vk: i32) -> bool {
         .any(|code| (unsafe { GetKeyState(*code) } as u16 & 0x8000) != 0)
 }
 
-fn vk_to_key(vk: i32) -> Option<KeyCode> {
-    Some(match vk {
+fn vk_to_key(vk: i32, shift: bool) -> Option<(KeyCode, bool)> {
+    let key = match vk {
         VK_BACK => KeyCode::Backspace,
         VK_TAB => KeyCode::Tab,
         VK_RETURN => KeyCode::Enter,
@@ -1934,18 +2041,119 @@ fn vk_to_key(vk: i32) -> Option<KeyCode> {
         VK_F1..=VK_F12 => KeyCode::F((vk - VK_F1 + 1) as u8),
         0x41..=0x5A => KeyCode::Char((vk as u8) + (b'a' - b'A')),
         0x30..=0x39 => KeyCode::Char(vk as u8),
+        VK_OEM_1 => {
+            return Some((KeyCode::Char(if shift { b':' } else { b';' }), true));
+        }
+        VK_OEM_PLUS => {
+            return Some((KeyCode::Char(if shift { b'+' } else { b'=' }), true));
+        }
+        VK_OEM_COMMA => {
+            return Some((KeyCode::Char(if shift { b'<' } else { b',' }), true));
+        }
+        VK_OEM_MINUS => {
+            return Some((KeyCode::Char(if shift { b'_' } else { b'-' }), true));
+        }
+        VK_OEM_PERIOD => {
+            return Some((KeyCode::Char(if shift { b'>' } else { b'.' }), true));
+        }
+        VK_OEM_2 => {
+            return Some((KeyCode::Char(if shift { b'?' } else { b'/' }), true));
+        }
+        VK_OEM_3 => {
+            return Some((KeyCode::Char(if shift { b'~' } else { b'`' }), true));
+        }
         _ => return None,
-    })
+    };
+    Some((key, false))
 }
 
 fn plain_key_bypasses_keymap(printable: bool, ctrl: bool, alt: bool, leader_pending: bool) -> bool {
     printable && !ctrl && !alt && !leader_pending
 }
 
+fn prompt_text_key(vk: i32, ctrl: bool, alt: bool) -> bool {
+    if ctrl || alt {
+        return false;
+    }
+    matches!(
+        vk,
+        0x30..=0x39
+            | 0x41..=0x5A
+            | VK_SPACE
+            | VK_OEM_1
+            | VK_OEM_PLUS
+            | VK_OEM_COMMA
+            | VK_OEM_MINUS
+            | VK_OEM_PERIOD
+            | VK_OEM_2
+            | VK_OEM_3
+            | 0xDB..=0xDF
+    )
+}
+
+fn handle_prompt_keydown(vk: i32, ctrl: bool, alt: bool) -> bool {
+    match vk {
+        VK_RETURN => {
+            WINDOW_STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    let Some(input) = state.prompt.take() else {
+                        return;
+                    };
+                    let line = input.trim().to_string();
+                    state.notice = None;
+                    state.dirty = true;
+                    if !line.is_empty() {
+                        state.send(Message::CommandLine { line });
+                    }
+                }
+            });
+            true
+        }
+        VK_ESCAPE => {
+            WINDOW_STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.prompt = None;
+                    state.dirty = true;
+                }
+            });
+            true
+        }
+        VK_BACK => {
+            WINDOW_STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut()
+                    && let Some(line) = state.prompt.as_mut()
+                {
+                    line.pop();
+                    state.dirty = true;
+                }
+            });
+            true
+        }
+        VK_C if ctrl && !alt => {
+            WINDOW_STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.prompt = None;
+                    state.dirty = true;
+                }
+            });
+            true
+        }
+        _ => !prompt_text_key(vk, ctrl, alt),
+    }
+}
+
 fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     let ctrl = key_down(VK_CONTROL);
     let alt = key_down(VK_MENU);
     let shift = key_down(VK_SHIFT);
+    let prompt_active = WINDOW_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|state| state.prompt.is_some())
+    });
+    if prompt_active {
+        return handle_prompt_keydown(vk, ctrl, alt);
+    }
     let mut mods = Mods::default();
     if ctrl {
         mods = mods.union(Mods::CTRL);
@@ -1980,9 +2188,12 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
         zoom_font(hwnd, -ZOOM_STEP);
         return true;
     }
-    let Some(key) = vk_to_key(vk) else {
+    let Some((key, strip_shift)) = vk_to_key(vk, shift) else {
         return false;
     };
+    if strip_shift {
+        mods = Mods(mods.bits() & !Mods::SHIFT.bits());
+    }
     let printable = matches!(key, KeyCode::Char(_) | KeyCode::Space);
     let leader_pending = WINDOW_STATE.with(|cell| {
         cell.borrow()
@@ -2024,6 +2235,11 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
                 }
                 KeyAction::Copy => {
                     copy_selection_to_clipboard(hwnd);
+                }
+                KeyAction::Prompt => {
+                    state.prompt = Some(String::new());
+                    state.notice = None;
+                    state.dirty = true;
                 }
                 KeyAction::Ignore => {}
             }
@@ -2385,6 +2601,8 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
     let rows = state.grid.rows;
     let paint_cols = drawable_cells(dib, cols, cell_w, false);
     let paint_rows = drawable_cells(dib, rows, cell_h, true);
+    let overlay = state.overlay_status();
+    let show_cursor = state.prompt.is_none();
     {
         let WindowState {
             grid,
@@ -2400,16 +2618,31 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
         let mut last_color = u32::MAX;
         for row in 0..paint_rows {
             for col in 0..paint_cols {
-                let Some(cell) = grid.cell(row, col) else {
-                    continue;
+                let overlay_cell = overlay.as_ref().and_then(|(overlay_row, cells)| {
+                    (*overlay_row == row)
+                        .then(|| cells.get(usize::from(col)))
+                        .flatten()
+                });
+                let cell = match overlay_cell {
+                    Some(cell) => cell,
+                    None => {
+                        let Some(cell) = grid.cell(row, col) else {
+                            continue;
+                        };
+                        if cell.width == 0 {
+                            continue;
+                        }
+                        cell
+                    }
                 };
-                if cell.width == 0 {
-                    continue;
-                }
                 let mut fg = resolve_color(cell.fg, &theme.palette, theme.foreground);
                 let mut bg = resolve_color(cell.bg, &theme.palette, theme.background);
                 if cell.attrs & termina_proto::attrs::REVERSE != 0 {
                     std::mem::swap(&mut fg, &mut bg);
+                }
+                if cell.attrs & termina_proto::attrs::DIM != 0 && theme.unfocused_dim > 0.0 {
+                    fg = dim_color(fg, theme.background, theme.unfocused_dim);
+                    bg = dim_color(bg, theme.background, theme.unfocused_dim);
                 }
                 let selected = !spans.is_empty()
                     && spans.iter().any(|(span_row, start, end)| {
@@ -2539,7 +2772,9 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
     }
     // Kitty graphics composited at cell coordinates, clipped to each pane rectangle.
     if state.graphics.images.is_empty() {
-        paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
+        if show_cursor {
+            paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
+        }
         return;
     }
     let panes = state.panes();
@@ -2605,7 +2840,9 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
             );
         }
     }
-    paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
+    if show_cursor {
+        paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
+    }
 }
 
 fn drawable_cells(dib: Option<DibTarget>, cells: u16, cell_px: i32, vertical: bool) -> u16 {
@@ -2685,6 +2922,17 @@ mod tests {
         assert!(plain_key_bypasses_keymap(true, false, false, false));
         assert!(!plain_key_bypasses_keymap(true, true, false, false));
         assert!(!plain_key_bypasses_keymap(false, false, false, false));
+    }
+
+    #[test]
+    fn shifted_semicolon_maps_to_colon_for_leader_prompt() {
+        assert_eq!(
+            vk_to_key(VK_OEM_1, false),
+            Some((KeyCode::Char(b';'), true))
+        );
+        assert_eq!(vk_to_key(VK_OEM_1, true), Some((KeyCode::Char(b':'), true)));
+        assert!(prompt_text_key(VK_OEM_1, false, false));
+        assert!(!prompt_text_key(VK_OEM_1, true, false));
     }
 
     #[test]

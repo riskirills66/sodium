@@ -33,7 +33,7 @@ and `src/bin/terminad.rs`).
 |---|---|
 |`crates/termina-ghostty-sys`|Pinned libghostty-vt build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. The only crate that calls libghostty.|
 |`crates/termina-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
-|`crates/termina-core`|Config, shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, compositor, keymap, Kitty store, upload sink, headless control, coalescing server and transports.|
+|`crates/termina-core`|Config (plus Lua overrides/plugins), shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, status row, command dispatch, compositor, keymap, Kitty store, upload sink, headless control, coalescing server and transports.|
 |`crates/termina-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
 |`crates/termina-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, selection/copy, drop and clipboard upload capture.|
 |`crates/termina-cli`|Bins `termina` and `terminad`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, client mode selection (terminal TUI default, `--tui`/`--gui`, in-GUI switch request), headless `session`/`tab`/`pane` control and plain output.|
@@ -84,7 +84,8 @@ The root `[workspace.dependencies]` table and per-crate manifests are the comple
 
 - `tokio` — async IPC, PTY/process IO, signals and timers (`termina-core`, `termina-tui`,
   `termina-gui`, `termina-cli`), with per-crate feature subsets.
-- `toml` and `sha2` — hand-validated config parsing and SHA-256 upload integrity in
+- `toml`, `sha2` and `mlua` (`lua54`, `vendored`, `send`) — hand-validated config parsing,
+  SHA-256 upload integrity, and embedded Lua config overrides/plugin commands and status widgets in
   `termina-core`.
 - `png` — libghostty's `GHOSTTY_SYS_OPT_DECODE_PNG` callback in `termina-ghostty-sys` and
   clipboard bitmap encoding in `termina-gui`.
@@ -108,8 +109,10 @@ known limits with `shortcut: <limit>, <when to upgrade>`.
   end-to-end lifecycle tests in `crates/termina-cli/tests/lifecycle.rs` against the real `termina`
   and `terminad` binaries. Coverage includes the protocol codec, config validation, keymap,
   shell resolution, BSP layout/compositor, Kitty store and clipping, upload sanitization/caps,
-  headless control, server lifecycle on temp sockets/named pipes, the stdio bridge without a real
-  SSH host, TUI input/rendering, GUI selection/upload helpers, and CLI argument/output/exit codes.
+  headless control and tmux-like command dispatch, config Lua overrides/plugins, status row
+  templates/git widgets, server lifecycle on temp sockets/named pipes, the stdio bridge without a
+  real SSH host, TUI input/rendering/prompt, GUI selection/upload/dim helpers, and CLI
+  argument/output/exit codes.
 - Loop tests: `bun test scripts/memory scripts/live`.
 - Keep tests deterministic and isolated (temp directories, unique sockets/pipes, no real network);
   new tests only on request or for edge cases. Each test runs in seconds and the gate stays fast.

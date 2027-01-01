@@ -11,7 +11,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn new(detail: impl Into<String>) -> Self {
+    pub(crate) fn new(detail: impl Into<String>) -> Self {
         Self {
             detail: detail.into(),
         }
@@ -52,13 +52,15 @@ pub struct FontConfig {
     pub fallback: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColorsConfig {
     pub palette: [Rgb; 16],
     pub foreground: Rgb,
     pub background: Rgb,
     pub cursor: Rgb,
     pub selection: Rgb,
+    /// How much unfocused panes are dimmed toward the background (0.0 = off, 1.0 = background).
+    pub unfocused_dim: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +92,31 @@ pub struct KeysConfig {
     pub bind: BTreeMap<String, String>,
 }
 
+/// Configurable cell-rendered status row formats (tmux-like `#{token}` placeholders).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusConfig {
+    pub left: String,
+    pub right: String,
+}
+
+/// Lua config overrides and plugin discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaConfig {
+    pub enabled: bool,
+    pub init: Option<String>,
+    pub plugins_dir: Option<String>,
+}
+
+impl Default for LuaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            init: None,
+            plugins_dir: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Config {
     pub chrome: ChromeConfig,
@@ -100,6 +127,10 @@ pub struct Config {
     pub upload: UploadConfig,
     pub shell: Option<String>,
     pub keys: KeysConfig,
+    pub status: StatusConfig,
+    pub lua: LuaConfig,
+    /// Directory containing `config.toml`; used to resolve default Lua scripts. Never serialized.
+    pub source_dir: Option<PathBuf>,
 }
 
 pub const DEFAULT_PALETTE: [&str; 16] = [
@@ -139,6 +170,7 @@ impl Default for ColorsConfig {
             background: parse_hex("#000000").expect("built-in color is valid"),
             cursor: parse_hex("#ffffff").expect("built-in color is valid"),
             selection: parse_hex("#44475a").expect("built-in color is valid"),
+            unfocused_dim: 0.45,
         }
     }
 }
@@ -258,7 +290,12 @@ impl Config {
         let text = std::fs::read_to_string(path).map_err(|error| {
             ConfigError::new(format!("cannot read '{}': {error}", path.display()))
         })?;
-        Self::parse(&text)
+        let mut config = Self::parse(&text)?;
+        config.source_dir = path.parent().map(Path::to_path_buf);
+        if config.lua.enabled {
+            config = crate::lua::apply_config_script(&config)?;
+        }
+        Ok(config)
     }
 
     /// Parse and strictly validate a TOML configuration document.
@@ -269,7 +306,7 @@ impl Config {
         Self::from_table(table)
     }
 
-    fn from_table(mut root: toml::Table) -> Result<Self, ConfigError> {
+    pub(crate) fn from_table(mut root: toml::Table) -> Result<Self, ConfigError> {
         let mut config = Config::default();
 
         if let Some(value) = root.remove("shell") {
@@ -357,6 +394,15 @@ impl Config {
             if let Some(value) = section.take("selection") {
                 config.colors.selection = parse_color(value, "colors.selection")?;
             }
+            if let Some(value) = section.take("unfocused_dim") {
+                let dim = parse_float(value, "colors.unfocused_dim")?;
+                if !dim.is_finite() || !(0.0..=1.0).contains(&dim) {
+                    return Err(ConfigError::new(
+                        "'colors.unfocused_dim' must be a finite number between 0.0 and 1.0",
+                    ));
+                }
+                config.colors.unfocused_dim = dim;
+            }
             section.finish()?;
         }
 
@@ -431,6 +477,39 @@ impl Config {
             section.finish()?;
         }
 
+        if let Some(section) = Section::open(&mut root, "status")? {
+            let mut section = section;
+            if let Some(value) = section.take("left") {
+                let left = parse_string(value, "status.left")?;
+                validate_status_format(&left, "status.left")?;
+                config.status.left = left;
+            }
+            if let Some(value) = section.take("right") {
+                let right = parse_string(value, "status.right")?;
+                validate_status_format(&right, "status.right")?;
+                config.status.right = right;
+            }
+            section.finish()?;
+        }
+
+        if let Some(section) = Section::open(&mut root, "lua")? {
+            let mut section = section;
+            if let Some(value) = section.take("enabled") {
+                config.lua.enabled = parse_bool(value, "lua.enabled")?;
+            }
+            if let Some(value) = section.take("init") {
+                let init = parse_string(value, "lua.init")?;
+                validate_script_path(&init, "lua.init")?;
+                config.lua.init = Some(init);
+            }
+            if let Some(value) = section.take("plugins_dir") {
+                let plugins = parse_string(value, "lua.plugins_dir")?;
+                validate_script_path(&plugins, "lua.plugins_dir")?;
+                config.lua.plugins_dir = Some(plugins);
+            }
+            section.finish()?;
+        }
+
         if let Some((key, _)) = root.iter().next() {
             return Err(ConfigError::new(format!("unknown key '{key}'")));
         }
@@ -439,6 +518,170 @@ impl Config {
             .map_err(|error| ConfigError::new(error.to_string()))?;
         Ok(config)
     }
+
+    /// Serialize the current config back to the strict TOML table shape (used by Lua overrides).
+    pub(crate) fn to_table(&self) -> toml::Table {
+        fn table(value: toml::Value) -> toml::Value {
+            value
+        }
+        let mut root = toml::Table::new();
+        if let Some(shell) = &self.shell {
+            root.insert("shell".to_string(), toml::Value::String(shell.clone()));
+        }
+        let mut chrome = toml::Table::new();
+        chrome.insert(
+            "enabled".to_string(),
+            toml::Value::Boolean(self.chrome.enabled),
+        );
+        root.insert("chrome".to_string(), table(toml::Value::Table(chrome)));
+
+        let mut font = toml::Table::new();
+        font.insert(
+            "family".to_string(),
+            toml::Value::String(self.font.family.clone()),
+        );
+        font.insert("size".to_string(), toml::Value::Float(self.font.size));
+        font.insert(
+            "fallback".to_string(),
+            toml::Value::Array(
+                self.font
+                    .fallback
+                    .iter()
+                    .map(|item| toml::Value::String(item.clone()))
+                    .collect(),
+            ),
+        );
+        root.insert("font".to_string(), toml::Value::Table(font));
+
+        let mut colors = toml::Table::new();
+        colors.insert(
+            "palette".to_string(),
+            toml::Value::Array(
+                self.colors
+                    .palette
+                    .iter()
+                    .map(|rgb| toml::Value::String(hex_color(*rgb)))
+                    .collect(),
+            ),
+        );
+        colors.insert(
+            "foreground".to_string(),
+            toml::Value::String(hex_color(self.colors.foreground)),
+        );
+        colors.insert(
+            "background".to_string(),
+            toml::Value::String(hex_color(self.colors.background)),
+        );
+        colors.insert(
+            "cursor".to_string(),
+            toml::Value::String(hex_color(self.colors.cursor)),
+        );
+        colors.insert(
+            "selection".to_string(),
+            toml::Value::String(hex_color(self.colors.selection)),
+        );
+        colors.insert(
+            "unfocused_dim".to_string(),
+            toml::Value::Float(self.colors.unfocused_dim),
+        );
+        root.insert("colors".to_string(), toml::Value::Table(colors));
+
+        let mut background = toml::Table::new();
+        background.insert(
+            "opacity".to_string(),
+            toml::Value::Float(self.background.opacity),
+        );
+        root.insert("background".to_string(), toml::Value::Table(background));
+
+        let mut tabs = toml::Table::new();
+        tabs.insert(
+            "position".to_string(),
+            toml::Value::String(
+                match self.tabs.position {
+                    TabsPosition::Top => "top",
+                    TabsPosition::Bottom => "bottom",
+                }
+                .to_string(),
+            ),
+        );
+        root.insert("tabs".to_string(), toml::Value::Table(tabs));
+
+        let mut upload = toml::Table::new();
+        upload.insert(
+            "remote_dir".to_string(),
+            toml::Value::String(self.upload.remote_dir.clone()),
+        );
+        upload.insert(
+            "max_mb".to_string(),
+            toml::Value::Integer(i64::from(self.upload.max_mb)),
+        );
+        root.insert("upload".to_string(), toml::Value::Table(upload));
+
+        let mut keys = toml::Table::new();
+        keys.insert(
+            "leader".to_string(),
+            toml::Value::String(self.keys.leader.clone()),
+        );
+        let mut bind = toml::Table::new();
+        for (name, spec) in &self.keys.bind {
+            bind.insert(name.clone(), toml::Value::String(spec.clone()));
+        }
+        keys.insert("bind".to_string(), toml::Value::Table(bind));
+        root.insert("keys".to_string(), toml::Value::Table(keys));
+
+        let mut status = toml::Table::new();
+        status.insert(
+            "left".to_string(),
+            toml::Value::String(self.status.left.clone()),
+        );
+        status.insert(
+            "right".to_string(),
+            toml::Value::String(self.status.right.clone()),
+        );
+        root.insert("status".to_string(), toml::Value::Table(status));
+
+        let mut lua = toml::Table::new();
+        lua.insert(
+            "enabled".to_string(),
+            toml::Value::Boolean(self.lua.enabled),
+        );
+        if let Some(init) = &self.lua.init {
+            lua.insert("init".to_string(), toml::Value::String(init.clone()));
+        }
+        if let Some(dir) = &self.lua.plugins_dir {
+            lua.insert("plugins_dir".to_string(), toml::Value::String(dir.clone()));
+        }
+        root.insert("lua".to_string(), toml::Value::Table(lua));
+        root
+    }
+}
+
+fn hex_color(color: Rgb) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+}
+
+fn validate_status_format(text: &str, key: &str) -> Result<(), ConfigError> {
+    if text.chars().count() > 1024 {
+        return Err(ConfigError::new(format!(
+            "'{key}' must be at most 1024 characters"
+        )));
+    }
+    if text.chars().any(|ch| ch.is_control()) {
+        return Err(ConfigError::new(format!(
+            "'{key}' must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_script_path(text: &str, key: &str) -> Result<(), ConfigError> {
+    if text.is_empty() {
+        return Err(ConfigError::new(format!("'{key}' must not be empty")));
+    }
+    if text.contains('\0') {
+        return Err(ConfigError::new(format!("'{key}' must not contain NUL")));
+    }
+    Ok(())
 }
 
 struct Section {
@@ -572,6 +815,7 @@ mod tests {
         assert_eq!(config.colors.background, Rgb::new(0, 0, 0));
         assert_eq!(config.colors.cursor, Rgb::new(0xff, 0xff, 0xff));
         assert_eq!(config.colors.selection, Rgb::new(0x44, 0x47, 0x5a));
+        assert_eq!(config.colors.unfocused_dim, 0.45);
         assert_eq!(config.background.opacity, 1.0);
         assert_eq!(config.tabs.position, TabsPosition::Top);
         assert_eq!(config.upload.remote_dir, "/tmp/termina-uploads");
@@ -579,6 +823,11 @@ mod tests {
         assert_eq!(config.shell, None);
         assert_eq!(config.keys.leader, "ctrl+b");
         assert!(config.keys.bind.is_empty());
+        assert!(config.status.left.is_empty());
+        assert!(config.status.right.is_empty());
+        assert!(config.lua.enabled);
+        assert_eq!(config.lua.init, None);
+        assert_eq!(config.lua.plugins_dir, None);
         let mut expected_palette = [Rgb::new(0, 0, 0); 16];
         for (slot, hex) in expected_palette.iter_mut().zip(DEFAULT_PALETTE) {
             *slot = parse_hex(hex).unwrap();
@@ -804,6 +1053,80 @@ mod tests {
             parse_ok("shell = \"/bin/zsh\"\n").shell.as_deref(),
             Some("/bin/zsh")
         );
+    }
+
+    #[test]
+    fn config_parses_status_lua_and_unfocused_dim() {
+        let config = parse_ok(
+            r##"
+            [colors]
+            unfocused_dim = 0.6
+
+            [status]
+            left = "#{user}@#{host}"
+            right = "#{git_branch}#{git_dirty} #{widget:clock}"
+
+            [lua]
+            enabled = false
+            init = "init.lua"
+            plugins_dir = "plugins"
+        "##,
+        );
+        assert_eq!(config.colors.unfocused_dim, 0.6);
+        assert_eq!(config.status.left, "#{user}@#{host}");
+        assert_eq!(
+            config.status.right,
+            "#{git_branch}#{git_dirty} #{widget:clock}"
+        );
+        assert!(!config.lua.enabled);
+        assert_eq!(config.lua.init.as_deref(), Some("init.lua"));
+        assert_eq!(config.lua.plugins_dir.as_deref(), Some("plugins"));
+        assert!(parse_err("[colors]\nunfocused_dim = 1.1\n").contains("unfocused_dim"));
+        assert!(parse_err("[colors]\nunfocused_dim = -0.1\n").contains("unfocused_dim"));
+        assert!(parse_err("[status]\nleft = \"a\\nb\"\n").contains("status.left"));
+        assert!(parse_err("[status]\nright = 1\n").contains("status.right"));
+        assert!(parse_err("[lua]\nenabled = \"yes\"\n").contains("lua.enabled"));
+        assert!(parse_err("[lua]\ninit = \"\"\n").contains("lua.init"));
+    }
+
+    #[test]
+    fn config_lua_init_overrides_and_validates_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "termina-lua-config-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config_path = dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[font]\nsize = 13.0\n[status]\nleft = \"old\"\n",
+        )
+        .expect("write config");
+        std::fs::write(
+            dir.join("init.lua"),
+            r##"
+            termina.set("font.size", 18)
+            termina.set("status.left", "#{session}")
+            termina.set("keys.bind.new-tab", "leader t")
+            termina.command("noop", function() end)
+        "##,
+        )
+        .expect("write init");
+        let config = Config::load_from(&config_path).expect("lua config");
+        assert_eq!(config.font.size, 18.0);
+        assert_eq!(config.status.left, "#{session}");
+        assert_eq!(
+            config.keys.bind.get("new-tab").map(String::as_str),
+            Some("leader t")
+        );
+        assert_eq!(config.source_dir.as_deref(), Some(dir.as_path()));
+
+        std::fs::write(dir.join("init.lua"), "termina.set(\"bogus\", true)")
+            .expect("write bad init");
+        let error = Config::load_from(&config_path).expect_err("unknown key");
+        assert!(error.to_string().contains("unknown key"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

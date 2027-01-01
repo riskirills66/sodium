@@ -51,6 +51,7 @@ pub enum KeyAction {
     Command(Command),
     Key(KeyChord),
     Copy,
+    Prompt,
     Ignore,
 }
 
@@ -62,6 +63,7 @@ pub fn handle_key_chord(keymap: &Keymap, mapper: &mut KeyMapper, chord: KeyChord
     match mapper.feed(keymap, chord) {
         KeyOutcome::Command(command) => KeyAction::Command(command),
         KeyOutcome::Literal(chord) => KeyAction::Key(chord),
+        KeyOutcome::Prompt => KeyAction::Prompt,
         KeyOutcome::Discard | KeyOutcome::Waiting => KeyAction::Ignore,
     }
 }
@@ -213,6 +215,15 @@ mod tests {
                 chord(Default::default(), KeyCode::Char(b'2'))
             ),
             KeyAction::Command(Command::SelectTab(2))
+        );
+        handle_key_chord(&keymap, &mut mapper, keymap.leader());
+        assert_eq!(
+            handle_key_chord(
+                &keymap,
+                &mut mapper,
+                chord(Default::default(), KeyCode::Char(b':'))
+            ),
+            KeyAction::Prompt
         );
         // Doubled leader sends one literal leader; a non-leader chord passes through.
         handle_key_chord(&keymap, &mut mapper, keymap.leader());

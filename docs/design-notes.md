@@ -20,12 +20,14 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Product stance
 
-- **Decision** — `termina` is a simple but capable terminal multiplexer: tabs, BSP panes, a
-  cell-rendered tab bar, config, Kitty graphics, remote upload and headless CLI control. It is
-  never described as an "agentic terminal multiplexer"; there are no AI, agent, workflow, plugin
-  or cloud surfaces, and no sidebars, status widgets, session lists or badges.
-- **Why** — the product is a focused terminal multiplexer. Capability adds CLI commands, not UI,
-  and clutter is the thing it deliberately avoids.
+- **Decision** — `termina` is a simple but capable terminal multiplexer: tabs, BSP panes, one
+  cell-rendered status/tab row, config (TOML plus optional Lua overrides/plugins), Kitty graphics,
+  remote upload, headless CLI control and a tmux-like command prompt. It is never described as an
+  "agentic terminal multiplexer"; there are no AI, agent, workflow, cloud or plugin-marketplace
+  surfaces, and no sidebars, persistent session lists or badges.
+- **Why** — the product is a focused terminal multiplexer. Capability adds CLI commands and
+  opt-in cell-grid features, not separate UI panels, and clutter is the thing it deliberately
+  avoids.
 - **Trap** — calling `termina` agentic in docs, strings or comments, or adding prompt/chat panes,
   workflow dashboards, plugin marketplaces or account surfaces because they seem "capable".
 
@@ -93,7 +95,8 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   previous leaf in depth-first order or the first. `next-pane` cycles the active tab's leaves in
   depth-first order, wrapping. Each tab remembers its focused pane; only the active tab's focused
   pane receives input and draws the cursor.
-- **Why** — simple, predictable keyboard model with no status widgets needed to show focus.
+- **Why** — simple, predictable keyboard model; focus is also visually clear because unfocused
+  panes dim toward the background.
 - **Trap** — closing onto another tab, showing multiple cursors, keeping focus on a closed pane,
   or forgetting to recompute pane rects and PTY sizes after close, focus, tab switch or resize.
 
@@ -261,16 +264,23 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   (creating/attaching) before the busy check. Control connections are not viewers and must not be
   pushed through this check.
 
-### Tabs and tab bar
+### Tabs and the status/tab row
 
-- **Decision** — the tab bar is always one cell-rendered row inside the terminal grid: 1-based
-  ordinal labels separated by one space, the active tab reversed in default foreground/background,
-  and a contiguous window that keeps the active tab visible when tabs exceed the width.
-- **Why** — deterministic layout that never jumps, rendered in the client's own font without
-  being a separate UI widget or adding extra text/session indicators.
-- **Trap** — hiding the bar when there is only one tab (layout jumps), adding titles/badges/count
-  indicators, rendering it as a widget outside the grid, or letting the active tab scroll out of
-  view when narrow.
+- **Decision** — the single cell-rendered row inside the terminal grid is always present:
+  optional `status.left` text, 1-based tab labels (ordinal when untitled, `N:title` after
+  `rename-tab`), optional right-aligned `status.right` text, active tab reversed in default
+  foreground/background, and a contiguous tab window that keeps the active tab visible. Status
+  formats use tmux-like `#{token}` placeholders: `session`, `tab`, `tab_index`, `tab_title`,
+  `user`, `host`, `cwd`, `git_branch`, `git_status`, `git_dirty`, and `widget:<name>`/`lua:<name>`.
+  The daemon refreshes status tokens from the focused pane (including OSC 7/OSC 9;9 cwd updates)
+  and git status at most twice per second; Lua widgets run in the same refresh. The row is still
+  one grid row and never a separate UI widget.
+- **Why** — deterministic layout that never jumps and renders in the client's own font, while
+  giving users tmux-like configured widgets (user, branch, dirty status) without adding chrome
+  outside the grid.
+- **Trap** — hiding the row when there is only one tab (layout jumps), rendering it as a widget
+  outside the grid, letting the active tab scroll out of view when narrow, or blocking PTY pumping
+  by running git/Lua on every frame instead of the cached status refresh.
 
 ### Tab-bar edge
 
@@ -293,14 +303,17 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Keymap safety grammar
 
-- **Decision** — direct chords must include `ctrl` or `alt`, or be a function key; a leader
-  binding's second key is one plain key token; no `super` and no punctuation chords exist.
-  Unmatched input passes through; a leader followed by an unbound key discards that key and
-  returns to normal; pressing the leader twice sends one literal leader input.
-- **Why** — never steal plain typing, keep the parser small enough for TUI byte-stream parity, and
-  avoid surprising forwarding of unknown leader sequences.
-- **Trap** — allowing bare-letter direct bindings or `super`/punctuation chords, or forwarding the
-  second key of an unknown leader sequence to the terminal.
+- **Decision** — direct chords must include `ctrl` or `alt`, or be a function key; direct chords
+  use ASCII letters/digits or named keys (no `super`, no punctuation chords). A leader binding's
+  second key is one plain key token; it may be a single printable punctuation character such as
+  `:` for `leader :` (`command-prompt`). Unmatched input passes through; a leader followed by an
+  unbound key discards that key and returns to normal; pressing the leader twice sends one literal
+  leader input.
+- **Why** — never steal plain typing, keep the parser small enough for TUI byte-stream parity,
+  avoid surprising forwarding of unknown leader sequences, and allow tmux's `prefix :` prompt
+  without opening direct punctuation chords.
+- **Trap** — allowing bare-letter direct bindings, `super` or direct punctuation chords, or
+  forwarding the second key of an unknown leader sequence to the terminal.
 
 ### Keymap conflicts
 
@@ -344,11 +357,15 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Config ownership
 
 - **Decision** — the client's local config owns appearance (`chrome.enabled`, `font.*`,
-  `colors.*`, `background.opacity`), `tabs.position` and `keys.*`; the daemon host's config owns
-  `shell`, `upload.remote_dir` and `upload.max_mb`. For remote uploads the daemon's `upload.max_mb`
-  is authoritative.
+  `colors.*` including `colors.unfocused_dim`, `background.opacity`), `tabs.position` and
+  `keys.*`; the daemon host's config owns `shell`, `status.*`, `upload.remote_dir`,
+  `upload.max_mb`, and the Lua plugin host (`lua.*`, `init.lua`, `plugins/*.lua`). Config-level
+  Lua overrides run wherever config is loaded (clients and daemon), so local appearance/keymap
+  overrides work over SSH; plugin commands/widgets live in the daemon. For remote uploads the
+  daemon's `upload.max_mb` is authoritative.
 - **Why** — each process applies the values it can actually enforce; local keys and appearance
-  work over SSH, while shell/upload limits belong to the machine running processes.
+  work over SSH, while status rendering, shell and upload limits belong to the machine running
+  processes.
 - **Trap** — shipping the local config wholesale to the remote daemon or enforcing upload size
   only in the client. A client-side cap that disagrees with the daemon produces confusing
   failures; stream chunks and report the daemon's `upload too large`.
@@ -511,3 +528,55 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Why** — a slow or stalled consumer must not freeze panes or grow memory without bound.
 - **Trap** — unbounded per-client frame queues, awaiting socket writes inside the PTY read path,
   or silently dropping updates without a `Full` fallback (the client would show a stale grid).
+
+
+### Unfocused pane dimming
+
+- **Decision** — the compositor sets the cell DIM attribute (`attrs::DIM`) on every cell of a pane
+  other than the focused pane when `colors.unfocused_dim > 0.0` (default `0.45`). The native client
+  blends both foreground and background toward `colors.background` by that amount; TUI forwards the
+  DIM bit as SGR 2 so the host terminal applies its own dim rendering. Cursor stays only in the
+  focused pane and Kitty images are not recoloured.
+- **Why** — focus stays readable at a glance without a separate focus border or sidebar, and the
+  dimming is part of the composed terminal colors so both clients agree on which pane is active.
+- **Trap** — dimming in the compositor by rewriting colors (loses the configured theme/amount),
+  dimming the focused pane, or applying the attribute to dividers/status/tab row.
+
+### Command prompt and renaming
+
+- **Decision** — `command-prompt` is a client-local key action, default `leader :` (`ctrl+b :`).
+  The native client and TUI enter a one-line prompt rendered on the status row (reverse video),
+  supporting printable text, backspace, Enter, Escape and Ctrl+C; Enter sends
+  `Message::CommandLine { line }` to the daemon. The dispatcher (`termina-core/src/command.rs`)
+  implements tmux-like commands: `rename-session`, `rename-tab`/`rename-window` (optional
+  1-based index, title up to 64 chars), `new-tab`/`new-window`, `new-pane`/`split-window`,
+  `close-tab`, `close-pane`, `select-tab`, `next-tab`, `prev-tab`, `next-pane`, `select-pane`,
+  `detach`/`detach-client`, plus registered Lua plugin commands. Responses are
+  `CommandResult { ok, message, detach }`; errors show as a temporary status-row notice without
+  closing the attached connection. `SessionRenamed` tells the GUI client to update its connection
+  spec and local switch endpoint. The same dispatcher backs `termina command <session> <line>`,
+  `session rename`, and `tab rename`.
+- **Why** — tmux users expect `prefix :` for renaming and structural commands, while the daemon
+  must remain the owner of session/tab names so CLI and GUI clients stay consistent.
+- **Trap** — implementing rename only client-side, disconnecting the attached client on a prompt
+  error, parsing titles with simple whitespace splitting (loses spaces), or failing to update the
+  GUI connection/return-stack spec after `rename-session`.
+
+### Lua configuration and plugins
+
+- **Decision** — config optionally executes `init.lua` next to `config.toml` (or `[lua] init`)
+  while loading config; it may call `termina.set(path, value)` for any strict config key (for
+  example `font.size`, `status.left`, `keys.bind.new-tab`), and the resulting table is revalidated
+  through the same strict parser. The daemon loads `plugins/*.lua` (or `[lua] plugins_dir`,
+  sorted) plus `init.lua` into an embedded Lua 5.4 runtime (`mlua`, vendored); plugins register
+  `termina.command(name, fn(args, ctx))` and `termina.widget(name, fn(ctx))`. Status templates
+  reference widgets as `#{widget:name}`; prompt/`termina command` invokes plugin commands.
+  `[lua] enabled = false` disables both; system Lua is never used. Context fields: `session`,
+  `tab`, `tab_index`, `tab_title`, `cwd`, `user`, `host`.
+- **Why** — the user asked for Lua configuration and plugins without turning termina into an
+  agent platform; a small explicit API covers config overrides, custom commands and status
+  widgets while keeping the strict config contract and offline/embedded builds.
+- **Trap** — loading plugins in GUI/TUI clients, mutating config behind strict validation,
+  running Lua widgets per frame (they run in the 500 ms status refresh), requiring a system Lua
+  install, or treating plugin errors as silent no-ops (load errors fail daemon startup; widget
+  runtime errors warn and render empty; command errors show in the prompt notice).
