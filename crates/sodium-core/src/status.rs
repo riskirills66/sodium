@@ -6,17 +6,90 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, StatusConfig};
+use sodium_proto as proto;
+
+use crate::config::{Config, StatusConfig, TabsConfig};
 use crate::lua::LuaHost;
 
 const GIT_CACHE_TTL: Duration = Duration::from_secs(1);
 const MAX_WIDGET_CHARS: usize = 256;
 
-/// One cell-rendered status row's resolved left and right strings.
+/// One styled character of the cell-rendered status/tab row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StyledChar {
+    pub ch: char,
+    pub fg: proto::Color,
+}
+
+/// Styled text made of single-width cells for the status/tab row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StyledText {
+    cells: Vec<StyledChar>,
+}
+
+impl StyledText {
+    pub fn plain(text: &str) -> Self {
+        let mut styled = Self::default();
+        styled.push_str(text, proto::Color::Default);
+        styled
+    }
+
+    pub fn push(&mut self, ch: char, fg: proto::Color) {
+        self.cells.push(StyledChar { ch, fg });
+    }
+
+    pub fn push_str(&mut self, text: &str, fg: proto::Color) {
+        for ch in text.chars() {
+            self.push(ch, fg);
+        }
+    }
+
+    pub fn cells(&self) -> &[StyledChar] {
+        &self.cells
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    pub fn text(&self) -> String {
+        self.cells.iter().map(|cell| cell.ch).collect()
+    }
+
+    fn truncate(&mut self, max_chars: usize) {
+        self.cells.truncate(max_chars);
+    }
+}
+
+impl std::fmt::Display for StyledText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+impl PartialEq<&str> for StyledText {
+    fn eq(&self, other: &&str) -> bool {
+        self.text() == *other
+    }
+}
+
+impl StyledText {
+    pub fn ends_with(&self, suffix: &str) -> bool {
+        self.text().ends_with(suffix)
+    }
+}
+
+/// One cell-rendered status row's resolved left/right text and custom tab segments.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusLine {
-    pub left: String,
-    pub right: String,
+    pub left: StyledText,
+    pub right: StyledText,
+    /// Styled tab segments; empty keeps the legacy `N:title` tab renderer.
+    pub tabs: Vec<StyledText>,
 }
 
 /// Inputs available to status tokens and Lua widgets for the focused pane.
@@ -62,6 +135,7 @@ struct GitCacheEntry {
 /// Shared status renderer owned by `SessionManager` and every session.
 pub struct StatusEngine {
     config: StatusConfig,
+    tabs: TabsConfig,
     lua: Option<LuaHost>,
     git_cache: Mutex<HashMap<PathBuf, GitCacheEntry>>,
 }
@@ -75,6 +149,7 @@ impl StatusEngine {
         };
         Ok(Arc::new(Self {
             config: config.status.clone(),
+            tabs: config.tabs.clone(),
             lua,
             git_cache: Mutex::new(HashMap::new()),
         }))
@@ -83,6 +158,7 @@ impl StatusEngine {
     pub fn default_engine() -> Arc<Self> {
         Arc::new(Self {
             config: StatusConfig::default(),
+            tabs: TabsConfig::default(),
             lua: None,
             git_cache: Mutex::new(HashMap::new()),
         })
@@ -93,35 +169,87 @@ impl StatusEngine {
     }
 
     pub fn render(&self, ctx: &StatusContext) -> StatusLine {
+        self.render_with_tabs(ctx, &[])
+    }
+
+    pub fn render_with_tabs(&self, ctx: &StatusContext, titles: &[String]) -> StatusLine {
         let left = self.expand(&self.config.left, ctx);
         let right = self.expand(&self.config.right, ctx);
-        StatusLine { left, right }
+        let tabs = self.render_tab_segments(ctx, titles);
+        StatusLine { left, right, tabs }
     }
 
-    fn expand(&self, template: &str, ctx: &StatusContext) -> String {
-        let mut out = String::new();
-        let mut rest = template;
-        while let Some(start) = rest.find("#{") {
-            out.push_str(&rest[..start]);
-            let after = &rest[start + 2..];
-            let Some(end) = after.find('}') else {
-                out.push_str(&rest[start..]);
-                break;
-            };
-            let token = after[..end].trim();
-            out.push_str(&self.token(token, ctx));
-            rest = &after[end + 1..];
+    fn render_tab_segments(&self, ctx: &StatusContext, titles: &[String]) -> Vec<StyledText> {
+        let inactive = self.tabs.format.as_deref();
+        let current = self.tabs.current_format.as_deref();
+        if inactive.is_none() && current.is_none() {
+            return Vec::new();
         }
-        out.push_str(rest);
-        sanitize_line(&out, 1024)
+        let active = usize::from(ctx.tab_index.saturating_sub(1));
+        let mut segments = Vec::with_capacity(titles.len());
+        for (index, title) in titles.iter().enumerate() {
+            let template = if index == active {
+                current.or(inactive)
+            } else {
+                inactive.or(current)
+            }
+            .unwrap_or("");
+            let mut tab_ctx = ctx.clone();
+            tab_ctx.tab_index = (index + 1) as u16;
+            tab_ctx.tab_title = title.clone();
+            segments.push(self.expand(template, &tab_ctx));
+        }
+        segments
     }
 
-    fn token(&self, token: &str, ctx: &StatusContext) -> String {
-        match token {
+    fn expand(&self, template: &str, ctx: &StatusContext) -> StyledText {
+        let mut out = StyledText::default();
+        let mut fg = proto::Color::Default;
+        let mut rest = template;
+        while let Some(ch) = rest.chars().next() {
+            if let Some(after) = rest.strip_prefix("#[")
+                && let Some(end) = after.find(']')
+                && let Some(color) = parse_fg_directive(&after[..end])
+            {
+                fg = color;
+                rest = &after[end + 1..];
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("#{")
+                && let Some(end) = after.find('}')
+            {
+                let value = self.token_value(after[..end].trim(), ctx);
+                for token_ch in value.chars() {
+                    let clean = if token_ch.is_control() { ' ' } else { token_ch };
+                    out.push(clean, fg);
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+            let clean = if ch.is_control() { ' ' } else { ch };
+            out.push(clean, fg);
+            rest = &rest[ch.len_utf8()..];
+        }
+        out.truncate(1024);
+        out
+    }
+
+    fn token_value(&self, spec: &str, ctx: &StatusContext) -> String {
+        let (token, filter) = match spec.split_once('|') {
+            Some((token, filter)) => (token.trim(), Some(filter.trim())),
+            None => (spec, None),
+        };
+        let raw = match token {
             "session" => sanitize_line(&ctx.session, 256),
             "tab" => sanitize_line(&ctx.tab_label(), 256),
-            "tab_index" => ctx.tab_index.to_string(),
-            "tab_title" => sanitize_line(&ctx.tab_title, 256),
+            "tab_index" | "index" => ctx.tab_index.to_string(),
+            "tab_title" | "title" => {
+                if ctx.tab_title.is_empty() {
+                    ctx.tab_index.to_string()
+                } else {
+                    sanitize_line(&ctx.tab_title, 256)
+                }
+            }
             "user" => sanitize_line(&ctx.user, 128),
             "host" => sanitize_line(&ctx.host, 128),
             "cwd" => sanitize_line(&ctx.cwd_str(), 1024),
@@ -156,7 +284,8 @@ impl StatusEngine {
                     String::new()
                 }
             }
-        }
+        };
+        apply_filter(raw, filter)
     }
 
     fn widget(&self, name: &str, ctx: &StatusContext) -> String {
@@ -258,6 +387,72 @@ fn parse_branch(header: &str) -> Option<String> {
     }
 }
 
+fn apply_filter(value: String, filter: Option<&str>) -> String {
+    let Some(filter) = filter else {
+        return value;
+    };
+    if let Some(count) = filter
+        .strip_prefix("head")
+        .and_then(|rest| rest.parse::<usize>().ok())
+    {
+        let mut chars = value.chars();
+        let prefix: String = chars.by_ref().take(count).collect();
+        return if chars.next().is_some() {
+            format!("{prefix}...")
+        } else {
+            value
+        };
+    }
+    if let Some(count) = filter
+        .strip_prefix("tail")
+        .and_then(|rest| rest.parse::<usize>().ok())
+    {
+        let chars: Vec<char> = value.chars().collect();
+        if chars.len() > count {
+            let keep = count.saturating_sub(3);
+            let mut out = String::from("...");
+            out.extend(chars[chars.len() - keep..].iter());
+            return out;
+        }
+        return value;
+    }
+    value
+}
+
+fn parse_fg_directive(directive: &str) -> Option<proto::Color> {
+    let value = directive.strip_prefix("fg=")?;
+    if value.eq_ignore_ascii_case("default") {
+        return Some(proto::Color::Default);
+    }
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(proto::Color::Rgb(r, g, b))
+}
+
+/// Validate `#[fg=#rrggbb]` / `#[fg=default]` directives in a status/tab template.
+pub(crate) fn validate_style_directives(template: &str) -> Result<(), String> {
+    let mut rest = template;
+    while let Some(start) = rest.find("#[") {
+        let after = &rest[start + 2..];
+        let end = after
+            .find(']')
+            .ok_or_else(|| "has an unterminated style directive".to_string())?;
+        let directive = &after[..end];
+        if parse_fg_directive(directive).is_none() {
+            return Err(format!(
+                "has invalid style directive '#[{directive}]' (expected fg=#rrggbb or fg=default)"
+            ));
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+
 fn sanitize_line(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for ch in text.chars() {
@@ -309,6 +504,7 @@ mod tests {
                 left: "#{user}@#{host} #{session} #{tab}".to_string(),
                 right: "x#{nope}y".to_string(),
             },
+            tabs: TabsConfig::default(),
             lua: None,
             git_cache: Mutex::new(HashMap::new()),
         };
@@ -365,6 +561,7 @@ mod tests {
                 left: String::new(),
                 right: "#{git_branch} #{git_status} #{git_dirty}".to_string(),
             },
+            tabs: TabsConfig::default(),
             lua: None,
             git_cache: Mutex::new(HashMap::new()),
         };
@@ -380,12 +577,84 @@ mod tests {
                 left: String::new(),
                 right: "#{git_branch} #{git_status} #{git_dirty}".to_string(),
             },
+            tabs: TabsConfig::default(),
             lua: None,
             git_cache: Mutex::new(HashMap::new()),
         };
         let line = engine.render(&ctx);
         assert!(line.right.ends_with(" dirty *"), "{}", line.right);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expands_styled_status_directives_filters_and_tab_formats() {
+        let engine = StatusEngine {
+            config: StatusConfig {
+                left: String::new(),
+                right: "#[fg=#9ccfd8]  #[fg=#eb6f92] #{user}#[fg=#e0def4] / #[fg=#f6c177]#{host} #[fg=#ea9a97] #[fg=#e0def4]#{cwd|tail15}".to_string(),
+            },
+            tabs: TabsConfig {
+                position: crate::config::TabsPosition::Top,
+                format: Some(
+                    "#[fg=#31748f]  #[fg=#c4a7e7]#{index}#[fg=#6e6a86] #{title|head5}"
+                        .to_string(),
+                ),
+                current_format: Some(
+                    "#[fg=#31748f]  #[fg=#ea9a97]#[fg=#ebbcba] #{title}".to_string(),
+                ),
+            },
+            lua: None,
+            git_cache: Mutex::new(HashMap::new()),
+        };
+        let mut ctx = context();
+        ctx.tab_title = "shell".to_string();
+        ctx.cwd = Some(PathBuf::from(r"C:\Users\Processor"));
+        let titles = vec![
+            "PowerShell 7.6.11".to_string(),
+            "shell".to_string(),
+            "build".to_string(),
+        ];
+        let line = engine.render_with_tabs(&ctx, &titles);
+        assert_eq!(line.right, "   alice / box  ...rs\\Processor");
+        let color_text = |line: &StyledText, color: proto::Color| -> String {
+            line.cells()
+                .iter()
+                .filter(|cell| cell.fg == color)
+                .map(|cell| cell.ch)
+                .collect()
+        };
+        assert_eq!(
+            color_text(&line.right, proto::Color::Rgb(0xeb, 0x6f, 0x92)),
+            " alice"
+        );
+        assert_eq!(
+            color_text(&line.left, proto::Color::Rgb(0xeb, 0x6f, 0x92)),
+            ""
+        );
+        assert_eq!(line.tabs.len(), 3);
+        assert_eq!(line.tabs[0], "  1 Power...");
+        assert_eq!(line.tabs[1], "   shell");
+        assert_eq!(line.tabs[2], "  3 build");
+        assert_eq!(
+            color_text(&line.tabs[0], proto::Color::Rgb(0x31, 0x74, 0x8f)),
+            "  "
+        );
+        assert_eq!(
+            color_text(&line.tabs[1], proto::Color::Rgb(0xeb, 0xbc, 0xba)),
+            " shell"
+        );
+        assert_eq!(
+            color_text(&line.tabs[1], proto::Color::Rgb(0xea, 0x9a, 0x97)),
+            ""
+        );
+    }
+
+    #[test]
+    fn validates_style_directives() {
+        assert!(validate_style_directives("#[fg=#eb6f92] x #[fg=default]").is_ok());
+        assert!(validate_style_directives("#[fg=red]").is_err());
+        assert!(validate_style_directives("#[bg=#000000]").is_err());
+        assert!(validate_style_directives("#[fg=#eb6f92").is_err());
     }
 
     #[test]

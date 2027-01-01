@@ -79,6 +79,25 @@ pub enum TabsPosition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabsConfig {
     pub position: TabsPosition,
+    /// Optional styled tmux-like format for inactive tabs.
+    pub format: Option<String>,
+    /// Optional styled tmux-like format for the active tab.
+    pub current_format: Option<String>,
+}
+
+/// Box-drawing line style for tiled pane dividers and the floating-pane border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderLines {
+    #[default]
+    Single,
+    Double,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PanesConfig {
+    pub border_lines: BorderLines,
+    /// Optional foreground colour for border segments adjacent to the focused pane.
+    pub active_border_color: Option<Rgb>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +145,7 @@ pub struct Config {
     pub colors: ColorsConfig,
     pub background: BackgroundConfig,
     pub tabs: TabsConfig,
+    pub panes: PanesConfig,
     pub upload: UploadConfig,
     pub shell: Option<String>,
     pub keys: KeysConfig,
@@ -190,6 +210,8 @@ impl Default for TabsConfig {
     fn default() -> Self {
         Self {
             position: TabsPosition::Top,
+            format: None,
+            current_format: None,
         }
     }
 }
@@ -451,6 +473,37 @@ impl Config {
                     }
                 };
             }
+            if let Some(value) = section.take("format") {
+                let format = parse_string(value, "tabs.format")?;
+                validate_status_format(&format, "tabs.format")?;
+                config.tabs.format = Some(format);
+            }
+            if let Some(value) = section.take("current_format") {
+                let format = parse_string(value, "tabs.current_format")?;
+                validate_status_format(&format, "tabs.current_format")?;
+                config.tabs.current_format = Some(format);
+            }
+            section.finish()?;
+        }
+
+        if let Some(section) = Section::open(&mut root, "panes")? {
+            let mut section = section;
+            if let Some(value) = section.take("border_lines") {
+                let lines = parse_string(value, "panes.border_lines")?;
+                config.panes.border_lines = match lines.as_str() {
+                    "single" => BorderLines::Single,
+                    "double" => BorderLines::Double,
+                    _ => {
+                        return Err(ConfigError::new(
+                            "'panes.border_lines' must be 'single' or 'double'",
+                        ));
+                    }
+                };
+            }
+            if let Some(value) = section.take("active_border_color") {
+                config.panes.active_border_color =
+                    Some(parse_color(value, "panes.active_border_color")?);
+            }
             section.finish()?;
         }
 
@@ -625,7 +678,35 @@ impl Config {
                 .to_string(),
             ),
         );
+        if let Some(format) = &self.tabs.format {
+            tabs.insert("format".to_string(), toml::Value::String(format.clone()));
+        }
+        if let Some(format) = &self.tabs.current_format {
+            tabs.insert(
+                "current_format".to_string(),
+                toml::Value::String(format.clone()),
+            );
+        }
         root.insert("tabs".to_string(), toml::Value::Table(tabs));
+
+        let mut panes = toml::Table::new();
+        panes.insert(
+            "border_lines".to_string(),
+            toml::Value::String(
+                match self.panes.border_lines {
+                    BorderLines::Single => "single",
+                    BorderLines::Double => "double",
+                }
+                .to_string(),
+            ),
+        );
+        if let Some(color) = self.panes.active_border_color {
+            panes.insert(
+                "active_border_color".to_string(),
+                toml::Value::String(hex_color(color)),
+            );
+        }
+        root.insert("panes".to_string(), toml::Value::Table(panes));
 
         let mut upload = toml::Table::new();
         upload.insert(
@@ -692,6 +773,8 @@ fn validate_status_format(text: &str, key: &str) -> Result<(), ConfigError> {
             "'{key}' must not contain control characters"
         )));
     }
+    crate::status::validate_style_directives(text)
+        .map_err(|error| ConfigError::new(format!("'{key}' {error}")))?;
     Ok(())
 }
 
@@ -840,6 +923,8 @@ mod tests {
         assert_eq!(config.colors.unfocused_dim, 0.45);
         assert_eq!(config.background.opacity, 1.0);
         assert_eq!(config.tabs.position, TabsPosition::Top);
+        assert_eq!(config.panes.border_lines, BorderLines::Single);
+        assert_eq!(config.panes.active_border_color, None);
         assert_eq!(config.upload.remote_dir, "/tmp/sodium-uploads");
         assert_eq!(config.upload.max_mb, 20);
         assert_eq!(config.shell, None);
@@ -1158,6 +1243,73 @@ mod tests {
         let error = Config::load_from(&config_path).expect_err("unknown key");
         assert!(error.to_string().contains("unknown key"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_parses_pane_border_style_and_active_color() {
+        let config = Config::parse(
+            "[panes]\n\
+             border_lines = \"double\"\n\
+             active_border_color = \"#eb6f92\"\n",
+        )
+        .expect("border style config");
+        assert_eq!(config.panes.border_lines, BorderLines::Double);
+        assert_eq!(
+            config.panes.active_border_color,
+            Some(Rgb::new(0xeb, 0x6f, 0x92))
+        );
+        let serialized = toml::to_string(&config.to_table()).expect("serialize config table");
+        let reparsed = Config::parse(&serialized).expect("reparse serialized config");
+        assert_eq!(reparsed.panes.border_lines, BorderLines::Double);
+        assert_eq!(
+            reparsed.panes.active_border_color,
+            Some(Rgb::new(0xeb, 0x6f, 0x92))
+        );
+
+        assert_eq!(
+            Config::parse("[panes]\nborder_lines = \"single\"\n")
+                .unwrap()
+                .panes
+                .border_lines,
+            BorderLines::Single
+        );
+        assert!(parse_err("[panes]\nborder_lines = \"rounded\"\n").contains("panes.border_lines"));
+        assert!(parse_err("[panes]\nborder_lines = 1\n").contains("panes.border_lines"));
+        assert!(parse_err("[panes]\ncolor = \"#ffffff\"\n").contains("unknown key 'panes.color'"));
+        assert!(
+            parse_err("[panes]\nactive_border_color = \"red\"\n")
+                .contains("panes.active_border_color")
+        );
+    }
+
+    #[test]
+    fn config_validates_status_and_tab_formats() {
+        let config = Config::parse(
+            "[tabs]\n\
+             format = \"#[fg=#31748f]  #[fg=#c4a7e7]#{index}\"\n\
+             current_format = \"#[fg=#ea9a97] #[fg=#ebbcba]#{title}\"\n\
+             [status]\n\
+             right = \"#[fg=#9ccfd8] #{user}\"\n",
+        )
+        .expect("styled formats");
+        assert_eq!(
+            config.tabs.format.as_deref(),
+            Some("#[fg=#31748f]  #[fg=#c4a7e7]#{index}")
+        );
+        assert_eq!(
+            config.tabs.current_format.as_deref(),
+            Some("#[fg=#ea9a97] #[fg=#ebbcba]#{title}")
+        );
+        let serialized = toml::to_string(&config.to_table()).expect("serialize config table");
+        let reparsed = Config::parse(&serialized).expect("reparse serialized config");
+        assert_eq!(reparsed.tabs.format, config.tabs.format);
+        assert_eq!(reparsed.tabs.current_format, config.tabs.current_format);
+
+        assert!(parse_err("[status]\nright = \"#[fg=red] x\"\n").contains("style directive"));
+        assert!(parse_err("[status]\nleft = \"#[bg=#000000] x\"\n").contains("style directive"));
+        assert!(parse_err("[status]\nright = \"#[fg=#ffffff\"\n").contains("style directive"));
+        assert!(parse_err("[tabs]\nformat = \"#[bg=#000000] x\"\n").contains("tabs.format"));
+        assert!(parse_err("[tabs]\ncurrent_format = 1\n").contains("tabs.current_format"));
     }
 
     #[test]

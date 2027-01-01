@@ -684,6 +684,10 @@ fn control_session_name(action: &sodium_proto::ControlAction) -> Option<&str> {
         | A::TabClose { session, .. }
         | A::PaneList { session }
         | A::PaneNew { session }
+        | A::PaneNewFloating { session }
+        | A::PaneZoom { session, .. }
+        | A::PaneResize { session, .. }
+        | A::PaneSwap { session, .. }
         | A::PaneSelect { session, .. }
         | A::PaneClose { session, .. }
         | A::PaneInput { session, .. }
@@ -865,7 +869,12 @@ async fn handle_attach(
                         .session_mut(&hello.session)
                         .expect("attached session must exist");
                     session
-                        .resize_px(hello.cols, hello.rows, hello.cell_w_px, hello.cell_h_px)
+                        .resize_client_metrics(
+                            hello.cols,
+                            hello.rows,
+                            hello.cell_metrics,
+                            hello.viewport,
+                        )
                         .and_then(|_| session.set_tabs_position(tabs_position))
                         .and_then(|_| {
                             session.refresh_status();
@@ -1117,11 +1126,11 @@ async fn process_attached(
                     .session_mut(&state.name)
                     .ok_or_else(|| SessionError::NotFound(state.name.clone()))
                     .and_then(|session| {
-                        session.resize_px(
+                        session.resize_client_metrics(
                             resize.cols,
                             resize.rows,
-                            resize.cell_w_px,
-                            resize.cell_h_px,
+                            resize.cell_metrics,
+                            resize.viewport,
                         )
                     })
             };
@@ -1431,6 +1440,74 @@ async fn handle_command(state: &ClientState, shared: &Shared, command: Command) 
                 }
             }
         }
+        Command::NewFloatingPane => {
+            let result = shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .new_floating_pane(&name);
+            match result {
+                Ok(_) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::ToggleZoom => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                manager.toggle_zoom(&name, None).map(|_| ())
+            };
+            match result {
+                Ok(()) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::ResizePane { direction, cells } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                manager
+                    .resize_pane(&name, None, direction, cells)
+                    .map(|_| ())
+            };
+            match result {
+                Ok(()) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::SwapPane { direction } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                manager.swap_pane(&name, None, direction).map(|_| ())
+            };
+            match result {
+                Ok(()) => {
+                    shared.notify_session(&name);
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
         Command::SelectTab(index) => {
             let result = shared
                 .sessions
@@ -1497,27 +1574,26 @@ async fn handle_command(state: &ClientState, shared: &Shared, command: Command) 
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&name) {
-                    Some(session) => {
-                        match command {
-                            Command::NextPane => {
-                                session.next_pane();
-                            }
-                            Command::FocusPaneLeft => {
-                                session.focus_pane_direction(FocusDirection::Left);
-                            }
-                            Command::FocusPaneRight => {
-                                session.focus_pane_direction(FocusDirection::Right);
-                            }
-                            Command::FocusPaneUp => {
-                                session.focus_pane_direction(FocusDirection::Up);
-                            }
-                            Command::FocusPaneDown => {
-                                session.focus_pane_direction(FocusDirection::Down);
-                            }
-                            _ => {}
+                    Some(session) => match command {
+                        Command::NextPane => session.next_pane().map(|_| ()),
+                        Command::FocusPaneLeft => {
+                            session.focus_pane_direction(FocusDirection::Left);
+                            Ok(())
                         }
-                        Ok(())
-                    }
+                        Command::FocusPaneRight => {
+                            session.focus_pane_direction(FocusDirection::Right);
+                            Ok(())
+                        }
+                        Command::FocusPaneUp => {
+                            session.focus_pane_direction(FocusDirection::Up);
+                            Ok(())
+                        }
+                        Command::FocusPaneDown => {
+                            session.focus_pane_direction(FocusDirection::Down);
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    },
                     None => Err(SessionError::NotFound(name.clone())),
                 }
             };
@@ -1822,7 +1898,10 @@ mod tests {
     use super::*;
     use crate::transport;
     use sha2::{Digest, Sha256};
-    use sodium_proto::{ControlAction, KeyCode, Mods};
+    use sodium_proto::{
+        CellMetrics, ControlAction, KeyCode, Mods, PaneResizeDirection, PaneSwapDirection,
+        ViewportMetrics,
+    };
     use tokio::io::AsyncWriteExt;
 
     fn unique_endpoint(tag: &str) -> std::path::PathBuf {
@@ -1919,8 +1998,8 @@ mod tests {
                 session: session.to_string(),
                 cols,
                 rows,
-                cell_w_px: 0,
-                cell_h_px: 0,
+                cell_metrics: CellMetrics::default(),
+                viewport: ViewportMetrics::default(),
                 tabs_position: tabs_position::TOP,
                 kitty_graphics,
             }),
@@ -2283,6 +2362,7 @@ mod tests {
 
     async fn wait_capture_change(stream: &mut Stream, session: &str, before: &str) -> String {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut last = String::new();
         loop {
             if let ControlValue::Text(text) = control_ok(
                 stream,
@@ -2294,12 +2374,16 @@ mod tests {
                 },
             )
             .await
-                && text != before
             {
-                return text;
+                if text != before {
+                    return text;
+                }
+                last = text;
             }
             if tokio::time::Instant::now() >= deadline {
-                panic!("timed out waiting for capture change in session '{session}'");
+                panic!(
+                    "timed out waiting for capture change in session '{session}'; before={before:?} last={last:?}"
+                );
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2355,8 +2439,8 @@ mod tests {
                 session: "default".to_string(),
                 cols: 60,
                 rows: 12,
-                cell_w_px: 0,
-                cell_h_px: 0,
+                cell_metrics: CellMetrics::default(),
+                viewport: ViewportMetrics::default(),
                 tabs_position: tabs_position::TOP,
                 kitty_graphics: false,
             }),
@@ -2433,8 +2517,8 @@ mod tests {
                 session: "default".to_string(),
                 cols: 80,
                 rows: 24,
-                cell_w_px: 0,
-                cell_h_px: 0,
+                cell_metrics: CellMetrics::default(),
+                viewport: ViewportMetrics::default(),
                 tabs_position: tabs_position::TOP,
                 kitty_graphics: false,
             }),
@@ -2647,8 +2731,8 @@ mod tests {
                 session: "work".to_string(),
                 cols: 60,
                 rows: 12,
-                cell_w_px: 0,
-                cell_h_px: 0,
+                cell_metrics: CellMetrics::default(),
+                viewport: ViewportMetrics::default(),
                 tabs_position: tabs_position::TOP,
                 kitty_graphics: false,
             }),
@@ -2996,6 +3080,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_resize_metrics_apply_before_first_split() {
+        let endpoint = unique_endpoint("metrics");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut stream = connect(&endpoint).await;
+        attach(&mut stream, "metrics", 150, 38, false).await;
+
+        send(
+            &mut stream,
+            Message::Resize(sodium_proto::Resize {
+                cols: 150,
+                rows: 38,
+                cell_metrics: CellMetrics::from_px(9, 18),
+                viewport: ViewportMetrics {
+                    width_px: 1350,
+                    height_px: 697,
+                },
+            }),
+        )
+        .await;
+        recv_until(&mut stream, |m| {
+            matches!(m, Message::Cells(_) | Message::Full(_))
+        })
+        .await;
+        let mut control_stream = open_control(&endpoint).await;
+        send(&mut stream, Message::Command(Command::NewPane)).await;
+        wait_panes_state(&mut control_stream, "metrics", |panes| panes.len() == 2).await;
+        recv_until(&mut stream, |m| {
+            matches!(m, Message::Cells(_) | Message::Full(_))
+        })
+        .await;
+        send(&mut stream, Message::Command(Command::NewPane)).await;
+        wait_panes_state(&mut control_stream, "metrics", |panes| panes.len() == 3).await;
+        recv_until(&mut stream, |m| {
+            matches!(m, Message::Cells(_) | Message::Full(_))
+        })
+        .await;
+        {
+            let manager = shared.sessions.manager().lock().await;
+            let session = manager.session("metrics").expect("session");
+            // 150x38 with 9x18 cells in a 1350x697 px viewport: first split is
+            // left/right (74 and 75 cols), then the 75x37 right pane's rendered
+            // share is 675x678.7 px (portrait), so the second split goes below.
+            assert_eq!(session.pane(1).unwrap().pty().size().unwrap(), (74, 37));
+            assert_eq!(session.pane(2).unwrap().pty().size().unwrap(), (75, 18));
+            assert_eq!(session.pane(3).unwrap().pty().size().unwrap(), (75, 18));
+        }
+        send(&mut stream, Message::Command(Command::CloseTab)).await;
+        match recv_until(&mut stream, |m| matches!(m, Message::Error(_))).await {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::SESSION_ENDED);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
     async fn server_resize_scroll_and_commands() {
         let endpoint = unique_endpoint("commands");
         let (handle, shared) = start_server(&endpoint, default_config()).await;
@@ -3007,8 +3151,8 @@ mod tests {
             Message::Resize(sodium_proto::Resize {
                 cols: 50,
                 rows: 12,
-                cell_w_px: 0,
-                cell_h_px: 0,
+                cell_metrics: CellMetrics::default(),
+                viewport: ViewportMetrics::default(),
             }),
         )
         .await;
@@ -3099,7 +3243,23 @@ mod tests {
             )
             .await;
         }
-        wait_text(&shared, "cmd", Some(active_pane), "scroll-10").await;
+        {
+            // Keep consuming attached view frames while the shell runs so a slow test reader
+            // cannot block the server's attached read loop before the Scroll request arrives.
+            let wait = wait_text(&shared, "cmd", Some(active_pane), "scroll-10");
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut wait => break,
+                    message = read_client_message(&mut stream) => {
+                        if message.is_err() || message.is_ok_and(|message| message.is_none()) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         // Wait for the shell to finish the last command and return to its prompt before scrolling;
         // matching only the echoed command text can race with later prompt output resetting the
         // viewport under load.
@@ -3171,6 +3331,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_resize_and_swap_commands_and_control() {
+        let endpoint = unique_endpoint("resize-swap");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut stream = connect(&endpoint).await;
+        attach(&mut stream, "rs", 50, 12, false).await;
+        let mut control_stream = open_control(&endpoint).await;
+        let first = match control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::PaneList {
+                session: "rs".to_string(),
+            },
+        )
+        .await
+        {
+            ControlValue::Panes(panes) => panes[0].id,
+            other => panic!("expected Panes, got {other:?}"),
+        };
+        let second = match control_ok(
+            &mut control_stream,
+            2,
+            ControlAction::PaneNew {
+                session: "rs".to_string(),
+            },
+        )
+        .await
+        {
+            ControlValue::Pane(pane) => pane,
+            other => panic!("expected Pane, got {other:?}"),
+        };
+        let layout_state = {
+            let manager = shared.sessions.manager().lock().await;
+            let session = manager.session("rs").unwrap();
+            (
+                session.tab(0).unwrap().layout().leaves(),
+                session.pane(first).unwrap().pty().size().unwrap(),
+                session.pane(second).unwrap().pty().size().unwrap(),
+            )
+        };
+        assert_eq!(layout_state, (vec![first, second], (24, 11), (25, 11)));
+
+        assert_eq!(
+            control_ok(
+                &mut control_stream,
+                3,
+                ControlAction::PaneResize {
+                    session: "rs".to_string(),
+                    pane: Some(first),
+                    direction: PaneResizeDirection::Right,
+                    cells: 5,
+                },
+            )
+            .await,
+            ControlValue::None
+        );
+        let resized = {
+            let manager = shared.sessions.manager().lock().await;
+            let session = manager.session("rs").unwrap();
+            (
+                session.pane(first).unwrap().pty().size().unwrap(),
+                session.pane(second).unwrap().pty().size().unwrap(),
+            )
+        };
+        assert_eq!(resized, ((29, 11), (20, 11)));
+
+        assert_eq!(
+            control_ok(
+                &mut control_stream,
+                4,
+                ControlAction::PaneSwap {
+                    session: "rs".to_string(),
+                    pane: Some(first),
+                    direction: PaneSwapDirection::Down,
+                },
+            )
+            .await,
+            ControlValue::None
+        );
+        let swapped = {
+            let manager = shared.sessions.manager().lock().await;
+            let session = manager.session("rs").unwrap();
+            (
+                session.tab(0).unwrap().layout().leaves(),
+                session.pane(first).unwrap().pty().size().unwrap(),
+                session.pane(second).unwrap().pty().size().unwrap(),
+            )
+        };
+        assert_eq!(swapped, (vec![second, first], (20, 11), (29, 11)));
+
+        send(
+            &mut stream,
+            Message::Command(Command::ResizePane {
+                direction: PaneResizeDirection::Left,
+                cells: 2,
+            }),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sizes = {
+                let manager = shared.sessions.manager().lock().await;
+                let session = manager.session("rs").unwrap();
+                (
+                    session.pane(first).unwrap().pty().size().unwrap(),
+                    session.pane(second).unwrap().pty().size().unwrap(),
+                )
+            };
+            if sizes == ((22, 11), (27, 11)) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for resize command, sizes: {sizes:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        send(
+            &mut stream,
+            Message::Command(Command::SwapPane {
+                direction: PaneSwapDirection::Up,
+            }),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = {
+                let manager = shared.sessions.manager().lock().await;
+                let session = manager.session("rs").unwrap();
+                (
+                    session.tab(0).unwrap().layout().leaves(),
+                    session.pane(first).unwrap().pty().size().unwrap(),
+                    session.pane(second).unwrap().pty().size().unwrap(),
+                )
+            };
+            if state == (vec![first, second], (27, 11), (22, 11)) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for swap command, state: {state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        control_ok(
+            &mut control_stream,
+            5,
+            ControlAction::SessionKill {
+                name: "rs".to_string(),
+            },
+        )
+        .await;
+        drop(stream);
+        drop(control_stream);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
     async fn server_status_row_uses_configured_templates() {
         let mut config = default_config();
         config.status.left = "L".to_string();
@@ -3185,8 +3507,8 @@ mod tests {
                 session: "stat".to_string(),
                 cols: 40,
                 rows: 6,
-                cell_w_px: 0,
-                cell_h_px: 0,
+                cell_metrics: CellMetrics::default(),
+                viewport: ViewportMetrics::default(),
                 tabs_position: tabs_position::TOP,
                 kitty_graphics: false,
             }),

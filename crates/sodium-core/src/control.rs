@@ -162,6 +162,31 @@ impl ControlCore {
                 let pane = manager.new_pane(&session)?;
                 Ok(ControlOutcome::value(ControlValue::Pane(pane)))
             }
+            ControlAction::PaneNewFloating { session } => {
+                let pane = manager.new_floating_pane(&session)?;
+                Ok(ControlOutcome::value(ControlValue::Pane(pane)))
+            }
+            ControlAction::PaneZoom { session, pane } => {
+                manager.toggle_zoom(&session, pane)?;
+                Ok(ControlOutcome::value(ControlValue::None))
+            }
+            ControlAction::PaneResize {
+                session,
+                pane,
+                direction,
+                cells,
+            } => {
+                manager.resize_pane(&session, pane, direction, cells)?;
+                Ok(ControlOutcome::value(ControlValue::None))
+            }
+            ControlAction::PaneSwap {
+                session,
+                pane,
+                direction,
+            } => {
+                manager.swap_pane(&session, pane, direction)?;
+                Ok(ControlOutcome::value(ControlValue::None))
+            }
             ControlAction::PaneSelect { session, pane } => {
                 manager.select_pane(&session, pane)?;
                 Ok(ControlOutcome::value(ControlValue::None))
@@ -346,6 +371,8 @@ pub fn parse_key_chord(spec: &str) -> Result<(Mods, KeyCode), ControlError> {
 
 #[cfg(test)]
 mod tests {
+    use sodium_proto::{PaneResizeDirection, PaneSwapDirection};
+
     use super::*;
     use crate::session::AttachInfo;
     use crate::shell::ShellError;
@@ -401,6 +428,127 @@ mod tests {
             ControlValue::Tabs(tabs) => tabs,
             other => panic!("expected Tabs, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn resize_and_swap_control_actions_roundtrip() {
+        let core = ControlCore::new(SessionManager::new(None));
+        new_named(&core, "work").await;
+        let first = pane_list(&core, "work").await[0].id;
+        let second = match call(
+            &core,
+            ControlAction::PaneNew {
+                session: "work".to_string(),
+            },
+        )
+        .await
+        .expect("split")
+        .value
+        {
+            ControlValue::Pane(pane) => pane,
+            other => panic!("expected Pane, got {other:?}"),
+        };
+        let outcome = call(
+            &core,
+            ControlAction::PaneResize {
+                session: "work".to_string(),
+                pane: None,
+                direction: PaneResizeDirection::Left,
+                cells: 5,
+            },
+        )
+        .await
+        .expect("resize");
+        assert_eq!(outcome.value, ControlValue::None);
+        {
+            let manager = core.manager().lock().await;
+            let session = manager.session("work").unwrap();
+            assert_eq!(
+                session.tab(0).unwrap().layout().leaves(),
+                vec![first, second]
+            );
+            let sizes = session
+                .tab(0)
+                .unwrap()
+                .layout()
+                .geometry(session.content_rect())
+                .panes
+                .iter()
+                .map(|pane| (pane.pane_id, pane.rect.width))
+                .collect::<Vec<_>>();
+            assert!(sizes[0].1 < sizes[1].1);
+        }
+        call(
+            &core,
+            ControlAction::PaneSwap {
+                session: "work".to_string(),
+                pane: Some(second),
+                direction: PaneSwapDirection::Up,
+            },
+        )
+        .await
+        .expect("swap");
+        {
+            let manager = core.manager().lock().await;
+            let session = manager.session("work").unwrap();
+            assert_eq!(
+                session.tab(0).unwrap().layout().leaves(),
+                vec![second, first]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn zoom_and_floating_control_actions_roundtrip() {
+        let core = ControlCore::new(SessionManager::new(None));
+        new_named(&core, "work").await;
+        let first = pane_list(&core, "work").await[0].id;
+        let outcome = call(
+            &core,
+            ControlAction::PaneNewFloating {
+                session: "work".to_string(),
+            },
+        )
+        .await
+        .expect("new floating");
+        let floating = match outcome.value {
+            ControlValue::Pane(pane) => pane,
+            other => panic!("expected Pane, got {other:?}"),
+        };
+        assert_ne!(floating, first);
+        assert_eq!(
+            call(
+                &core,
+                ControlAction::PaneZoom {
+                    session: "work".to_string(),
+                    pane: Some(floating),
+                },
+            )
+            .await
+            .expect("zoom")
+            .value,
+            ControlValue::None
+        );
+        let panes = pane_list(&core, "work").await;
+        assert_eq!(panes.len(), 2);
+        assert!(panes.iter().any(|pane| pane.id == floating && pane.focused));
+        let error = call(
+            &core,
+            ControlAction::PaneNewFloating {
+                session: "work".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "tab already has a floating pane");
+        call(
+            &core,
+            ControlAction::SessionKill {
+                name: "work".to_string(),
+            },
+        )
+        .await
+        .expect("kill");
     }
 
     async fn feed_pane(core: &ControlCore, session: &str, pane: u32, bytes: &[u8]) {

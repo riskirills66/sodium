@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use sodium_proto::{CellMetrics, PaneResizeDirection};
+
 /// A rectangle in composed-grid cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -72,21 +74,86 @@ impl LayoutGeometry {
     }
 }
 
+/// Centered 3/4 rectangles for a floating pane: outer border and inner terminal area.
+pub fn floating_rects(area: Rect) -> Option<(Rect, Rect)> {
+    if area.is_empty() || area.width < 3 || area.height < 3 {
+        return None;
+    }
+    let width = ((u32::from(area.width) * 3 / 4)
+        .max(3)
+        .min(u32::from(area.width))) as u16;
+    let height = ((u32::from(area.height) * 3 / 4)
+        .max(3)
+        .min(u32::from(area.height))) as u16;
+    let x = area.x + (area.width - width) / 2;
+    let y = area.y + (area.height - height) / 2;
+    let outer = Rect::new(x, y, width, height);
+    let inner = Rect::new(x + 1, y + 1, width - 2, height - 2);
+    Some((outer, inner))
+}
+
+/// Visible geometry for a tab: zoomed pane fills the area, otherwise tiles plus an optional
+/// centered floating pane overlay.
+pub fn tab_geometry(
+    layout: &Layout,
+    area: Rect,
+    floating_pane: Option<u32>,
+    zoomed_pane: Option<u32>,
+) -> LayoutGeometry {
+    if let Some(zoomed) = zoomed_pane
+        && (layout.contains_pane(zoomed) || floating_pane == Some(zoomed))
+    {
+        return LayoutGeometry {
+            panes: vec![PaneRect {
+                pane_id: zoomed,
+                rect: area,
+            }],
+            dividers: Vec::new(),
+        };
+    }
+    let mut geometry = layout.geometry(area);
+    if let Some(floating) = floating_pane
+        && let Some((_, inner)) = floating_rects(area)
+    {
+        geometry.panes.push(PaneRect {
+            pane_id: floating,
+            rect: inner,
+        });
+    }
+    geometry
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutError {
     NoRoom,
+    NoRoomFloating,
     PaneNotFound(u32),
     DuplicatePane(u32),
     LastPane,
+    FloatingPane(u32),
+    FloatingPaneExists,
+    FloatingResize,
+    FloatingSwap,
 }
 
 impl fmt::Display for LayoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LayoutError::NoRoom => f.write_str("no room for a new pane"),
+            LayoutError::NoRoomFloating => f.write_str("no room for a floating pane"),
             LayoutError::PaneNotFound(pane) => write!(f, "pane {pane} not found"),
             LayoutError::DuplicatePane(pane) => write!(f, "pane {pane} already exists"),
             LayoutError::LastPane => f.write_str("cannot remove the last pane"),
+            LayoutError::FloatingPane(_) => {
+                f.write_str("cannot split a floating pane; focus a tiled pane first")
+            }
+            LayoutError::FloatingPaneExists => f.write_str("tab already has a floating pane"),
+            LayoutError::FloatingResize => {
+                f.write_str("cannot resize a floating pane; focus a tiled pane first")
+            }
+            LayoutError::FloatingSwap => {
+                f.write_str("cannot swap a floating pane; focus a tiled pane first")
+            }
         }
     }
 }
@@ -103,6 +170,8 @@ pub enum Layout {
         axis: Axis,
         first: Box<Layout>,
         second: Box<Layout>,
+        /// First child's share of the available axis length, in 1/1000 units.
+        share: u16,
     },
 }
 
@@ -144,6 +213,50 @@ impl Layout {
         geometry
     }
 
+    /// Minimum width in cells this subtree needs to keep every pane at least 1x1.
+    pub fn min_width(&self) -> u16 {
+        match self {
+            Layout::Leaf { .. } => 1,
+            Layout::Split {
+                axis: Axis::LeftRight,
+                first,
+                second,
+                ..
+            } => first
+                .min_width()
+                .saturating_add(1)
+                .saturating_add(second.min_width()),
+            Layout::Split {
+                axis: Axis::TopBottom,
+                first,
+                second,
+                ..
+            } => first.min_width().max(second.min_width()),
+        }
+    }
+
+    /// Minimum height in cells this subtree needs to keep every pane at least 1x1.
+    pub fn min_height(&self) -> u16 {
+        match self {
+            Layout::Leaf { .. } => 1,
+            Layout::Split {
+                axis: Axis::TopBottom,
+                first,
+                second,
+                ..
+            } => first
+                .min_height()
+                .saturating_add(1)
+                .saturating_add(second.min_height()),
+            Layout::Split {
+                axis: Axis::LeftRight,
+                first,
+                second,
+                ..
+            } => first.min_height().max(second.min_height()),
+        }
+    }
+
     fn collect_geometry(&self, rect: Rect, geometry: &mut LayoutGeometry) {
         match self {
             Layout::Leaf { pane_id } => geometry.panes.push(PaneRect {
@@ -154,8 +267,13 @@ impl Layout {
                 axis,
                 first,
                 second,
+                share,
             } => {
-                let split = split_rect(rect, *axis);
+                let (min_first, min_second) = match axis {
+                    Axis::LeftRight => (first.min_width(), second.min_width()),
+                    Axis::TopBottom => (first.min_height(), second.min_height()),
+                };
+                let split = split_rect(rect, *axis, *share, min_first, min_second);
                 geometry.dividers.push(split.divider);
                 first.collect_geometry(split.first, geometry);
                 second.collect_geometry(split.second, geometry);
@@ -186,6 +304,23 @@ impl Layout {
         cell_w_px: u16,
         cell_h_px: u16,
     ) -> Result<(Axis, Rect), LayoutError> {
+        self.split_focused_with_cell_metrics(
+            focused,
+            new_pane,
+            area,
+            CellMetrics::from_px(cell_w_px, cell_h_px),
+        )
+    }
+
+    /// Like [`Layout::split_focused_with_cell_size`] using subpixel rendered cell
+    /// metrics, so fractional DPI-scaled cells decide the orientation accurately.
+    pub fn split_focused_with_cell_metrics(
+        &mut self,
+        focused: u32,
+        new_pane: u32,
+        area: Rect,
+        cell_metrics: CellMetrics,
+    ) -> Result<(Axis, Rect), LayoutError> {
         if !self.contains_pane(focused) {
             return Err(LayoutError::PaneNotFound(focused));
         }
@@ -196,10 +331,10 @@ impl Layout {
         let focused_rect = geometry
             .pane(focused)
             .ok_or(LayoutError::PaneNotFound(focused))?;
-        let cell_w = u32::from(cell_w_px.max(1));
-        let cell_h = u32::from(cell_h_px.max(1));
-        let width_px = u32::from(focused_rect.width) * cell_w;
-        let height_px = u32::from(focused_rect.height) * cell_h;
+        let cell_w = u64::from(cell_metrics.width_milli_px.max(1000));
+        let cell_h = u64::from(cell_metrics.height_milli_px.max(1000));
+        let width_px = u64::from(focused_rect.width) * cell_w;
+        let height_px = u64::from(focused_rect.height) * cell_h;
         let axis = if width_px >= height_px {
             Axis::LeftRight
         } else {
@@ -232,6 +367,7 @@ impl Layout {
                     axis,
                     first: Box::new(Layout::Leaf { pane_id: target }),
                     second: Box::new(Layout::Leaf { pane_id: new_pane }),
+                    share: DEFAULT_SHARE,
                 };
                 true
             }
@@ -243,6 +379,128 @@ impl Layout {
                 } else {
                     false
                 }
+            }
+        }
+    }
+
+    /// Resize the nearest border of `pane_id` in `direction` by up to `cells`.
+    pub fn resize_pane(
+        &mut self,
+        pane_id: u32,
+        direction: PaneResizeDirection,
+        cells: u16,
+        area: Rect,
+    ) -> Result<bool, LayoutError> {
+        if !self.contains_pane(pane_id) {
+            return Err(LayoutError::PaneNotFound(pane_id));
+        }
+        if cells == 0 {
+            return Ok(false);
+        }
+        Ok(self
+            .resize_pane_inner(pane_id, direction, cells, area)
+            .unwrap_or(false))
+    }
+
+    fn resize_pane_inner(
+        &mut self,
+        pane_id: u32,
+        direction: PaneResizeDirection,
+        cells: u16,
+        rect: Rect,
+    ) -> Option<bool> {
+        let Layout::Split {
+            axis,
+            first,
+            second,
+            share,
+        } = self
+        else {
+            return None;
+        };
+        let axis = *axis;
+        let in_first = first.contains_pane(pane_id);
+        let in_second = second.contains_pane(pane_id);
+        if !in_first && !in_second {
+            return None;
+        }
+        let (min_first, min_second) = match axis {
+            Axis::LeftRight => (first.min_width(), second.min_width()),
+            Axis::TopBottom => (first.min_height(), second.min_height()),
+        };
+        let current = split_rect(rect, axis, *share, min_first, min_second);
+        if in_first {
+            if let Some(changed) = first.resize_pane_inner(pane_id, direction, cells, current.first)
+            {
+                return Some(changed);
+            }
+        } else if let Some(changed) =
+            second.resize_pane_inner(pane_id, direction, cells, current.second)
+        {
+            return Some(changed);
+        }
+        // The arrow moves the matching axis border in that direction: the pane on the
+        // near side shrinks and the pane on the far side grows, so both arrows work.
+        let matches = matches!(
+            (direction, axis),
+            (
+                PaneResizeDirection::Left | PaneResizeDirection::Right,
+                Axis::LeftRight
+            ) | (
+                PaneResizeDirection::Up | PaneResizeDirection::Down,
+                Axis::TopBottom
+            )
+        );
+        if !matches {
+            return None;
+        }
+        let available = match axis {
+            Axis::LeftRight => rect.width.saturating_sub(1),
+            Axis::TopBottom => rect.height.saturating_sub(1),
+        };
+        let current_first = match axis {
+            Axis::LeftRight => current.first.width,
+            Axis::TopBottom => current.first.height,
+        };
+        let max_first = available.saturating_sub(min_second);
+        let lower = min_first.min(max_first);
+        let delta = match direction {
+            PaneResizeDirection::Left | PaneResizeDirection::Up => -i32::from(cells),
+            PaneResizeDirection::Right | PaneResizeDirection::Down => i32::from(cells),
+        };
+        let desired = (i32::from(current_first) + delta)
+            .clamp(i32::from(lower), i32::from(max_first.max(lower))) as u16;
+        if desired == current_first {
+            return Some(false);
+        }
+        *share = share_for_length(available, desired);
+        Some(true)
+    }
+
+    /// Swap the layout positions of two panes, keeping split ratios and pane ids intact.
+    pub fn swap_panes(&mut self, first_pane: u32, second_pane: u32) -> bool {
+        if first_pane == second_pane
+            || !self.contains_pane(first_pane)
+            || !self.contains_pane(second_pane)
+        {
+            return false;
+        }
+        self.swap_leaf_ids(first_pane, second_pane);
+        true
+    }
+
+    fn swap_leaf_ids(&mut self, first_pane: u32, second_pane: u32) {
+        match self {
+            Layout::Leaf { pane_id } => {
+                if *pane_id == first_pane {
+                    *pane_id = second_pane;
+                } else if *pane_id == second_pane {
+                    *pane_id = first_pane;
+                }
+            }
+            Layout::Split { first, second, .. } => {
+                first.swap_leaf_ids(first_pane, second_pane);
+                second.swap_leaf_ids(first_pane, second_pane);
             }
         }
     }
@@ -278,18 +536,35 @@ impl Layout {
     }
 }
 
+const DEFAULT_SHARE: u16 = 500;
+
 struct SplitRects {
     first: Rect,
     second: Rect,
     divider: Divider,
 }
 
-fn split_rect(rect: Rect, axis: Axis) -> SplitRects {
+fn split_length(available: u16, share: u16, min_first: u16, min_second: u16) -> u16 {
+    let max_first = available.saturating_sub(min_second);
+    let lower = min_first.min(max_first);
+    let raw = (u32::from(available) * u32::from(share.min(1000)) / 1000) as u16;
+    raw.clamp(lower, max_first)
+}
+
+fn share_for_length(available: u16, desired: u16) -> u16 {
+    if available == 0 {
+        return DEFAULT_SHARE;
+    }
+    let share = (u32::from(desired) * 1000).div_ceil(u32::from(available));
+    share.clamp(1, 999) as u16
+}
+
+fn split_rect(rect: Rect, axis: Axis, share: u16, min_first: u16, min_second: u16) -> SplitRects {
     match axis {
         Axis::LeftRight => {
             let available = rect.width.saturating_sub(1);
-            let first_width = available / 2;
-            let second_width = available - first_width;
+            let first_width = split_length(available, share, min_first, min_second);
+            let second_width = available.saturating_sub(first_width);
             let divider_x = rect.x + first_width;
             SplitRects {
                 first: Rect::new(rect.x, rect.y, first_width, rect.height),
@@ -302,8 +577,8 @@ fn split_rect(rect: Rect, axis: Axis) -> SplitRects {
         }
         Axis::TopBottom => {
             let available = rect.height.saturating_sub(1);
-            let first_height = available / 2;
-            let second_height = available - first_height;
+            let first_height = split_length(available, share, min_first, min_second);
+            let second_height = available.saturating_sub(first_height);
             let divider_y = rect.y + first_height;
             SplitRects {
                 first: Rect::new(rect.x, rect.y, rect.width, first_height),
@@ -529,6 +804,272 @@ mod tests {
         assert_eq!(focus_after_close(&leaves, 30, &[10, 20, 40]), Some(20));
         assert_eq!(focus_after_close(&leaves, 40, &[10, 20, 30]), Some(30));
         assert_eq!(focus_after_close(&[10], 10, &[]), None);
+    }
+
+    #[test]
+    fn layout_split_uses_fractional_cell_metrics_for_tall_78x30_right_pane() {
+        // 157x30 content splits into a 78x30 right pane after the first LeftRight split.
+        let area = Rect::new(0, 0, 157, 30);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, area).expect("first split");
+        assert_eq!(
+            layout.geometry(area).pane(2),
+            Some(Rect::new(79, 0, 78, 30))
+        );
+
+        // Rendered cell metrics ~8.6 x 23 px (e.g. DPI-scaled): the right pane is
+        // 78*8.6 = 670.8 px wide and 30*23 = 690 px tall, so it splits below.
+        let tall = CellMetrics::from_milli_px(8600, 23000);
+        let mut fractional = layout.clone();
+        let (axis, new_rect) = fractional
+            .split_focused_with_cell_metrics(2, 3, area, tall)
+            .expect("split tall right pane");
+        assert_eq!(axis, Axis::TopBottom);
+        assert_eq!(new_rect, Rect::new(79, 15, 78, 15));
+        assert_eq!(
+            fractional.geometry(area).pane(2),
+            Some(Rect::new(79, 0, 78, 14))
+        );
+
+        // Rounding the same cell to 9 px would wrongly split right; prove the test sees
+        // the subpixel distinction.
+        let rounded = CellMetrics::from_px(9, 23);
+        assert_eq!(
+            layout
+                .split_focused_with_cell_metrics(2, 4, area, rounded)
+                .expect("split rounded")
+                .0,
+            Axis::LeftRight
+        );
+    }
+
+    #[test]
+    fn layout_resize_moves_nearest_border_and_preserves_ratio() {
+        let area = Rect::new(0, 0, 60, 20);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, area).expect("split");
+        assert_eq!(layout.geometry(area).pane(1), Some(Rect::new(0, 0, 29, 20)));
+        assert_eq!(
+            layout.geometry(area).pane(2),
+            Some(Rect::new(30, 0, 30, 20))
+        );
+
+        assert_eq!(
+            layout.resize_pane(2, PaneResizeDirection::Left, 5, area),
+            Ok(true)
+        );
+        let resized = layout.geometry(area);
+        assert_eq!(resized.pane(1), Some(Rect::new(0, 0, 24, 20)));
+        assert_eq!(resized.pane(2), Some(Rect::new(25, 0, 35, 20)));
+
+        let equal = {
+            let mut original = Layout::leaf(1);
+            original.split_focused(1, 2, area).expect("split");
+            original.geometry(area)
+        };
+
+        // Right on the right-hand pane shrinks it back to the equal split.
+        assert_eq!(
+            layout.resize_pane(2, PaneResizeDirection::Right, 5, area),
+            Ok(true)
+        );
+        assert_eq!(layout.geometry(area), equal);
+
+        // Left on the left-hand pane shrinks it; Right grows it back.
+        assert_eq!(
+            layout.resize_pane(1, PaneResizeDirection::Left, 5, area),
+            Ok(true)
+        );
+        let shrunk_left = layout.geometry(area);
+        assert_eq!(shrunk_left.pane(1), Some(Rect::new(0, 0, 24, 20)));
+        assert_eq!(shrunk_left.pane(2), Some(Rect::new(25, 0, 35, 20)));
+        assert_eq!(
+            layout.resize_pane(1, PaneResizeDirection::Right, 5, area),
+            Ok(true)
+        );
+        assert_eq!(layout.geometry(area), equal);
+
+        // Vertical arrows behave the same on a top/bottom split.
+        let tall = Rect::new(0, 0, 20, 21);
+        let mut vertical = Layout::leaf(1);
+        vertical
+            .split_focused_with_cell_size(1, 2, tall, 1, 2)
+            .expect("vertical split");
+        assert_eq!(
+            vertical.geometry(tall).pane(1),
+            Some(Rect::new(0, 0, 20, 10))
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(2),
+            Some(Rect::new(0, 11, 20, 10))
+        );
+        assert_eq!(
+            vertical.resize_pane(1, PaneResizeDirection::Up, 3, tall),
+            Ok(true)
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(1),
+            Some(Rect::new(0, 0, 20, 7))
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(2),
+            Some(Rect::new(0, 8, 20, 13))
+        );
+        assert_eq!(
+            vertical.resize_pane(2, PaneResizeDirection::Down, 3, tall),
+            Ok(true)
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(1),
+            Some(Rect::new(0, 0, 20, 10))
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(2),
+            Some(Rect::new(0, 11, 20, 10))
+        );
+        assert_eq!(
+            vertical.resize_pane(2, PaneResizeDirection::Up, 3, tall),
+            Ok(true)
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(1),
+            Some(Rect::new(0, 0, 20, 7))
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(2),
+            Some(Rect::new(0, 8, 20, 13))
+        );
+        assert_eq!(
+            vertical.resize_pane(1, PaneResizeDirection::Down, 3, tall),
+            Ok(true)
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(1),
+            Some(Rect::new(0, 0, 20, 10))
+        );
+        assert_eq!(
+            vertical.geometry(tall).pane(2),
+            Some(Rect::new(0, 11, 20, 10))
+        );
+
+        assert_eq!(
+            layout.resize_pane(2, PaneResizeDirection::Left, 5, area),
+            Ok(true)
+        );
+        let wider = Rect::new(0, 0, 120, 20);
+        let ratio = layout.geometry(wider);
+        assert_eq!(ratio.pane(1), Some(Rect::new(0, 0, 48, 20)));
+        assert_eq!(ratio.pane(2), Some(Rect::new(49, 0, 71, 20)));
+        assert_eq!(
+            layout.resize_pane(2, PaneResizeDirection::Left, 0, area),
+            Ok(false)
+        );
+        assert_eq!(
+            layout.resize_pane(99, PaneResizeDirection::Left, 1, area),
+            Err(LayoutError::PaneNotFound(99))
+        );
+    }
+
+    #[test]
+    fn layout_resize_clamps_to_nested_subtree_minimums() {
+        let area = Rect::new(0, 0, 21, 10);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, area).expect("root split");
+        layout.split_focused(1, 3, area).expect("inner split");
+        assert_eq!(layout.leaves(), vec![1, 3, 2]);
+        // Inner left subtree needs 3 columns total (1 + divider + 1); with the
+        // root divider and right leaf the whole tree needs 5.
+        assert_eq!(layout.min_width(), 5);
+        assert_eq!(
+            layout.geometry(area).pane(2),
+            Some(Rect::new(11, 0, 10, 10))
+        );
+
+        assert_eq!(
+            layout.resize_pane(2, PaneResizeDirection::Left, 100, area),
+            Ok(true)
+        );
+        let clamped = layout.geometry(area);
+        assert_eq!(clamped.pane(1), Some(Rect::new(0, 0, 1, 10)));
+        assert_eq!(clamped.pane(3), Some(Rect::new(2, 0, 1, 10)));
+        assert_eq!(clamped.pane(2), Some(Rect::new(4, 0, 17, 10)));
+        let before = layout.clone();
+        assert_eq!(
+            layout.resize_pane(2, PaneResizeDirection::Left, 5, area),
+            Ok(false)
+        );
+        assert_eq!(layout, before);
+    }
+
+    #[test]
+    fn layout_swap_exchanges_leaf_positions_and_keeps_ratios() {
+        let area = Rect::new(0, 0, 40, 20);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, area).expect("root split");
+        layout.split_focused(2, 3, area).expect("inner split");
+        assert_eq!(layout.leaves(), vec![1, 2, 3]);
+        let before = layout.geometry(area);
+        let pane1 = before.pane(1).unwrap();
+        let pane2 = before.pane(2).unwrap();
+        let pane3 = before.pane(3).unwrap();
+
+        assert!(layout.swap_panes(1, 3));
+        assert_eq!(layout.leaves(), vec![3, 2, 1]);
+        let after = layout.geometry(area);
+        assert_eq!(after.pane(1), Some(pane3));
+        assert_eq!(after.pane(2), Some(pane2));
+        assert_eq!(after.pane(3), Some(pane1));
+
+        assert!(layout.swap_panes(1, 3));
+        assert_eq!(layout.leaves(), vec![1, 2, 3]);
+        assert_eq!(layout.geometry(area), before);
+        assert!(!layout.swap_panes(1, 1));
+        assert!(!layout.swap_panes(1, 99));
+    }
+
+    #[test]
+    fn layout_floating_rectangles_center_and_reject_tiny_areas() {
+        let area = Rect::new(0, 1, 20, 10);
+        let (outer, inner) = floating_rects(area).expect("floating rect");
+        assert_eq!(outer, Rect::new(2, 2, 15, 7));
+        assert_eq!(inner, Rect::new(3, 3, 13, 5));
+        let (outer, inner) = floating_rects(Rect::new(0, 0, 3, 3)).expect("minimum floating rect");
+        assert_eq!(outer, Rect::new(0, 0, 3, 3));
+        assert_eq!(inner, Rect::new(1, 1, 1, 1));
+        assert_eq!(floating_rects(Rect::new(0, 0, 2, 5)), None);
+        assert_eq!(floating_rects(Rect::new(0, 0, 5, 2)), None);
+        assert_eq!(floating_rects(Rect::new(0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn layout_tab_geometry_zooms_hides_dividers_and_overlays_floating() {
+        let area = Rect::new(0, 0, 20, 10);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, area).expect("split");
+        let zoomed = tab_geometry(&layout, area, None, Some(2));
+        assert_eq!(
+            zoomed.panes,
+            vec![PaneRect {
+                pane_id: 2,
+                rect: area
+            }]
+        );
+        assert!(zoomed.dividers.is_empty());
+
+        let floating = tab_geometry(&layout, area, Some(3), None);
+        assert_eq!(floating.panes.len(), 3);
+        assert_eq!(floating.pane(3), Some(Rect::new(3, 2, 13, 5)));
+        assert_eq!(floating.dividers.len(), 1);
+
+        let zoomed_floating = tab_geometry(&layout, area, Some(3), Some(3));
+        assert_eq!(
+            zoomed_floating.panes,
+            vec![PaneRect {
+                pane_id: 3,
+                rect: area
+            }]
+        );
+        assert!(zoomed_floating.dividers.is_empty());
     }
 
     #[test]

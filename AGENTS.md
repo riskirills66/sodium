@@ -149,7 +149,8 @@ must justify its screen space and complexity against a concrete terminal-user ne
   tab/pane and Lua plugin commands).
 - **BSP-style panes.** One new-pane action splits the focused pane: the new pane opens to its right
   when the focused pane is at least as wide as tall, otherwise below it. No manual split-direction
-  or ratio-layout commands; pane ids are stable, never reused.
+  command; tiled panes resize and swap through `resize-pane`/`swap-pane` (`specs/pane-resize-swap`),
+  and pane ids are stable, never reused.
 - **libghostty only.** `sodium` uses libghostty, built from the pinned vendored source with the
   pinned Zig toolchain, as its only terminal engine. No runtime library loader, no hand-written ABI,
   no fallback or alternative terminal emulator.

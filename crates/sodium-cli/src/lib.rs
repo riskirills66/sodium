@@ -112,14 +112,29 @@ fn sodium_host_session(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get("SODIUM_SESSION").filter(|session| !session.is_empty())
 }
 
-/// Execute one CLI invocation after loading config first (R28–R30).
+fn print_help(topic: args::HelpTopic) -> Result<(), CliError> {
+    let mut stdout = std::io::stdout();
+    stdout
+        .write_all(topic.text().as_bytes())
+        .and_then(|_| stdout.flush())
+        .map_err(|error| CliError::target(error.to_string()))
+}
+
+/// Execute one CLI invocation; config is loaded before parsing except for explicit help.
 pub async fn run(
     args: Vec<String>,
     loaded_config: Result<Config, ConfigError>,
 ) -> Result<(), CliError> {
+    if args::wants_help(&args) {
+        let command = args::parse(&args)?;
+        if let CommandLine::Help(topic) = command {
+            return print_help(topic);
+        }
+    }
     let config = loaded_config.map_err(CliError::config)?;
     let command = args::parse(&args)?;
     match command {
+        CommandLine::Help(topic) => print_help(topic),
         CommandLine::Bridge => run_bridge().await,
         CommandLine::Attach {
             session,
@@ -241,6 +256,23 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[tokio::test]
+    async fn help_does_not_require_daemon_or_valid_config() {
+        for args in [
+            vec!["--help".to_string()],
+            vec!["-h".to_string()],
+            vec!["pane".to_string(), "--help".to_string()],
+            vec![
+                "session".to_string(),
+                "new".to_string(),
+                "--help".to_string(),
+            ],
+        ] {
+            let bad = Config::parse("unknown_key = true");
+            run(args, bad).await.expect("help must succeed");
+        }
     }
 
     #[tokio::test]

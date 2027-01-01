@@ -9,7 +9,8 @@ use sodium_core::config::{Config, TabsPosition};
 use sodium_core::keymap::{KeyChord, KeyMapper, KeyOutcome, Keymap};
 use sodium_core::server::{read_client_message, write_client_message};
 use sodium_proto::{
-    Command, Error, GraphicsPlace, Hello, HelloOk, KeyCode, Message, Mods, PROTOCOL_VERSION, Resize,
+    CellMetrics, Command, Error, GraphicsPlace, Hello, HelloOk, KeyCode, Message, Mods,
+    PROTOCOL_VERSION, Resize, ViewportMetrics,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::time::Instant;
@@ -379,8 +380,8 @@ where
         session: session.to_string(),
         cols: size.cols,
         rows: size.rows,
-        cell_w_px: 0,
-        cell_h_px: 0,
+        cell_metrics: CellMetrics::default(),
+        viewport: ViewportMetrics::default(),
         tabs_position: proto_tabs_position(tabs_position),
         // The host query runs after raw mode; unsupported hosts never emit graphics sequences.
         kitty_graphics: true,
@@ -533,8 +534,8 @@ where
                 let message = Message::Resize(Resize {
                     cols: new_size.cols,
                     rows: new_size.rows,
-                    cell_w_px: 0,
-                    cell_h_px: 0,
+                    cell_metrics: CellMetrics::default(),
+                    viewport: ViewportMetrics::default(),
                 });
                 if let Err(error) = write_client_message(&mut writer, &message).await {
                     result = Err(TuiError::Io(error));
@@ -734,6 +735,7 @@ async fn process_events<W: AsyncWrite + Unpin>(
         }
         match event {
             DecodedInput::Bytes(bytes) => {
+                mapper.reset_repeat();
                 write_client_message(writer, &Message::Input { bytes }).await?;
             }
             DecodedInput::Key(decoded) => match mapper.feed(keymap, decoded.chord) {
@@ -1072,6 +1074,20 @@ mod tests {
             }
         );
         assert_eq!(
+            key(chords(&mut decoder, b"\x1b[1;2D")),
+            KeyChord {
+                mods: Mods::SHIFT,
+                key: KeyCode::Left
+            }
+        );
+        assert_eq!(
+            key(chords(&mut decoder, b"\x1b[1;2C")),
+            KeyChord {
+                mods: Mods::SHIFT,
+                key: KeyCode::Right
+            }
+        );
+        assert_eq!(
             key(chords(&mut decoder, b"\x1b[15~")),
             KeyChord {
                 mods: Mods::default(),
@@ -1128,7 +1144,7 @@ mod tests {
         assert_eq!(mapper.feed(&keymap, leader), KeyOutcome::Waiting);
         let unknown = KeyChord {
             mods: Mods::default(),
-            key: KeyCode::Char(b'z'),
+            key: KeyCode::Char(b'y'),
         };
         assert_eq!(mapper.feed(&keymap, unknown), KeyOutcome::Discard);
         assert_eq!(

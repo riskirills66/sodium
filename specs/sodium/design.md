@@ -106,13 +106,13 @@ all defaults apply (R29). Ownership when the client is remote (R26):
   `tabs.position`, `keys.*`. `tabs.position` is sent in the protocol handshake so the session owner
   composes the grid with the client's chosen edge (R35).
 - **Daemon-owned** (config on the host running the session): `shell`, `upload.remote_dir`,
-  `upload.max_mb` (R34, R36, R37, R80). For a local attach both are the same file. The daemon's
+  `upload.max_mb`, `panes.*`, `status.*`, `tabs.format`, `tabs.current_format` (R34, R36, R37, R80). For a local attach both are the same file. The daemon's
   `upload.max_mb` is authoritative for remote uploads; the client streams chunks and displays the
   server's `upload too large` result instead of keeping a separate local cap.
 
 `reload-config` (aliases `reload`, `source-file`) re-runs the strict loader in the daemon and
 applies daemon-owned settings to live sessions, then sends `ReloadConfig` (protocol v5; current
-wire version is 6) so each
+wire version is 8) so each
 attached client re-runs its own local loader and applies client-owned settings live; clients reply
 `TabsPosition` when `tabs.position` changed so the daemon follows the client edge (R90). The
 reload is atomic: an invalid config or Lua fails the command with the loader message before any
@@ -136,6 +136,10 @@ are case-insensitive hex. Numbers must be finite.
 | `colors.selection` | string | `"#44475a"` | `#rrggbb` |
 | `background.opacity` | float | `1.0` | finite, `0.0..=1.0` |
 | `tabs.position` | string | `"top"` | `top` or `bottom` |
+| `tabs.format` | string, optional | absent | inactive tab styled template (`#{index}`, `#{title}`, filters, `#[fg=…]`) |
+| `tabs.current_format` | string, optional | absent | active tab styled template |
+| `panes.border_lines` | string | `"single"` | `single` or `double`; divider/floating border glyph style |
+| `panes.active_border_color` | string, optional | absent | `#rrggbb`; active-pane border foreground |
 | `upload.remote_dir` | string | `"/tmp/sodium-uploads"` | non-empty, no NUL, absolute POSIX (`/…`) or Windows (`C:\…`, `\\…`) path |
 | `upload.max_mb` | integer | `20` | `1..=4096`; larger uploads fail with `upload too large` |
 | `shell` | string, optional | absent | non-empty, no NUL; path or command name; existence is not a config error |
@@ -171,10 +175,12 @@ attach still uses the local keymap (R26, R41–R46).
 A **chord** is `[modifier+]…key`, case-insensitive, modifiers `ctrl`, `alt`, `shift`, and one key
 token: an ASCII letter/digit or a named key (`enter`, `tab`, `backspace`, `escape`, `space`, `up`,
 `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, `f1`–`f12`). A
-**direct chord** must contain `ctrl` or `alt`, or be a function key; `shift` alone with a
-letter/digit is text and is rejected. A **leader binding** is the literal token `leader` followed
-by one plain key token (no modifiers); that token may be a single printable punctuation character
-(for example `:` for `command-prompt`). No `super` modifier and no direct punctuation chords exist.
+**direct chord** must contain `ctrl` or `alt`, be a function key, or be `shift` plus a navigation
+key (`up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`);
+`shift` alone with a letter/digit/text key is rejected. A **leader binding** is the literal token `leader` followed
+by one plain key token (including one printable punctuation character, for example `:` for
+`command-prompt` or `{`/`}` for swap-pane) or a modified chord such as `leader ctrl+left` /
+`leader alt+down`. No `super` modifier and no direct punctuation chords exist.
 
 Default leader is `ctrl+b` and the default action table below implements R43. Default `keys.bind`
 table (each action may be overridden; missing actions keep defaults):
@@ -189,22 +195,31 @@ table (each action may be overridden; missing actions keep defaults):
 | `close-tab` | `leader x` |
 | `next-pane` | `leader o` |
 | `focus-left`, `focus-right`, `focus-up`, `focus-down` | unbound |
+| `resize-left-1`, `resize-right-1`, `resize-up-1`, `resize-down-1` | `leader ctrl+left`, `leader ctrl+right`, `leader ctrl+up`, `leader ctrl+down` |
+| `resize-left-5`, `resize-right-5`, `resize-up-5`, `resize-down-5` | `leader alt+left`, `leader alt+right`, `leader alt+up`, `leader alt+down` |
+| `swap-pane-up`, `swap-pane-down` | `leader {`, `leader }` |
 | `close-pane` | `leader k` |
+| `zoom-pane` | `leader z` |
+| `new-floating-pane` | `leader f` |
 | `detach` | `leader d` |
 | `command-prompt` | `leader :` |
 
 Validation rejects: unknown action, malformed chord, bare printable direct chord, `leader` binding
-that is not one plain key, duplicate direct chords, duplicate leader sequences, duplicate with the
-configured leader chord, and any `leader` binding when the leader itself is invalid (R30).
+that is not one plain key or modified chord, duplicate direct chords, duplicate leader sequences,
+duplicate with the configured leader chord, and any `leader` binding when the leader itself is
+invalid (R30).
 
 Client state machine: normal state forwards a chord unchanged when it matches nothing (R44). When
-the leader chord is seen, the next chord is examined: a bound second key performs that action
+the leader chord is seen, the next chord is examined: a bound second chord performs that action
 (R42); the leader chord again sends one literal leader input and returns to normal (R45); anything
 else is discarded and returns to normal (R46). Actions become protocol `Command` messages
 (`new-tab`, `new-pane`, `select-tab N`, `close-tab`, `next-tab`, `prev-tab`, `next-pane`,
-`focus-left`, `focus-right`, `focus-up`, `focus-down`, `close-pane`, `detach`); `new-pane` and
-`close-pane` act on the focused pane, `next-pane` cycles panes in layout order, and the
-`focus-*` actions move focus to the nearest overlapping pane in that spatial direction.
+`focus-left`, `focus-right`, `focus-up`, `focus-down`, `resize-pane`, `swap-pane`, `close-pane`,
+`zoom-pane`, `new-floating-pane`, `detach`); `new-pane` and `close-pane` act on the focused pane,
+`next-pane` cycles panes in layout order, the `focus-*` actions move focus to the nearest
+overlapping pane in that spatial direction, and resize/swap are specified in
+`specs/pane-resize-swap`. Resize actions latch a repeat state: repeated keydowns with the same
+chord resend that resize without the leader until a different chord is processed normally.
 Bracketed-paste content bypasses the keymap
 entirely. Native GUI gets exact chords from platform key events; TUI decodes the byte stream
 (control bytes, `ESC` prefix = alt, common CSI/SS3 keys, F-keys, printable UTF-8, bracketed paste).
@@ -251,12 +266,14 @@ the pane closes (R65). Each `Tab` holds a binary space-partition tree whose leav
 reserved between children.
 
 Auto-placement (R66): creating a pane splits the focused pane into equal halves and puts the new
-pane in the second half. Orientation uses the focused pane's rendered pixels: with client cell
-metrics `cell_w_px × cell_h_px` (falling back to a 1:2 cell when unavailable), the split is
-`LeftRight` when `width × cell_w_px >= height × cell_h_px`, so the portrait right-hand pane in a
-typical 10×22 cell grid splits below rather than producing a third narrow column; otherwise
-`TopBottom` (new pane below). The new pane becomes the tab's focused pane. No directional split
-commands exist. Separators occupy one composed-grid
+pane in the second half. Orientation uses the focused pane's rendered pixels: clients report
+`CellMetrics` in thousandths of a pixel and `ViewportMetrics` in physical pixels (the GUI measures
+DPI-aware fractional GDI advances and the padded client grid area, sending both in `Hello` and
+every `Resize`; TUI sends zeros and falls back to a 1:2 cell). The split is `LeftRight` when the
+pane's share of the rendered viewport is at least square, otherwise `TopBottom`: a 75×37 right
+pane in a 150×38 grid of a 1350×697 px viewport is 675×678.7 px and splits below, as does a 78×30
+pane with tall 8.6×23 px cells (670.8 px wide < 690 px tall). The new pane becomes the tab's
+focused pane. No directional split commands exist. Separators occupy one composed-grid
 cell (`│` for `LeftRight`, `─` for `TopBottom`, box junctions where they meet), belong to the
 composed grid, and are excluded from terminal text/capture. A split requires each child to have at
 least 1×1 inner cells (so `LeftRight` needs width ≥ 3, `TopBottom` needs height ≥ 3); otherwise
@@ -515,9 +532,11 @@ window/compositor level (layered-window alpha on Win32, GTK widget opacity, NSWi
 with 0.0 fully transparent and 1.0 opaque (R17, R33). The v0.1 Windows renderer draws the composed
 cell grid with Win32 GDI (`TextOutW`/`StretchDIBits`) from daemon frames because libghostty-vt
 exposes render-state snapshots, not a GPU renderer C API; the terminal engine remains pinned
-libghostty (R78). Cell width and line height come from GDI metrics of the selected fixed-pitch
-font so glyphs are not clipped; `ctrl++`/`ctrl+-` temporarily change the client's font size
-(not persisted to config) and resend `Resize` with the new cell metrics. It uses the configured
+libghostty (R78). Cell width and line height come from DPI-aware GDI metrics of the selected fixed-pitch
+font (fractional advances preserved as thousandths-of-a-pixel `CellMetrics`) so glyphs are not
+clipped and split orientation uses actual rendered pane dimensions; the initial `Hello` carries
+these measured metrics before any `Resize`, and `ctrl++`/`ctrl+-` temporarily change the client's
+font size (not persisted to config) and resend `Resize` with the new cell metrics. It uses the configured
 font family/size and fallback glyphs (R31), foreground/background/palette/
 cursor colours (R32), and composites RGBA images at `GraphicsPlace` coordinates including
 scrollback, clipped to each pane rect, hiding placements outside the viewport (R18, R66, R68).
@@ -529,7 +548,9 @@ Unicode-placeholder apps preview images inline). The libghostty terminal answers
 queries from the current grid and client cell metrics; the Win32 renderer stores image pixels
 bottom-up in BGRA so GDI `StretchDIBits` source-row crops stay correct.
 Native drag selection spans visible terminal cells inside one pane (not tab bar or dividers) and
-highlights them with `colors.selection` (R40); `ctrl+shift+c` and `ctrl+insert` copy the selected
+highlights them with `colors.selection` (R40); selection changes wake the GUI message loop so the
+highlight repaints immediately without waiting for terminal output. Typing a non-copy key or
+pasting dismisses the selection before the input is sent; copy shortcuts keep it. `ctrl+shift+c` and `ctrl+insert` copy the selected
 text to the system clipboard via the platform clipboard (R64, R89). Clicking any pane sends
 `FocusPane` so focus and keyboard routing move to that pane (R85). When the focused terminal
 enables mouse reporting, the client forwards left/right/middle buttons, drag motion, modifiers and
@@ -714,7 +735,7 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | unfocused panes | compositor marks unfocused pane cells DIM; native blends fg/bg toward background by `colors.unfocused_dim` (default 0.45); TUI forwards SGR 2 | focus border/sidebar; rewriting colors in the compositor | focus readable at a glance while sharing compose logic and honoring client theme |
 | tab-bar edge | client `tabs.position`, sent in `Hello` | daemon config | the client renders the grid; a remote attach uses the local user's preference |
 | keymap | client-side shared state machine; per-action direct chord or `leader <key>`; default leader `ctrl+b`; `leader :` opens the local command prompt | daemon-side keymap; global-only style | local config works on remote attach; both styles allowed per action; tmux-compatible prompt default |
-| keymap safety | direct chords require ctrl/alt or F-key and letters/digits/named keys; leader second key is one plain key token (single punctuation allowed, e.g. `:`); unbound leader chords discarded; no `super` | bare-letter single-stroke; `super`/direct punctuation chords; forward unknown leader chords | never steal plain typing; keep parser small for TUI parity and allow tmux prompt (R41–R46) |
+| keymap safety | direct chords require ctrl/alt, an F-key, or shift + navigation key (e.g. `shift+left`); leader second token is one plain key (single punctuation allowed, e.g. `:`) or a modified chord (e.g. `leader ctrl+left`); unbound leader chords discarded; no `super` | bare-letter single-stroke; `super`/direct punctuation chords; forward unknown leader chords | never steal plain typing; keep parser small for TUI parity and allow tmux prompt, shift-arrow tab switching and modified-arrow resize (R41–R46) |
 | command prompt | client-local one-line prompt rendered on the status row; Enter sends `CommandLine`; daemon dispatcher supports rename/new/close/select/detach and Lua plugin commands; `CommandResult` shows errors as notice without disconnect; GUI updates switch spec on `SessionRenamed` | client-only rename; disconnect on prompt error; daemon prompt state | daemon owns names/layout so GUI/TUI/CLI stay consistent; prompt is a client editing surface |
 | status widgets | daemon composes `status.left`/`status.right` `#{token}` templates (session/tab/user/host/cwd/git_branch/git_status/git_dirty/Lua `widget:name`) refreshed ≤2 Hz with per-cwd git cache; cwd from initial cwd plus OSC 7/OSC 9;9 | per-frame git/Lua; client-side daemon state queries | tmux-like widgets without extra backend calls or UI chrome; remote clients see remote values |
 | Lua | optional `init.lua` calls `sodium.set(path,value)` under strict revalidation; daemon loads `plugins/*.lua` via vendored Lua 5.4 (`mlua`) registering `command` and `widget`; context fields session/tab/cwd/user/host | system Lua; plugin marketplace; client-side plugin host; unvalidated config mutation | user-requested local extensibility without adding a platform; strict validation and embedded build stay intact |

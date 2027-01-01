@@ -7,12 +7,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sodium_ghostty_sys::InitError;
-use sodium_proto::{Mods, MouseAction, MouseButton, MouseTracking};
+use sodium_proto::{
+    CellMetrics, Mods, MouseAction, MouseButton, MouseTracking, PaneResizeDirection,
+    PaneSwapDirection, ViewportMetrics,
+};
 
 use crate::compositor::{
     self, ComposeOptions, ComposeParams, ComposedGrid, PaneSnapshot, content_rect,
 };
-use crate::config::{Config, TabsPosition};
+use crate::config::{BorderLines, Config, Rgb, TabsPosition};
 use crate::graphics::GraphicsStore;
 use crate::layout::{LayoutError, PaneRect, Rect, placeholder_pane_id};
 use crate::pty::{PtyError, PtyPoll, PtyProcess};
@@ -409,13 +412,15 @@ pub struct Session {
     attached: bool,
     grid_cols: u16,
     grid_rows: u16,
-    cell_w_px: u16,
-    cell_h_px: u16,
+    cell_metrics: CellMetrics,
+    viewport: ViewportMetrics,
     tabs_position: TabsPosition,
     factory: PaneFactory,
     status: Arc<StatusEngine>,
     status_line: StatusLine,
     dim_unfocused: bool,
+    border_lines: BorderLines,
+    pane_active_border: Option<Rgb>,
     graphics: GraphicsStore,
     graphics_removes: Vec<sodium_proto::GraphicsRemove>,
 }
@@ -488,8 +493,9 @@ impl Session {
     /// Recompute the configured status row and automatic tab titles; true when either changed.
     pub fn refresh_status(&mut self) -> bool {
         let titles_changed = self.refresh_auto_titles();
+        let titles = self.tab_titles();
         let ctx = self.status_context();
-        let line = self.status.render(&ctx);
+        let line = self.status.render_with_tabs(&ctx, &titles);
         if line != self.status_line {
             self.status_line = line;
             true
@@ -516,6 +522,8 @@ impl Session {
         self.factory.configured_shell = config.shell.clone();
         self.status = status;
         self.dim_unfocused = config.colors.unfocused_dim > 0.0;
+        self.border_lines = config.panes.border_lines;
+        self.pane_active_border = config.panes.active_border_color;
         self.refresh_status();
     }
 
@@ -535,12 +543,26 @@ impl Session {
         content_rect(self.grid_cols, self.grid_rows, self.tabs_position)
     }
 
-    fn cell_metrics(&self) -> (u16, u16) {
-        match (self.cell_w_px, self.cell_h_px) {
-            (0, 0) => (1, 2),
-            (0, height) => (1, height),
-            (width, 0) => (width, 1),
-            (width, height) => (width, height),
+    fn split_cell_metrics(&self) -> CellMetrics {
+        if self.viewport.width_px > 0
+            && self.viewport.height_px > 0
+            && self.grid_cols > 0
+            && self.grid_rows > 0
+        {
+            let width = u64::from(self.viewport.width_px) * 1000 / u64::from(self.grid_cols);
+            let height = u64::from(self.viewport.height_px) * 1000 / u64::from(self.grid_rows);
+            return CellMetrics::from_milli_px(
+                width.clamp(1000, u64::from(u32::MAX)) as u32,
+                height.clamp(1000, u64::from(u32::MAX)) as u32,
+            );
+        }
+        let width = self.cell_metrics.width_milli_px;
+        let height = self.cell_metrics.height_milli_px;
+        match (width, height) {
+            (0, 0) => CellMetrics::from_px(1, 2),
+            (0, height) => CellMetrics::from_milli_px(1000, height),
+            (width, 0) => CellMetrics::from_milli_px(width, 1000),
+            (width, height) => CellMetrics::from_milli_px(width, height),
         }
     }
 
@@ -597,8 +619,7 @@ impl Session {
     fn sync_active_tab_sizes(&mut self) -> Result<(), SessionError> {
         let area = self.content_rect();
         let geometry = self.tabs[self.active_tab].geometry(area);
-        let cell_w_px = self.cell_w_px;
-        let cell_h_px = self.cell_h_px;
+        let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
         for pane_rect in geometry.panes {
             if pane_rect.rect.is_empty() {
                 continue;
@@ -630,6 +651,27 @@ impl Session {
         cell_w_px: u16,
         cell_h_px: u16,
     ) -> Result<(), SessionError> {
+        self.resize_metrics(cols, rows, CellMetrics::from_px(cell_w_px, cell_h_px))
+    }
+
+    /// Resize the composed grid with client-reported subpixel cell metrics.
+    pub fn resize_metrics(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_metrics: CellMetrics,
+    ) -> Result<(), SessionError> {
+        self.resize_client_metrics(cols, rows, cell_metrics, ViewportMetrics::default())
+    }
+
+    /// Resize the composed grid with cell metrics and the rendered viewport pixels.
+    pub fn resize_client_metrics(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_metrics: CellMetrics,
+        viewport: ViewportMetrics,
+    ) -> Result<(), SessionError> {
         if cols == 0 || rows == 0 {
             return Err(SessionError::Backend(
                 "terminal dimensions must be non-zero".to_string(),
@@ -637,8 +679,8 @@ impl Session {
         }
         self.grid_cols = cols;
         self.grid_rows = rows;
-        self.cell_w_px = cell_w_px;
-        self.cell_h_px = cell_h_px;
+        self.cell_metrics = cell_metrics;
+        self.viewport = viewport;
         self.sync_active_tab_sizes()
     }
 
@@ -683,14 +725,25 @@ impl Session {
     /// Move focus to the pane containing a composed-grid cell. Returns whether focus changed.
     pub fn focus_pane_at(&mut self, row: u16, col: u16) -> Result<bool, SessionError> {
         let area = self.content_rect();
-        let geometry = self.tabs[self.active_tab].geometry(area);
-        let Some(pane) = geometry
-            .panes
-            .iter()
-            .find(|pane| pane.rect.contains(col, row))
-            .map(|pane| pane.pane_id)
-        else {
-            return Ok(false);
+        let tab = &self.tabs[self.active_tab];
+        let floating = tab
+            .floating_rects(area)
+            .filter(|(outer, _)| outer.contains(col, row))
+            .and_then(|_| tab.floating_pane_id());
+        let pane = match floating {
+            Some(pane) => pane,
+            None => {
+                let geometry = tab.geometry(area);
+                let Some(pane) = geometry
+                    .panes
+                    .iter()
+                    .find(|pane| pane.rect.contains(col, row))
+                    .map(|pane| pane.pane_id)
+                else {
+                    return Ok(false);
+                };
+                pane
+            }
         };
         if pane == self.active_pane_id() {
             return Ok(false);
@@ -736,6 +789,12 @@ impl Session {
     ) -> Result<(), SessionError> {
         let focused = self.active_pane_id();
         let area = self.content_rect();
+        if let Some((outer, _)) = self.tabs[self.active_tab].floating_rects(area)
+            && self.tabs[self.active_tab].floating_pane_id() != Some(focused)
+            && outer.contains(col, row)
+        {
+            return Ok(());
+        }
         let Some(rect) = self.tabs[self.active_tab]
             .geometry(area)
             .panes
@@ -754,6 +813,7 @@ impl Session {
         if !pane.terminal.mouse_tracking() {
             return Ok(());
         }
+        let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
         let bytes = pane.terminal.encode_mouse(
             action,
             button,
@@ -761,8 +821,8 @@ impl Session {
             crate::terminal::MouseCell {
                 col: col - rect.x,
                 row: row - rect.y,
-                cell_w_px: self.cell_w_px,
-                cell_h_px: self.cell_h_px,
+                cell_w_px,
+                cell_h_px,
             },
         );
         pane.terminal.scroll_to_bottom();
@@ -803,7 +863,10 @@ impl Session {
     /// Compose the active tab into a cell grid (R9, R35, R66, R67).
     pub fn compose(&mut self) -> Result<ComposedGrid, SessionError> {
         self.refresh_auto_titles();
-        let pane_ids = self.tabs[self.active_tab].pane_ids();
+        let area = self.content_rect();
+        let tab = &self.tabs[self.active_tab];
+        let geometry = tab.geometry(area);
+        let pane_ids: Vec<u32> = geometry.panes.iter().map(|pane| pane.pane_id).collect();
         let mut snapshots = Vec::with_capacity(pane_ids.len());
         for pane_id in &pane_ids {
             let Some(pane) = self.panes.get_mut(pane_id) else {
@@ -812,10 +875,7 @@ impl Session {
             let snapshot = pane.terminal.snapshot()?;
             snapshots.push((*pane_id, snapshot));
         }
-        let area = self.content_rect();
-        let geometry = self.tabs[self.active_tab].geometry(area);
-        let visible: Vec<u32> = geometry.panes.iter().map(|pane| pane.pane_id).collect();
-        self.graphics.set_visible_panes(&visible);
+        self.graphics.set_visible_panes(&pane_ids);
         for pane_rect in &geometry.panes {
             if let Some((_, snapshot)) = snapshots.iter().find(|(id, _)| *id == pane_rect.pane_id) {
                 let removes = self
@@ -824,6 +884,12 @@ impl Session {
                 self.graphics_removes.extend(removes);
             }
         }
+        let tab = &self.tabs[self.active_tab];
+        if let Some((outer, _)) = tab.floating_rects(area)
+            && let Some(floating) = tab.floating_pane_id()
+        {
+            self.graphics.occlude_placements(outer, floating);
+        }
         let refs: Vec<PaneSnapshot<'_>> = snapshots
             .iter()
             .map(|(pane_id, snapshot)| PaneSnapshot {
@@ -831,11 +897,14 @@ impl Session {
                 snapshot,
             })
             .collect();
-        let focused = self.tabs[self.active_tab].focused_pane_id();
+        let tab = &self.tabs[self.active_tab];
+        let focused = tab.focused_pane_id();
         let options = ComposeOptions {
             dim_unfocused: self.dim_unfocused,
             tab_titles: self.tab_titles(),
             status: self.status_line.clone(),
+            border_lines: self.border_lines,
+            pane_active_border: self.pane_active_border,
         };
         Ok(compositor::compose_with(
             &ComposeParams {
@@ -844,8 +913,10 @@ impl Session {
                 position: self.tabs_position,
                 tab_count: self.tabs.len(),
                 active_tab_index: self.active_tab,
-                layout: self.tabs[self.active_tab].layout(),
+                layout: tab.layout(),
                 focused_pane: focused,
+                zoomed_pane: tab.zoomed_pane_id(),
+                floating_pane: tab.floating_pane_id(),
             },
             &refs,
             &options,
@@ -864,14 +935,15 @@ impl Session {
         if area.is_empty() {
             return Err(SessionError::Layout(LayoutError::NoRoom));
         }
+        let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
         let pane_id = self.factory.allocate_pane_id()?;
         let pane = self.factory.create_pane(
             &self.name,
             pane_id,
             area.width,
             area.height,
-            self.cell_w_px,
-            self.cell_h_px,
+            cell_w_px,
+            cell_h_px,
         )?;
         self.tabs.push(Tab::new(pane_id));
         self.panes.insert(pane_id, pane);
@@ -890,29 +962,137 @@ impl Session {
             return Err(SessionError::Limit(limit));
         }
         let area = self.content_rect();
-        let (cell_w_px, cell_h_px) = self.cell_metrics();
+        let split_metrics = self.split_cell_metrics();
         let (_, new_rect) = self.tabs[self.active_tab]
-            .split_preview_with_cell_size(placeholder_pane_id(), area, cell_w_px, cell_h_px)
+            .split_preview_with_cell_metrics(placeholder_pane_id(), area, split_metrics)
             .map_err(SessionError::Layout)?;
         if new_rect.is_empty() {
             return Err(SessionError::Layout(LayoutError::NoRoom));
         }
+        let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
         let pane_id = self.factory.allocate_pane_id()?;
         let pane = self.factory.create_pane(
             &self.name,
             pane_id,
             new_rect.width,
             new_rect.height,
-            self.cell_w_px,
-            self.cell_h_px,
+            cell_w_px,
+            cell_h_px,
         )?;
         self.tabs[self.active_tab]
-            .add_pane_with_cell_size(pane_id, area, cell_w_px, cell_h_px)
+            .add_pane_with_cell_metrics(pane_id, area, split_metrics)
             .map_err(SessionError::Layout)?;
         self.panes.insert(pane_id, pane);
         self.sync_active_tab_sizes()?;
         self.refresh_status();
         Ok(pane_id)
+    }
+
+    /// Create a centered floating pane above the tiled layout and focus it.
+    pub fn new_floating_pane(&mut self) -> Result<u32, SessionError> {
+        if let Err(limit) = check_pane_limit(self.panes.len()) {
+            return Err(SessionError::Limit(limit));
+        }
+        let area = self.content_rect();
+        let inner = self.tabs[self.active_tab]
+            .planned_floating_rect(area)
+            .map_err(SessionError::Layout)?;
+        if inner.is_empty() {
+            return Err(SessionError::Layout(LayoutError::NoRoomFloating));
+        }
+        let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
+        let pane_id = self.factory.allocate_pane_id()?;
+        let pane = self.factory.create_pane(
+            &self.name,
+            pane_id,
+            inner.width,
+            inner.height,
+            cell_w_px,
+            cell_h_px,
+        )?;
+        self.tabs[self.active_tab]
+            .add_floating_pane(pane_id, area)
+            .map_err(SessionError::Layout)?;
+        self.panes.insert(pane_id, pane);
+        self.sync_active_tab_sizes()?;
+        self.refresh_status();
+        Ok(pane_id)
+    }
+
+    /// Toggle zoom on the active pane or on a targeted pane (selecting its tab).
+    pub fn toggle_zoom(&mut self, pane: Option<u32>) -> Result<bool, SessionError> {
+        let pane_id = match pane {
+            Some(pane_id) => {
+                let Some(tab_index) = self.tabs.iter().position(|tab| tab.contains_pane(pane_id))
+                else {
+                    return Err(SessionError::PaneNotFound {
+                        pane: pane_id,
+                        session: self.name.clone(),
+                    });
+                };
+                self.active_tab = tab_index;
+                if !self.tabs[tab_index].focus(pane_id) {
+                    return Err(SessionError::PaneNotFound {
+                        pane: pane_id,
+                        session: self.name.clone(),
+                    });
+                }
+                pane_id
+            }
+            None => self.active_pane_id(),
+        };
+        let zoomed = self.tabs[self.active_tab]
+            .toggle_zoom(pane_id)
+            .map_err(SessionError::Layout)?;
+        self.sync_active_tab_sizes()?;
+        self.refresh_status();
+        Ok(zoomed)
+    }
+
+    /// Resize a tiled pane's nearest border in `direction` by `cells`.
+    pub fn resize_pane(
+        &mut self,
+        pane: Option<u32>,
+        direction: PaneResizeDirection,
+        cells: u16,
+    ) -> Result<bool, SessionError> {
+        let pane_id = match pane {
+            Some(pane_id) => {
+                self.select_pane(pane_id)?;
+                pane_id
+            }
+            None => self.active_pane_id(),
+        };
+        let area = self.content_rect();
+        let changed = self.tabs[self.active_tab]
+            .resize_pane(pane_id, direction, cells, area)
+            .map_err(SessionError::Layout)?;
+        if changed {
+            self.sync_active_tab_sizes()?;
+        }
+        Ok(changed)
+    }
+
+    /// Swap a tiled pane with its previous (`Up`) or next (`Down`) pane in layout order.
+    pub fn swap_pane(
+        &mut self,
+        pane: Option<u32>,
+        direction: PaneSwapDirection,
+    ) -> Result<bool, SessionError> {
+        let pane_id = match pane {
+            Some(pane_id) => {
+                self.select_pane(pane_id)?;
+                pane_id
+            }
+            None => self.active_pane_id(),
+        };
+        let changed = self.tabs[self.active_tab]
+            .swap_pane(pane_id, direction)
+            .map_err(SessionError::Layout)?;
+        if changed {
+            self.sync_active_tab_sizes()?;
+        }
+        Ok(changed)
     }
 
     /// Select a 1-based tab index, resizing its panes to the current grid (R6, R68).
@@ -1008,16 +1188,26 @@ impl Session {
     }
 
     /// Cycle focus in the active tab in depth-first layout order (R67).
-    pub fn next_pane(&mut self) -> u32 {
-        self.tabs[self.active_tab].next_pane()
+    pub fn next_pane(&mut self) -> Result<u32, SessionError> {
+        let was_zoomed = self.tabs[self.active_tab].zoomed_pane_id().is_some();
+        let focused = self.tabs[self.active_tab].next_pane();
+        if was_zoomed && self.tabs[self.active_tab].zoomed_pane_id().is_none() {
+            self.sync_active_tab_sizes()?;
+        }
+        Ok(focused)
     }
 
     /// Focus the adjacent pane in the given spatial direction, if one exists.
     pub fn focus_pane_direction(&mut self, direction: FocusDirection) -> Option<u32> {
         let current_id = self.active_pane_id();
+        let tab = &self.tabs[self.active_tab];
+        let floating = tab.floating_pane_id();
+        if floating == Some(current_id) {
+            return None;
+        }
         let area = self.content_rect();
-        let geometry = self.tabs[self.active_tab].geometry(area);
-        let target = directional_neighbor(&geometry.panes, current_id, direction)?;
+        let geometry = tab.geometry(area);
+        let target = directional_neighbor(&geometry.panes, current_id, direction, floating)?;
         self.tabs[self.active_tab].focus(target).then_some(target)
     }
 
@@ -1043,6 +1233,8 @@ pub struct SessionManager {
     factory: PaneFactory,
     status: Arc<StatusEngine>,
     dim_unfocused: bool,
+    border_lines: BorderLines,
+    pane_active_border: Option<Rgb>,
 }
 
 impl Default for SessionManager {
@@ -1058,6 +1250,8 @@ impl SessionManager {
             factory: PaneFactory::new(configured_shell),
             status: StatusEngine::default_engine(),
             dim_unfocused: true,
+            border_lines: BorderLines::Single,
+            pane_active_border: None,
         }
     }
 
@@ -1069,6 +1263,8 @@ impl SessionManager {
             factory: PaneFactory::new(config.shell.clone()),
             status,
             dim_unfocused: config.colors.unfocused_dim > 0.0,
+            border_lines: config.panes.border_lines,
+            pane_active_border: config.panes.active_border_color,
         })
     }
 
@@ -1077,6 +1273,8 @@ impl SessionManager {
         self.factory.configured_shell = config.shell.clone();
         self.status = status.clone();
         self.dim_unfocused = config.colors.unfocused_dim > 0.0;
+        self.border_lines = config.panes.border_lines;
+        self.pane_active_border = config.panes.active_border_color;
         for session in self.sessions.values_mut() {
             session.apply_config(config, status.clone());
         }
@@ -1092,6 +1290,8 @@ impl SessionManager {
             factory: PaneFactory::with_resolver(configured_shell, resolver),
             status: StatusEngine::default_engine(),
             dim_unfocused: true,
+            border_lines: BorderLines::Single,
+            pane_active_border: None,
         }
     }
 
@@ -1182,13 +1382,15 @@ impl SessionManager {
             attached,
             grid_cols: cols,
             grid_rows: rows,
-            cell_w_px: 0,
-            cell_h_px: 0,
+            cell_metrics: CellMetrics::default(),
+            viewport: ViewportMetrics::default(),
             tabs_position: TabsPosition::Top,
             factory: self.factory.clone(),
             status: self.status.clone(),
             status_line: StatusLine::default(),
             dim_unfocused: self.dim_unfocused,
+            border_lines: self.border_lines,
+            pane_active_border: self.pane_active_border,
             graphics: GraphicsStore::default(),
             graphics_removes: Vec::new(),
         };
@@ -1268,6 +1470,38 @@ impl SessionManager {
         self.session_mut_named(name)?.new_pane()
     }
 
+    /// Create a floating pane above the active tab's tiles.
+    pub fn new_floating_pane(&mut self, name: &str) -> Result<u32, SessionError> {
+        self.session_mut_named(name)?.new_floating_pane()
+    }
+
+    /// Toggle zoom on the active pane or a targeted pane.
+    pub fn toggle_zoom(&mut self, name: &str, pane: Option<u32>) -> Result<bool, SessionError> {
+        self.session_mut_named(name)?.toggle_zoom(pane)
+    }
+
+    /// Resize a tiled pane in a session.
+    pub fn resize_pane(
+        &mut self,
+        name: &str,
+        pane: Option<u32>,
+        direction: PaneResizeDirection,
+        cells: u16,
+    ) -> Result<bool, SessionError> {
+        self.session_mut_named(name)?
+            .resize_pane(pane, direction, cells)
+    }
+
+    /// Swap a tiled pane's layout position in a session.
+    pub fn swap_pane(
+        &mut self,
+        name: &str,
+        pane: Option<u32>,
+        direction: PaneSwapDirection,
+    ) -> Result<bool, SessionError> {
+        self.session_mut_named(name)?.swap_pane(pane, direction)
+    }
+
     /// Select a tab in a session (R6).
     pub fn select_tab(&mut self, name: &str, index: u16) -> Result<u32, SessionError> {
         self.session_mut_named(name)?.select_tab(index)
@@ -1298,7 +1532,7 @@ impl SessionManager {
 
     /// Cycle pane focus in the active tab (R67).
     pub fn next_pane(&mut self, name: &str) -> Result<u32, SessionError> {
-        Ok(self.session_mut_named(name)?.next_pane())
+        self.session_mut_named(name)?.next_pane()
     }
 }
 
@@ -1306,6 +1540,7 @@ fn directional_neighbor(
     panes: &[PaneRect],
     current_id: u32,
     direction: FocusDirection,
+    excluded: Option<u32>,
 ) -> Option<u32> {
     let current = panes.iter().find(|pane| pane.pane_id == current_id)?.rect;
     let current_x = u32::from(current.x);
@@ -1314,7 +1549,7 @@ fn directional_neighbor(
     let current_bottom = current_y + u32::from(current.height);
     let mut best: Option<(u32, u32, u32)> = None;
     for pane in panes {
-        if pane.pane_id == current_id || pane.rect.is_empty() {
+        if pane.pane_id == current_id || Some(pane.pane_id) == excluded || pane.rect.is_empty() {
             continue;
         }
         let rect = pane.rect;
@@ -2134,6 +2369,379 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn layout_split_uses_rendered_viewport_pixels_for_portrait_tiles() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("shots", 150, 38).expect("attach");
+        manager
+            .session_mut("shots")
+            .unwrap()
+            .resize_client_metrics(
+                150,
+                38,
+                CellMetrics::from_px(9, 18),
+                ViewportMetrics {
+                    width_px: 1350,
+                    height_px: 697,
+                },
+            )
+            .expect("apply viewport");
+        let first = manager.session("shots").unwrap().active_pane_id();
+        let right = manager.new_pane("shots").expect("split right");
+        {
+            let session = manager.session_mut("shots").unwrap();
+            assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (74, 37));
+            assert_eq!(session.pane(right).unwrap().pty().size().unwrap(), (75, 37));
+        }
+        // The 75x37 right pane holds 675x678.7 px of the rendered viewport (the
+        // sub-cell remainder is real screen space), so it is portrait and splits below.
+        let below = manager.new_pane("shots").expect("split below");
+        let session = manager.session_mut("shots").unwrap();
+        assert_eq!(session.pane(right).unwrap().pty().size().unwrap(), (75, 18));
+        assert_eq!(session.pane(below).unwrap().pty().size().unwrap(), (75, 18));
+        manager.close_session("shots").expect("close");
+    }
+
+    #[tokio::test]
+    async fn layout_split_uses_fractional_metrics_applied_before_first_split() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("tall", 157, 31).expect("attach");
+        manager
+            .session_mut("tall")
+            .unwrap()
+            .resize_metrics(157, 31, CellMetrics::from_milli_px(8600, 23000))
+            .expect("apply metrics");
+        let first = manager.session("tall").unwrap().active_pane_id();
+        let right = manager.new_pane("tall").expect("split right");
+        {
+            let session = manager.session_mut("tall").unwrap();
+            // Content 157x30 with tall cells: left 78x30, divider, right 78x30.
+            assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (78, 30));
+            assert_eq!(session.pane(right).unwrap().pty().size().unwrap(), (78, 30));
+        }
+        let below = manager.new_pane("tall").expect("split below");
+        let session = manager.session_mut("tall").unwrap();
+        // The 78x30 right pane is 670.8 x 690 px, so the new pane goes below.
+        assert_eq!(session.pane(right).unwrap().pty().size().unwrap(), (78, 14));
+        assert_eq!(session.pane(below).unwrap().pty().size().unwrap(), (78, 15));
+        manager.close_session("tall").expect("close");
+    }
+
+    #[tokio::test]
+    async fn layout_zoom_resizes_focused_pane_and_restores_tiles() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 60, 20).expect("attach");
+        let first = manager.session("work").unwrap().active_pane_id();
+        let second = manager.new_pane("work").expect("split");
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (29, 19));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (30, 19)
+        );
+
+        assert!(session.toggle_zoom(None).expect("zoom"));
+        assert_eq!(session.tab(0).unwrap().zoomed_pane_id(), Some(second));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (60, 19)
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (29, 19));
+
+        session.resize(80, 24).expect("resize while zoomed");
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (80, 23)
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (29, 19));
+        assert!(!session.toggle_zoom(None).expect("unzoom"));
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (39, 23));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (40, 23)
+        );
+
+        assert!(session.toggle_zoom(Some(first)).expect("zoom first"));
+        assert_eq!(session.active_pane_id(), first);
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (80, 23));
+        assert_eq!(session.next_pane().expect("next pane"), second);
+        assert_eq!(session.tab(0).unwrap().zoomed_pane_id(), None);
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (39, 23));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (40, 23)
+        );
+        manager.close_session("work").expect("close");
+    }
+
+    #[tokio::test]
+    async fn layout_resize_updates_ratios_ptys_zoom_and_window_resizes() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 60, 20).expect("attach");
+        let first = manager.session("work").unwrap().active_pane_id();
+        let second = manager.new_pane("work").expect("split");
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (29, 19));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (30, 19)
+        );
+
+        assert!(
+            session
+                .resize_pane(None, PaneResizeDirection::Left, 5)
+                .expect("resize")
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (24, 19));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (35, 19)
+        );
+        assert!(
+            session
+                .resize_pane(None, PaneResizeDirection::Right, 5)
+                .expect("shrink second")
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (29, 19));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (30, 19)
+        );
+        assert!(
+            session
+                .resize_pane(None, PaneResizeDirection::Left, 5)
+                .expect("grow second")
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (24, 19));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (35, 19)
+        );
+
+        // Resizing while zoomed updates the hidden ratio and keeps zoom active.
+        assert!(session.toggle_zoom(None).expect("zoom"));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (60, 19)
+        );
+        assert!(
+            session
+                .resize_pane(None, PaneResizeDirection::Left, 5)
+                .expect("resize while zoomed")
+        );
+        assert_eq!(session.tab(0).unwrap().zoomed_pane_id(), Some(second));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (60, 19)
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (24, 19));
+        assert!(!session.toggle_zoom(None).expect("unzoom"));
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (19, 19));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (40, 19)
+        );
+
+        session.resize(80, 24).expect("window resize");
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (25, 23));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (54, 23)
+        );
+        // Targeting a pane focuses it and its tab before resizing.
+        assert!(
+            session
+                .resize_pane(Some(first), PaneResizeDirection::Right, 5)
+                .expect("resize first")
+        );
+        assert_eq!(session.active_pane_id(), first);
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (30, 23));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (49, 23)
+        );
+        assert!(
+            session
+                .resize_pane(Some(first), PaneResizeDirection::Left, 1)
+                .expect("shrink first")
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (29, 23));
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (50, 23)
+        );
+        manager.close_session("work").expect("close");
+    }
+
+    #[tokio::test]
+    async fn layout_swap_panes_cycles_order_wraps_and_moves_ptys() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 80, 24).expect("attach");
+        let first = manager.session("work").unwrap().active_pane_id();
+        let second = manager.new_pane("work").expect("split");
+        let third = manager.new_pane("work").expect("split");
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(
+            session.tab(0).unwrap().layout().leaves(),
+            vec![first, second, third]
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (39, 23));
+        let second_size = session.pane(second).unwrap().pty().size().unwrap();
+        let third_size = session.pane(third).unwrap().pty().size().unwrap();
+        assert_eq!(second_size, (40, 11));
+        assert_eq!(third_size, (40, 11));
+
+        assert!(
+            session
+                .swap_pane(None, PaneSwapDirection::Up)
+                .expect("swap with second")
+        );
+        assert_eq!(session.active_pane_id(), third);
+        assert_eq!(
+            session.tab(0).unwrap().layout().leaves(),
+            vec![first, third, second]
+        );
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            third_size
+        );
+        assert_eq!(
+            session.pane(third).unwrap().pty().size().unwrap(),
+            second_size
+        );
+
+        assert!(
+            session
+                .swap_pane(None, PaneSwapDirection::Up)
+                .expect("swap with first")
+        );
+        assert_eq!(
+            session.tab(0).unwrap().layout().leaves(),
+            vec![third, first, second]
+        );
+        assert_eq!(session.active_pane_id(), third);
+        assert_eq!(session.pane(third).unwrap().pty().size().unwrap(), (39, 23));
+        assert_eq!(
+            session.pane(first).unwrap().pty().size().unwrap(),
+            second_size
+        );
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            third_size
+        );
+
+        // Wrapping from the first leaf moves the pane to the last position.
+        assert!(
+            session
+                .swap_pane(None, PaneSwapDirection::Up)
+                .expect("wrap swap")
+        );
+        assert_eq!(
+            session.tab(0).unwrap().layout().leaves(),
+            vec![second, first, third]
+        );
+        assert_eq!(session.active_pane_id(), third);
+        assert_eq!(
+            session.pane(third).unwrap().pty().size().unwrap(),
+            third_size
+        );
+        manager.close_session("work").expect("close");
+
+        manager.attach("solo", 60, 20).expect("attach solo");
+        let session = manager.session_mut("solo").unwrap();
+        assert_eq!(session.swap_pane(None, PaneSwapDirection::Down), Ok(false));
+        assert_eq!(
+            session.resize_pane(None, PaneResizeDirection::Left, 1),
+            Ok(false)
+        );
+        manager.close_session("solo").expect("close");
+    }
+
+    #[tokio::test]
+    async fn layout_floating_pane_overlays_tiles_and_promotes_after_last_tile_closes() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 80, 24).expect("attach");
+        let pane1 = manager.session("work").unwrap().active_pane_id();
+        let pane2 = manager.new_pane("work").expect("split");
+        let floating = manager.new_floating_pane("work").expect("floating");
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.active_pane_id(), floating);
+        assert_eq!(session.total_panes(), 3);
+        assert_eq!(session.tab(0).unwrap().floating_pane_id(), Some(floating));
+        assert_eq!(
+            session.pane(floating).unwrap().pty().size().unwrap(),
+            (58, 15)
+        );
+        assert_eq!(session.pane(pane1).unwrap().pty().size().unwrap(), (39, 23));
+        assert_eq!(session.pane(pane2).unwrap().pty().size().unwrap(), (40, 23));
+        let tracking = session.mouse_tracking();
+        assert_eq!(
+            (tracking.row, tracking.col, tracking.rows, tracking.cols),
+            (5, 11, 15, 58)
+        );
+
+        // Clicking the floating box focuses it; clicking a tile outside focuses that tile.
+        assert!(!session.focus_pane_at(5, 11).expect("floating focused"));
+        assert!(session.focus_pane_at(1, 0).expect("focus tile"));
+        assert_eq!(session.active_pane_id(), pane1);
+        assert!(session.focus_pane_at(5, 11).expect("focus floating"));
+        assert_eq!(session.active_pane_id(), floating);
+
+        let error = session.new_pane().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot split a floating pane; focus a tiled pane first"
+        );
+        assert_eq!(session.total_panes(), 3);
+        let error = session.new_floating_pane().unwrap_err();
+        assert_eq!(error.to_string(), "tab already has a floating pane");
+        assert_eq!(session.total_panes(), 3);
+        let error = session
+            .resize_pane(None, PaneResizeDirection::Left, 1)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot resize a floating pane; focus a tiled pane first"
+        );
+        let error = session.swap_pane(None, PaneSwapDirection::Up).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot swap a floating pane; focus a tiled pane first"
+        );
+        assert_eq!(
+            session.pane(floating).unwrap().pty().size().unwrap(),
+            (58, 15)
+        );
+
+        let grid = session.compose().expect("compose");
+        assert_eq!(grid.cell(4, 10).unwrap().text, "┌");
+        assert_eq!(grid.cell(5, 10).unwrap().text, "│");
+
+        let outcome = manager.close_pane("work", pane1).expect("close tile1");
+        assert_eq!(
+            outcome,
+            CloseOutcome::PaneClosed {
+                focused_pane: floating
+            }
+        );
+        let outcome = manager.close_pane("work", pane2).expect("close tile2");
+        assert_eq!(
+            outcome,
+            CloseOutcome::PaneClosed {
+                focused_pane: floating
+            }
+        );
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(session.total_panes(), 1);
+        assert_eq!(session.tab(0).unwrap().floating_pane_id(), None);
+        assert_eq!(session.active_pane_id(), floating);
+        assert_eq!(
+            session.pane(floating).unwrap().pty().size().unwrap(),
+            (80, 23)
+        );
+        manager.close_session("work").expect("close");
+    }
+
+    #[tokio::test]
     async fn layout_compose_tab_bar_dividers_and_tabs_position() {
         let mut manager = SessionManager::new(None);
         manager.attach("work", 40, 12).expect("attach");
@@ -2262,13 +2870,15 @@ mod tests {
             attached: false,
             grid_cols: 80,
             grid_rows: 24,
-            cell_w_px: 0,
-            cell_h_px: 0,
+            cell_metrics: CellMetrics::default(),
+            viewport: ViewportMetrics::default(),
             tabs_position: TabsPosition::Top,
             factory,
             status: StatusEngine::default_engine(),
             status_line: StatusLine::default(),
             dim_unfocused: true,
+            border_lines: BorderLines::Single,
+            pane_active_border: None,
             graphics: GraphicsStore::default(),
             graphics_removes: Vec::new(),
         };
@@ -2325,6 +2935,8 @@ mod tests {
         config.status.left = "R".to_string();
         config.shell = Some("custom-shell".to_string());
         config.colors.unfocused_dim = 0.0;
+        config.panes.border_lines = BorderLines::Double;
+        config.panes.active_border_color = Some(Rgb::new(0xeb, 0x6f, 0x92));
         let status = StatusEngine::from_config(&config).expect("status engine");
         manager.apply_config(&config, status);
         assert_eq!(
@@ -2338,6 +2950,10 @@ mod tests {
         );
         assert!(!session.dim_unfocused);
         assert!(!manager.dim_unfocused);
+        assert_eq!(session.border_lines, BorderLines::Double);
+        assert_eq!(manager.border_lines, BorderLines::Double);
+        assert_eq!(session.pane_active_border, Some(Rgb::new(0xeb, 0x6f, 0x92)));
+        assert_eq!(manager.pane_active_border, Some(Rgb::new(0xeb, 0x6f, 0x92)));
         let grid = manager
             .session_mut("cfg")
             .unwrap()

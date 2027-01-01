@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use sodium_proto::{Command, KeyCode, Mods};
+use sodium_proto::{Command, KeyCode, Mods, PaneResizeDirection, PaneSwapDirection};
 
 use crate::config::{DEFAULT_LEADER, KeysConfig};
 
@@ -42,7 +42,7 @@ pub struct KeyChord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binding {
     Direct(KeyChord),
-    Leader(KeyCode),
+    Leader(KeyChord),
 }
 
 /// Client-side key actions.
@@ -60,6 +60,14 @@ pub enum Action {
     FocusUp,
     FocusDown,
     ClosePane,
+    ToggleZoom,
+    NewFloatingPane,
+    ResizeLeft(u16),
+    ResizeRight(u16),
+    ResizeUp(u16),
+    ResizeDown(u16),
+    SwapPaneUp,
+    SwapPaneDown,
     Detach,
     CommandPrompt,
 }
@@ -79,6 +87,14 @@ impl Action {
             Action::FocusUp => "focus-up".to_string(),
             Action::FocusDown => "focus-down".to_string(),
             Action::ClosePane => "close-pane".to_string(),
+            Action::ToggleZoom => "zoom-pane".to_string(),
+            Action::NewFloatingPane => "new-floating-pane".to_string(),
+            Action::ResizeLeft(cells) => format!("resize-left-{cells}"),
+            Action::ResizeRight(cells) => format!("resize-right-{cells}"),
+            Action::ResizeUp(cells) => format!("resize-up-{cells}"),
+            Action::ResizeDown(cells) => format!("resize-down-{cells}"),
+            Action::SwapPaneUp => "swap-pane-up".to_string(),
+            Action::SwapPaneDown => "swap-pane-down".to_string(),
             Action::Detach => "detach".to_string(),
             Action::CommandPrompt => "command-prompt".to_string(),
         }
@@ -97,9 +113,28 @@ impl Action {
             "focus-up" => Some(Action::FocusUp),
             "focus-down" => Some(Action::FocusDown),
             "close-pane" => Some(Action::ClosePane),
+            "zoom-pane" => Some(Action::ToggleZoom),
+            "new-floating-pane" => Some(Action::NewFloatingPane),
+            "swap-pane-up" => Some(Action::SwapPaneUp),
+            "swap-pane-down" => Some(Action::SwapPaneDown),
             "detach" => Some(Action::Detach),
             "command-prompt" => Some(Action::CommandPrompt),
             _ => {
+                let resize_actions = [
+                    ("resize-left-", Action::ResizeLeft as fn(u16) -> Action),
+                    ("resize-right-", Action::ResizeRight),
+                    ("resize-up-", Action::ResizeUp),
+                    ("resize-down-", Action::ResizeDown),
+                ];
+                for (prefix, make) in resize_actions {
+                    if let Some(suffix) = name.strip_prefix(prefix) {
+                        let cells = suffix.parse::<u16>().ok()?;
+                        if (1..=1000).contains(&cells) {
+                            return Some(make(cells));
+                        }
+                        return None;
+                    }
+                }
                 let suffix = name.strip_prefix("select-tab-")?;
                 if suffix.len() == 1 {
                     let digit = suffix.as_bytes()[0];
@@ -110,6 +145,16 @@ impl Action {
                 None
             }
         }
+    }
+
+    fn is_repeatable(self) -> bool {
+        matches!(
+            self,
+            Action::ResizeLeft(_)
+                | Action::ResizeRight(_)
+                | Action::ResizeUp(_)
+                | Action::ResizeDown(_)
+        )
     }
 
     /// Protocol command for this action, or `None` for client-local actions such as the prompt.
@@ -127,6 +172,30 @@ impl Action {
             Action::FocusUp => Command::FocusPaneUp,
             Action::FocusDown => Command::FocusPaneDown,
             Action::ClosePane => Command::ClosePane,
+            Action::ToggleZoom => Command::ToggleZoom,
+            Action::NewFloatingPane => Command::NewFloatingPane,
+            Action::ResizeLeft(cells) => Command::ResizePane {
+                direction: PaneResizeDirection::Left,
+                cells,
+            },
+            Action::ResizeRight(cells) => Command::ResizePane {
+                direction: PaneResizeDirection::Right,
+                cells,
+            },
+            Action::ResizeUp(cells) => Command::ResizePane {
+                direction: PaneResizeDirection::Up,
+                cells,
+            },
+            Action::ResizeDown(cells) => Command::ResizePane {
+                direction: PaneResizeDirection::Down,
+                cells,
+            },
+            Action::SwapPaneUp => Command::SwapPane {
+                direction: PaneSwapDirection::Up,
+            },
+            Action::SwapPaneDown => Command::SwapPane {
+                direction: PaneSwapDirection::Down,
+            },
             Action::Detach => Command::Detach,
             Action::CommandPrompt => return None,
         })
@@ -186,8 +255,8 @@ impl Keymap {
                         )));
                     }
                 }
-                Binding::Leader(key) => {
-                    let code = key_code(key);
+                Binding::Leader(chord) => {
+                    let code = chord_code(chord);
                     if let Some(existing) = leader_keys.insert(code, action) {
                         return Err(KeymapError::new(format!(
                             "duplicate leader sequence for actions '{}' and '{}'",
@@ -214,7 +283,14 @@ impl Keymap {
     }
 
     pub fn leader_action(&self, key: KeyCode) -> Option<Action> {
-        self.leader_keys.get(&key_code(key)).copied()
+        self.leader_chord_action(KeyChord {
+            mods: Mods::default(),
+            key,
+        })
+    }
+
+    pub fn leader_chord_action(&self, chord: KeyChord) -> Option<Action> {
+        self.leader_keys.get(&chord_code(chord)).copied()
     }
 }
 
@@ -224,7 +300,13 @@ pub fn validate_keys(keys: &KeysConfig) -> Result<(), KeymapError> {
 }
 
 fn default_specs() -> BTreeMap<Action, Binding> {
-    let leader_binding = |byte: u8| Binding::Leader(KeyCode::Char(byte));
+    let leader_binding = |byte: u8| {
+        Binding::Leader(KeyChord {
+            mods: Mods::default(),
+            key: KeyCode::Char(byte),
+        })
+    };
+    let leader_chord = |mods: Mods, key: KeyCode| Binding::Leader(KeyChord { mods, key });
     let mut specs = BTreeMap::new();
     specs.insert(Action::NewTab, leader_binding(b'c'));
     specs.insert(Action::NewPane, leader_binding(b's'));
@@ -236,6 +318,36 @@ fn default_specs() -> BTreeMap<Action, Binding> {
     specs.insert(Action::CloseTab, leader_binding(b'x'));
     specs.insert(Action::NextPane, leader_binding(b'o'));
     specs.insert(Action::ClosePane, leader_binding(b'k'));
+    specs.insert(Action::ToggleZoom, leader_binding(b'z'));
+    specs.insert(Action::NewFloatingPane, leader_binding(b'f'));
+    specs.insert(
+        Action::ResizeLeft(1),
+        leader_chord(Mods::CTRL, KeyCode::Left),
+    );
+    specs.insert(
+        Action::ResizeLeft(5),
+        leader_chord(Mods::ALT, KeyCode::Left),
+    );
+    specs.insert(
+        Action::ResizeRight(1),
+        leader_chord(Mods::CTRL, KeyCode::Right),
+    );
+    specs.insert(
+        Action::ResizeRight(5),
+        leader_chord(Mods::ALT, KeyCode::Right),
+    );
+    specs.insert(Action::ResizeUp(1), leader_chord(Mods::CTRL, KeyCode::Up));
+    specs.insert(Action::ResizeUp(5), leader_chord(Mods::ALT, KeyCode::Up));
+    specs.insert(
+        Action::ResizeDown(1),
+        leader_chord(Mods::CTRL, KeyCode::Down),
+    );
+    specs.insert(
+        Action::ResizeDown(5),
+        leader_chord(Mods::ALT, KeyCode::Down),
+    );
+    specs.insert(Action::SwapPaneUp, leader_binding(b'{'));
+    specs.insert(Action::SwapPaneDown, leader_binding(b'}'));
     specs.insert(Action::Detach, leader_binding(b'd'));
     specs.insert(Action::CommandPrompt, leader_binding(b':'));
     specs
@@ -253,16 +365,32 @@ fn parse_binding(action: &str, raw: &str) -> Result<Binding, KeymapError> {
                 "action '{action}' leader binding '{raw}' must be 'leader <key>'"
             )));
         }
-        let key = parse_plain_key(tokens[1]).map_err(|_| {
+        let chord = parse_leader_chord(tokens[1]).map_err(|error| {
             KeymapError::new(format!(
-                "action '{action}' leader binding '{raw}' must use one plain key token"
+                "action '{action}' leader binding '{raw}' is invalid: {error}"
             ))
         })?;
-        Ok(Binding::Leader(key))
+        Ok(Binding::Leader(chord))
     } else {
         let chord = parse_direct_chord(raw)?;
         Ok(Binding::Direct(chord))
     }
+}
+
+fn parse_leader_chord(raw: &str) -> Result<KeyChord, KeymapError> {
+    if raw == "+" {
+        return Ok(KeyChord {
+            mods: Mods::default(),
+            key: KeyCode::Char(b'+'),
+        });
+    }
+    if raw.contains('+') {
+        return parse_key(raw);
+    }
+    Ok(KeyChord {
+        mods: Mods::default(),
+        key: parse_plain_key(raw)?,
+    })
 }
 
 /// Parse a general chord allowing plain keys and `ctrl`/`alt`/`shift` modifiers (R59).
@@ -275,9 +403,23 @@ pub fn parse_direct_chord(spec: &str) -> Result<KeyChord, KeymapError> {
     let chord = parse_key(spec)?;
     let has_direct_modifier = chord.mods.contains(Mods::CTRL) || chord.mods.contains(Mods::ALT);
     let is_function_key = matches!(chord.key, KeyCode::F(_));
-    if !has_direct_modifier && !is_function_key {
+    let is_shift_navigation = chord.mods == Mods::SHIFT
+        && matches!(
+            chord.key,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Insert
+                | KeyCode::Delete
+        );
+    if !has_direct_modifier && !is_function_key && !is_shift_navigation {
         return Err(KeymapError::new(format!(
-            "direct chord '{spec}' must include ctrl or alt or be a function key"
+            "direct chord '{spec}' must include ctrl or alt, be a function key, or be shift plus a navigation key"
         )));
     }
     Ok(chord)
@@ -401,6 +543,11 @@ pub enum MapperState {
     #[default]
     Normal,
     Leader,
+    /// A repeatable resize chord stays latched until a different chord arrives.
+    Repeat {
+        chord: KeyChord,
+        command: Command,
+    },
 }
 
 /// Result of feeding one chord to the client keymap state machine.
@@ -439,6 +586,14 @@ impl KeyMapper {
         self.state = MapperState::Normal;
     }
 
+    /// Leave repeat mode without forgetting a pending leader (used when literal input bypasses
+    /// the keymap, such as plain typing on the native client).
+    pub fn reset_repeat(&mut self) {
+        if matches!(self.state, MapperState::Repeat { .. }) {
+            self.state = MapperState::Normal;
+        }
+    }
+
     pub fn feed(&mut self, keymap: &Keymap, chord: KeyChord) -> KeyOutcome {
         match self.state {
             MapperState::Normal => {
@@ -446,29 +601,49 @@ impl KeyMapper {
                     self.state = MapperState::Leader;
                     KeyOutcome::Waiting
                 } else if let Some(action) = keymap.direct_action(chord) {
-                    match action.to_command() {
-                        Some(command) => KeyOutcome::Command(command),
-                        None => KeyOutcome::Prompt,
-                    }
+                    self.action_outcome(chord, action)
                 } else {
                     KeyOutcome::Literal(chord)
                 }
             }
             MapperState::Leader => {
-                self.state = MapperState::Normal;
                 if chord == keymap.leader() {
+                    self.state = MapperState::Normal;
                     KeyOutcome::Literal(chord)
-                } else if chord.mods == Mods::default() {
-                    match keymap.leader_action(chord.key) {
-                        Some(action) => match action.to_command() {
-                            Some(command) => KeyOutcome::Command(command),
-                            None => KeyOutcome::Prompt,
-                        },
-                        None => KeyOutcome::Discard,
-                    }
+                } else if let Some(action) = keymap.leader_chord_action(chord) {
+                    self.action_outcome(chord, action)
                 } else {
+                    self.state = MapperState::Normal;
                     KeyOutcome::Discard
                 }
+            }
+            MapperState::Repeat {
+                chord: repeat_chord,
+                command,
+            } => {
+                if chord == repeat_chord {
+                    KeyOutcome::Command(command)
+                } else {
+                    self.state = MapperState::Normal;
+                    self.feed(keymap, chord)
+                }
+            }
+        }
+    }
+
+    fn action_outcome(&mut self, chord: KeyChord, action: Action) -> KeyOutcome {
+        match action.to_command() {
+            Some(command) => {
+                self.state = if action.is_repeatable() {
+                    MapperState::Repeat { chord, command }
+                } else {
+                    MapperState::Normal
+                };
+                KeyOutcome::Command(command)
+            }
+            None => {
+                self.state = MapperState::Normal;
+                KeyOutcome::Prompt
             }
         }
     }
@@ -544,6 +719,14 @@ mod tests {
             map.leader_action(KeyCode::Char(b'k')),
             Some(Action::ClosePane)
         );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'z')),
+            Some(Action::ToggleZoom)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'f')),
+            Some(Action::NewFloatingPane)
+        );
         assert_eq!(map.leader_action(KeyCode::Char(b'd')), Some(Action::Detach));
         for digit in 1u8..=9 {
             let key = KeyCode::Char(b'0' + digit);
@@ -576,9 +759,231 @@ mod tests {
         assert_eq!(Action::CloseTab.to_command(), Some(Command::CloseTab));
         assert_eq!(Action::NextPane.to_command(), Some(Command::NextPane));
         assert_eq!(Action::ClosePane.to_command(), Some(Command::ClosePane));
+        assert_eq!(Action::ToggleZoom.to_command(), Some(Command::ToggleZoom));
+        assert_eq!(
+            Action::NewFloatingPane.to_command(),
+            Some(Command::NewFloatingPane)
+        );
+        assert_eq!(Action::from_name("zoom-pane"), Some(Action::ToggleZoom));
+        assert_eq!(
+            Action::from_name("new-floating-pane"),
+            Some(Action::NewFloatingPane)
+        );
         assert_eq!(Action::Detach.to_command(), Some(Command::Detach));
         assert_eq!(Action::NextTab.to_command(), Some(Command::NextTab));
         assert_eq!(Action::PrevTab.to_command(), Some(Command::PrevTab));
+    }
+
+    #[test]
+    fn keymap_defaults_include_tmux_resize_and_swap_bindings() {
+        let map = keymap_default();
+        let resize = |mods, key, direction, cells| {
+            assert_eq!(
+                map.leader_chord_action(KeyChord { mods, key }),
+                Some(match direction {
+                    PaneResizeDirection::Left => Action::ResizeLeft(cells),
+                    PaneResizeDirection::Right => Action::ResizeRight(cells),
+                    PaneResizeDirection::Up => Action::ResizeUp(cells),
+                    PaneResizeDirection::Down => Action::ResizeDown(cells),
+                })
+            );
+        };
+        resize(Mods::CTRL, KeyCode::Left, PaneResizeDirection::Left, 1);
+        resize(Mods::ALT, KeyCode::Left, PaneResizeDirection::Left, 5);
+        resize(Mods::CTRL, KeyCode::Right, PaneResizeDirection::Right, 1);
+        resize(Mods::ALT, KeyCode::Right, PaneResizeDirection::Right, 5);
+        resize(Mods::CTRL, KeyCode::Up, PaneResizeDirection::Up, 1);
+        resize(Mods::ALT, KeyCode::Up, PaneResizeDirection::Up, 5);
+        resize(Mods::CTRL, KeyCode::Down, PaneResizeDirection::Down, 1);
+        resize(Mods::ALT, KeyCode::Down, PaneResizeDirection::Down, 5);
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'{')),
+            Some(Action::SwapPaneUp)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'}')),
+            Some(Action::SwapPaneDown)
+        );
+        assert_eq!(
+            Action::ResizeLeft(5).to_command(),
+            Some(Command::ResizePane {
+                direction: PaneResizeDirection::Left,
+                cells: 5
+            })
+        );
+        assert_eq!(
+            Action::SwapPaneDown.to_command(),
+            Some(Command::SwapPane {
+                direction: PaneSwapDirection::Down
+            })
+        );
+        assert_eq!(
+            Action::from_name("resize-down-5"),
+            Some(Action::ResizeDown(5))
+        );
+        assert_eq!(Action::from_name("resize-left-0"), None);
+        assert_eq!(Action::from_name("resize-left"), None);
+        assert_eq!(Action::from_name("swap-pane-up"), Some(Action::SwapPaneUp));
+
+        let mut mapper = KeyMapper::new();
+        for (chord, expected) in [
+            (
+                KeyChord {
+                    mods: Mods::CTRL,
+                    key: KeyCode::Left,
+                },
+                Command::ResizePane {
+                    direction: PaneResizeDirection::Left,
+                    cells: 1,
+                },
+            ),
+            (
+                KeyChord {
+                    mods: Mods::ALT,
+                    key: KeyCode::Right,
+                },
+                Command::ResizePane {
+                    direction: PaneResizeDirection::Right,
+                    cells: 5,
+                },
+            ),
+            (
+                KeyChord {
+                    mods: Mods::default(),
+                    key: KeyCode::Char(b'{'),
+                },
+                Command::SwapPane {
+                    direction: PaneSwapDirection::Up,
+                },
+            ),
+            (
+                KeyChord {
+                    mods: Mods::default(),
+                    key: KeyCode::Char(b'}'),
+                },
+                Command::SwapPane {
+                    direction: PaneSwapDirection::Down,
+                },
+            ),
+        ] {
+            assert_eq!(mapper.feed(&map, map.leader()), KeyOutcome::Waiting);
+            assert_eq!(mapper.feed(&map, chord), KeyOutcome::Command(expected));
+        }
+
+        let configured = Keymap::from_config(&keys("ctrl+b", &[("new-tab", "leader ctrl+t")]))
+            .expect("modified leader chord");
+        assert_eq!(
+            configured.leader_chord_action(KeyChord {
+                mods: Mods::CTRL,
+                key: KeyCode::Char(b't')
+            }),
+            Some(Action::NewTab)
+        );
+    }
+
+    #[test]
+    fn keymap_repeats_resize_while_same_chord_is_held() {
+        let map = keymap_default();
+        let leader = map.leader();
+        let ctrl_left = KeyChord {
+            mods: Mods::CTRL,
+            key: KeyCode::Left,
+        };
+        let left_command = Command::ResizePane {
+            direction: PaneResizeDirection::Left,
+            cells: 1,
+        };
+        let mut mapper = KeyMapper::new();
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Waiting);
+        assert_eq!(
+            mapper.feed(&map, ctrl_left),
+            KeyOutcome::Command(left_command)
+        );
+        assert_eq!(
+            mapper.state(),
+            MapperState::Repeat {
+                chord: ctrl_left,
+                command: left_command,
+            }
+        );
+        // Repeated keydowns while holding ctrl+left keep resizing without the leader.
+        assert_eq!(
+            mapper.feed(&map, ctrl_left),
+            KeyOutcome::Command(left_command)
+        );
+        assert_eq!(
+            mapper.feed(&map, ctrl_left),
+            KeyOutcome::Command(left_command)
+        );
+        mapper.reset_repeat();
+        assert_eq!(mapper.state(), MapperState::Normal);
+        assert_eq!(mapper.feed(&map, ctrl_left), KeyOutcome::Literal(ctrl_left));
+
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Waiting);
+        assert_eq!(
+            mapper.feed(&map, ctrl_left),
+            KeyOutcome::Command(left_command)
+        );
+
+        // Any different chord exits repeat mode and is handled normally.
+        let plain = chord("a");
+        assert_eq!(mapper.feed(&map, plain), KeyOutcome::Literal(plain));
+        assert_eq!(mapper.state(), MapperState::Normal);
+        assert_eq!(mapper.feed(&map, ctrl_left), KeyOutcome::Literal(ctrl_left));
+
+        // Hold alt+right after leader: repeats the 5-cell resize.
+        let alt_right = KeyChord {
+            mods: Mods::ALT,
+            key: KeyCode::Right,
+        };
+        let right_command = Command::ResizePane {
+            direction: PaneResizeDirection::Right,
+            cells: 5,
+        };
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Waiting);
+        assert_eq!(
+            mapper.feed(&map, alt_right),
+            KeyOutcome::Command(right_command)
+        );
+        assert_eq!(
+            mapper.feed(&map, alt_right),
+            KeyOutcome::Command(right_command)
+        );
+
+        // Leader exits repeat mode and enters leader state, and swap-pane does not latch.
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Waiting);
+        let swap = KeyChord {
+            mods: Mods::default(),
+            key: KeyCode::Char(b'{'),
+        };
+        assert_eq!(
+            mapper.feed(&map, swap),
+            KeyOutcome::Command(Command::SwapPane {
+                direction: PaneSwapDirection::Up,
+            })
+        );
+        assert_eq!(mapper.state(), MapperState::Normal);
+        assert_eq!(mapper.feed(&map, swap), KeyOutcome::Literal(swap));
+
+        // Direct resize bindings also repeat while held and reset_repeat ends them.
+        let direct = Keymap::from_config(&keys("ctrl+b", &[("resize-left-1", "ctrl+t")]))
+            .expect("direct resize keymap");
+        let direct_chord = chord("ctrl+t");
+        let mut mapper = KeyMapper::new();
+        assert_eq!(
+            mapper.feed(&direct, direct_chord),
+            KeyOutcome::Command(left_command)
+        );
+        assert_eq!(
+            mapper.feed(&direct, direct_chord),
+            KeyOutcome::Command(left_command)
+        );
+        mapper.reset_repeat();
+        assert_eq!(mapper.state(), MapperState::Normal);
+        assert_eq!(
+            mapper.feed(&direct, direct_chord),
+            KeyOutcome::Command(left_command)
+        );
     }
 
     #[test]
@@ -736,6 +1141,36 @@ mod tests {
     }
 
     #[test]
+    fn keymap_direct_shift_arrow_tab_bindings() {
+        let map = Keymap::from_config(&keys(
+            "ctrl+b",
+            &[("prev-tab", "shift+left"), ("next-tab", "shift+right")],
+        ))
+        .expect("shift arrow tab keymap");
+        assert_eq!(
+            map.direct_action(chord("shift+left")),
+            Some(Action::PrevTab)
+        );
+        assert_eq!(
+            map.direct_action(chord("shift+right")),
+            Some(Action::NextTab)
+        );
+        let mut mapper = KeyMapper::new();
+        assert_eq!(
+            mapper.feed(&map, chord("shift+left")),
+            KeyOutcome::Command(Command::PrevTab)
+        );
+        assert_eq!(
+            mapper.feed(&map, chord("shift+right")),
+            KeyOutcome::Command(Command::NextTab)
+        );
+        assert_eq!(
+            mapper.feed(&map, chord("shift+up")),
+            KeyOutcome::Literal(chord("shift+up"))
+        );
+    }
+
+    #[test]
     fn keymap_state_machine_double_leader_unbound_and_passthrough() {
         let map = keymap_default();
         let leader = chord("ctrl+b");
@@ -745,11 +1180,11 @@ mod tests {
         assert_eq!(mapper.state(), MapperState::Normal);
 
         mapper.feed(&map, leader);
-        assert_eq!(mapper.feed(&map, chord("z")), KeyOutcome::Discard);
+        assert_eq!(mapper.feed(&map, chord("y")), KeyOutcome::Discard);
         assert_eq!(mapper.state(), MapperState::Normal);
         assert_eq!(
-            mapper.feed(&map, chord("z")),
-            KeyOutcome::Literal(chord("z"))
+            mapper.feed(&map, chord("y")),
+            KeyOutcome::Literal(chord("y"))
         );
 
         assert_eq!(
@@ -830,6 +1265,11 @@ mod tests {
         assert!(parse_direct_chord("1").is_err());
         assert!(parse_direct_chord("shift+a").is_err());
         assert!(parse_direct_chord("shift+enter").is_err());
+        assert!(parse_direct_chord("shift+space").is_err());
+        assert!(parse_direct_chord("shift+left").is_ok());
+        assert!(parse_direct_chord("shift+right").is_ok());
+        assert!(parse_direct_chord("shift+up").is_ok());
+        assert!(parse_direct_chord("shift+delete").is_ok());
         assert!(parse_direct_chord("enter").is_err());
         assert!(parse_direct_chord("ctrl+a").is_ok());
         assert!(parse_direct_chord("alt+enter").is_ok());
@@ -886,7 +1326,11 @@ mod tests {
                 "unknown modifier",
             ),
             ("ctrl+b", vec![("new-tab", "leader")], "leader binding"),
-            ("ctrl+b", vec![("new-tab", "leader ctrl+c")], "plain key"),
+            (
+                "ctrl+b",
+                vec![("new-tab", "leader super+c")],
+                "unknown modifier",
+            ),
             (
                 "ctrl+b",
                 vec![("new-tab", "leader c extra")],

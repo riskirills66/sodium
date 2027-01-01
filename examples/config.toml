@@ -11,7 +11,7 @@
 # Full schema: docs/operations.md#configuration
 #
 # Client-side keys (chrome.*, font.*, colors.*, background.*, tabs.position, keys.*) are read by
-# sodium itself; daemon-side keys (shell, status.*, upload.*, lua.*) are read by sodiumd.
+# sodium itself; daemon-side keys (shell, status.*, panes.*, upload.*, lua.*) are read by sodiumd.
 
 [font]
 # Installed family name; Nerd Fonts often install abbreviated on Windows GDI
@@ -40,6 +40,15 @@ padding = 0
 
 [tabs]
 position = "top"    # "top" or "bottom"
+# Optional tmux-like styled tab formats; unset keeps the default `N:title` labels.
+# format = "#[fg=#31748f] #{index}#[fg=#6e6a86] #{title|head5}"
+# current_format = "#[fg=#31748f]#{index}:#{title}"
+
+[panes]
+# "single" or "double" box-drawing lines for tiled dividers and the floating border.
+border_lines = "single"
+# Optional foreground colour for border segments adjacent to the focused pane (default unset).
+# active_border_color = "#eb6f92"
 
 [upload]
 remote_dir = "/tmp/sodium-uploads"
@@ -58,15 +67,18 @@ leader = "ctrl+b"
 #  close-pane leader k, detach leader d, command-prompt leader :).
 # Directional pane focus actions focus-left/focus-right/focus-up/focus-down are
 # unbound by default: bind e.g. focus-left = "leader h" or "alt+left".
+# Direct chords accept ctrl/alt, function keys, or shift + navigation keys
+# (e.g. prev-tab = "shift+left", next-tab = "shift+right" like tmux S-Left/S-Right).
 [keys.bind]
 new-tab = "leader c"
 new-pane = "leader s"
 
-# Single status row. #{...} tokens: session, tab, tab_index, tab_title, user, host, cwd,
-# git_branch, git_status, git_dirty, widget:<name>.
+# Single status row. #{...} tokens: session, tab, tab_index, index, tab_title, title, user, host,
+# cwd, git_branch, git_status, git_dirty, widget:<name>; filters #{title|head5}, #{cwd|tail15}.
+# Inline colours use tmux-style #[fg=#rrggbb] or #[fg=default].
 [status]
 left = "#{session} #{user}@#{host}"
-right = "#{git_branch}#{git_dirty} #{git_status}"
+right = "#[fg=#eb6f92]#{user}#[fg=default] / #[fg=#f6c177]#{host} #{git_branch}#{git_dirty} #{git_status}"
 
 # Lua next to this file loads automatically: init.lua (sodium.set overrides) and
 # plugins/*.lua (sodium.command / sodium.widget). Keep init/plugins_dir unset to use

@@ -124,6 +124,8 @@ fn headless_lifecycle_auto_starts_and_stops_daemon() {
         "1\tinactive\t1\n2\tactive\t1\n"
     );
     assert_eq!(ok(&env, &["pane", "new", &session]), "3\n");
+    assert_eq!(ok(&env, &["pane", "resize", &session, "left", "3"]), "");
+    assert_eq!(ok(&env, &["pane", "swap", &session, "up"]), "");
     let panes = ok(&env, &["pane", "list", &session]);
     let lines: Vec<&str> = panes.lines().collect();
     assert_eq!(lines.len(), 3, "{panes}");
@@ -138,6 +140,44 @@ fn headless_lifecycle_auto_starts_and_stops_daemon() {
     assert_eq!(ok(&env, &["session", "kill", &session]), "");
     #[cfg(unix)]
     wait_until_removed(&env.socket_path(), Duration::from_secs(5));
+}
+
+#[test]
+fn help_lists_cli_commands_and_ignores_invalid_config() {
+    let env = test_env("help");
+    for path in [env.appdata_config(), env.xdg_config()] {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("config dir");
+        }
+        std::fs::write(&path, "unknown_key = true\n").expect("config file");
+    }
+    let help = sodium(&env, &["--help"]);
+    assert!(help.status.success(), "{help:?}");
+    assert!(help.stderr.is_empty(), "{help:?}");
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    for expected in [
+        "sodium session",
+        "sodium tab",
+        "sodium pane",
+        "pane new-floating",
+        "pane zoom",
+        "sodium command",
+        "--help",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in:\n{stdout}"
+        );
+    }
+    let pane = sodium(&env, &["pane", "--help"]);
+    assert!(pane.status.success(), "{pane:?}");
+    let pane_stdout = String::from_utf8_lossy(&pane.stdout);
+    assert!(pane_stdout.contains("new-floating"));
+    assert!(pane_stdout.contains("capture"));
+    assert!(pane_stdout.contains("--lines"));
+    let short = sodium(&env, &["-h"]);
+    assert!(short.status.success(), "{short:?}");
+    assert!(!short.stdout.is_empty());
 }
 
 #[test]

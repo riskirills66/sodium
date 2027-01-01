@@ -113,6 +113,15 @@ pub struct MappedPlacement {
     pub clip: Rect,
 }
 
+fn cell_in_rect(col: i32, row: i32, rect: Rect) -> bool {
+    let x = i64::from(col);
+    let y = i64::from(row);
+    x >= i64::from(rect.x)
+        && y >= i64::from(rect.y)
+        && x < i64::from(rect.x) + i64::from(rect.width)
+        && y < i64::from(rect.y) + i64::from(rect.height)
+}
+
 /// Map absolute-line placements from one pane into composed-grid coordinates.
 ///
 /// `scrollback_rows` is the pane's scrollback length; `scroll_offset` is how many lines
@@ -338,6 +347,17 @@ impl GraphicsStore {
             .extend(placements.into_iter().filter(|placement| {
                 placement.pane_id == pane_id && self.images.contains_key(&placement.image_id)
             }));
+    }
+
+    /// Drop placements from other panes whose origin cell lies inside `outer`
+    /// (a floating pane overlay); the overlay pane keeps its own placements.
+    pub fn occlude_placements(&mut self, outer: Rect, keep_pane: u32) {
+        if outer.is_empty() {
+            return;
+        }
+        self.placements.retain(|placement| {
+            placement.pane_id == keep_pane || !cell_in_rect(placement.col, placement.row, outer)
+        });
     }
 
     /// Collect images and placements from one pane's snapshot.
@@ -732,6 +752,38 @@ mod tests {
         assert!(removes.iter().any(|remove| remove.image_id == 3));
         assert_eq!(store.image_count(), 0);
         assert_eq!(store.image_bytes(), 0);
+    }
+
+    #[test]
+    fn graphics_occludes_placements_behind_a_floating_pane() {
+        let mut store = GraphicsStore::new();
+        store.insert_image(stored(1, 1, 4));
+        store.insert_image(stored(2, 2, 4));
+        let mut hidden = mapped(1, 1, 10);
+        hidden.row = 2;
+        hidden.col = 3;
+        let visible = mapped(1, 1, 11);
+        let floating = mapped(2, 2, 12);
+        let mut floating_inside = floating.clone();
+        floating_inside.row = 2;
+        floating_inside.col = 3;
+        store.replace_pane_placements(1, vec![hidden, visible]);
+        store.replace_pane_placements(2, vec![floating_inside.clone()]);
+        assert_eq!(store.placements().len(), 3);
+
+        store.occlude_placements(Rect::new(2, 1, 5, 4), 2);
+        assert_eq!(store.placements().len(), 2);
+        assert!(
+            store
+                .placements()
+                .iter()
+                .all(|placement| placement.placement_id != 10)
+        );
+        assert!(store.placements().iter().any(|p| p.placement_id == 11));
+        assert!(store.placements().contains(&floating_inside));
+
+        store.occlude_placements(Rect::new(0, 0, 0, 0), 2);
+        assert_eq!(store.placements().len(), 2);
     }
 
     #[test]

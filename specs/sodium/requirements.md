@@ -100,8 +100,9 @@ THE SYSTEM SHALL end the session.
 THE SYSTEM SHALL render the tab labels and any configured status line as character cells inside
 the terminal grid using the rendering client's terminal font, never as a separate UI widget. Tab
 labels use an explicit `rename-tab` title when set, otherwise the focused pane's terminal title
-from OSC 0/2, otherwise its shell name (ordinal alone when none exists); unfocused panes may be
-dimmed by `colors.unfocused_dim`.
+from OSC 0/2, otherwise its shell name (ordinal alone when none exists); configured styled tab
+formats and inline foreground directives are specified in `specs/tmux-status-line`.
+Unfocused panes may be dimmed by `colors.unfocused_dim`.
 
 ### R10 — No surrounding UI
 
@@ -274,12 +275,16 @@ unchanged.
 ### R40 — Native selection colour
 
 WHEN the user selects text by dragging in the native client
-THE SYSTEM SHALL highlight the selected cells using the configured selection colour.
+THE SYSTEM SHALL highlight the selected cells using the configured selection colour immediately as
+the drag begins or changes, without waiting for terminal output or other server frames; WHEN the
+user types a non-copy key or pastes into the native terminal THE SYSTEM SHALL dismiss the
+selection immediately.
 
 ### R41 — Single-stroke keybinding
 
 WHEN a client receives an input matching a keybinding configured as a single chord
-THE SYSTEM SHALL perform that binding's action.
+THE SYSTEM SHALL perform that binding's action. A single chord may use `ctrl`/`alt`, a function
+key, or `shift` with a navigation key (for example `shift+left`/`shift+right`), never plain text.
 
 ### R42 — Leader-style keybinding
 
@@ -595,7 +600,7 @@ leave all running settings unchanged.
 | local file upload or copy | local drops and file-list pastes insert shell-quoted paths (R88); only remote SSH targets upload (R21) |
 | multiple attached viewers on one session | not requested; one attached client keeps keymap and viewport state unambiguous, but headless control connections are allowed and do not count as attached |
 | session resurrection after a daemon/server restart or machine reboot | that restart or reboot ends the processes; no tabs, processes, layouts, scrollback or terminal contents are restored from disk (R47) |
-| manual split-direction, ratio-resize, zoom or floating-pane commands | panes auto-tile BSP-style from the single new-pane action; no layout command surface or clutter |
+| manual split-direction commands | panes auto-split BSP-style from the single new-pane action; tiled pane `resize-pane`/`swap-pane` are specified in `specs/pane-resize-swap`, and zoom/floating panes in `specs/pane-zoom-floating` |
 | starting a pane without its shell (`pane new -- command`) | panes run the resolved shell; commands are sent with `pane run` |
 | controlling arbitrary connected apps or a plugin automation API like Rex app control | sodium commands only its own sessions, panes and processes; local Lua plugins are user scripts under the config directory, not an app-automation platform or marketplace |
 | JSON or coloured CLI output | headless output stays plain line-oriented text/tab-separated fields for simple scripting; no serialization dependency |
@@ -616,7 +621,7 @@ leave all running settings unchanged.
 | Are local file drops uploaded? | no; local drops and file-list pastes insert quoted local paths (R88), while remote SSH targets upload (R21) | decided: local path, remote upload |
 | Is config parsing strict? | yes: unknown keys, bad types, out-of-range values and bad key bindings fail startup | decided: yes |
 | May a single-stroke binding be a bare printable key? | no; single-stroke bindings need ctrl or alt or be a function key, so typing is never stolen; bare keys are valid only as the second stroke of a leader binding | decided: no bare printable single-stroke keys |
-| Which keybinding actions exist? | `new-tab`, `new-pane`, `next-tab`, `prev-tab`, `select-tab-1`…`select-tab-9`, `close-tab`, `next-pane`, `focus-left`, `focus-right`, `focus-up`, `focus-down`, `close-pane`, `detach` | decided |
+| Which keybinding actions exist? | `new-tab`, `new-pane`, `next-tab`, `prev-tab`, `select-tab-1`…`select-tab-9`, `close-tab`, `next-pane`, `focus-left`, `focus-right`, `focus-up`, `focus-down`, `resize-{left,right,up,down}-{1,5}`, `swap-pane-up`, `swap-pane-down`, `close-pane`, `zoom-pane`, `new-floating-pane`, `detach` | decided |
 | Is the tab bar shown with only one tab? | yes, always one row so layout does not jump | decided: yes |
 | What happens on closing the last tab? | the session ends | decided |
 | Are upload paths shell-escaped per shell? | yes, by the resolved shell family | decided: yes |
@@ -626,7 +631,7 @@ leave all running settings unchanged.
 | Are pane and tab different things? | yes — a tab holds an auto-tiled layout of one or more panes; CLI targets panes by stable pane id and tabs by 1-based index | decided |
 | How does one new-pane action place the pane? | split the focused pane; new pane goes right if the focused pane is at least as wide as tall, otherwise below; equal split; new pane focused | decided |
 | Does the CLI use indices or stable ids for panes? | stable daemon-unique pane ids; tab position is separate display data | decided |
-| Can panes be split manually in other directions or resized by ratio? | no — automatic BSP-style placement only | decided |
+| Can panes be split manually in other directions, resized, or swapped? | no manual split direction — automatic BSP-style placement only; resize and swap are specified in `specs/pane-resize-swap`, zoom and the single centered floating pane in `specs/pane-zoom-floating` | decided |
 | Does selection copy text? | yes — native `ctrl+shift+c` copies the selected text; TUI copy stays with the host terminal | decided |
 | What happens to processes on pane/session close? | terminate the pane process and its process group where supported; detached descendants may survive | decided |
 | What is the daemon's lifetime? | exits when the last session closes; auto-start is singleton with stale-socket recovery | decided |

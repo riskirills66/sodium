@@ -75,19 +75,100 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   process.
 - **Trap** — using tab indexes or leaf positions as pane identity, or recycling ids after close.
 
+### Pane zoom and floating panes
+
+- **Decision** — each tab remembers one optional zoomed pane and one optional floating pane. Zoom
+  fills the tab's content area (the status/tab row stays) and resizes only that pane; focusing a
+  different pane, splitting, or closing the zoomed pane clears zoom, and unzooming resizes all
+  tiles back. A zoomed tab keeps its zoom while another tab is active. The floating pane lives
+  outside the BSP tree in a centered 3/4 overlay with a one-cell box border; the tab allows one
+  floating pane at a time, and closing the last tiled pane promotes the floating pane to a tiled
+  leaf instead of ending the tab (`crates/sodium-core/src/{layout,tabs,session,compositor}.rs`).
+- **Why** — zoom gives a focused log or editor the full grid without mutating the layout, and a
+  floating pane gives a secondary task a persistent shell above the tiles without changing their
+  geometry. Keeping both as tab flags leaves BSP math and tile collapse unchanged.
+- **Trap** — storing zoom globally so switching tabs loses each tab's view, resizing hidden
+  panes while zoomed (their PTYs must keep their tile size until unzoom), putting the floating
+  pane in the BSP tree (collapse and split math would treat it as a tile), allowing more than one
+  floating pane, or closing the tab when the last tiled pane closes while a floating pane remains.
+  Floating geometry is fixed centered 3/4 (`shortcut: single centered floating pane, upgrade if
+  arbitrary geometry is requested`); there is no move/resize state or multiple overlay layer.
+
+### Split orientation cell metrics
+
+- **Decision** — `new-pane` orients splits from the focused pane's actual rendered pixel size
+  (`sodium-proto`, `layout.rs`, `session.rs`). Clients report DPI-aware fractional `CellMetrics`
+  (thousandths of a pixel) and `ViewportMetrics` (the padded client grid area in physical pixels)
+  in `Hello` and every `Resize`; the native GUI enables DPI awareness and measures the selected
+  font with fractional `GetCharABCWidthsFloatW` advances, sending metrics before the first split.
+  Orientation uses pane cell counts against the rendered viewport share (including the sub-cell
+  remainder), not just whole-cell glyph boxes: a 75×37 right pane in a 150×38 grid inside a
+  1350×697 px viewport is 675×678.7 px and splits top/bottom, whereas whole-cell multiplication
+  gives 675×666 px and wrongly splits right. Integer-rounded 9×23 px cells on a 78×30 pane would
+  also wrongly split right (702 ≥ 690); fractional 8.6×23 px metrics give 670.8 < 690 and split
+  top/bottom. TUI clients report zero metrics and keep the 1:2 fallback because host terminals do
+  not expose reliable cell pixels.
+- **Why** — visual orientation must match the actual rendered pane rectangle, not cell counts,
+  rounded integer cell sizes, or only the glyph box while ignoring leftover viewport pixels;
+  close aspect ratios flip on less than a pixel per cell or a few pixels of remainder.
+- **Trap** — measuring cell metrics only on the first `Resize` (the initial handshake has zero
+  metrics and the first split can precede the resize), rounding fractional GDI advances before
+  multiplying by dozens of cells, ignoring the viewport pixel remainder when a pane nearly fills
+  a square region, or forgetting DPI awareness/device DPI when measuring and rendering the font.
+
 ### Pane layout (BSP)
 
 - **Decision** — each tab owns one binary space-partition tree: `Split { axis: LeftRight |
-  TopBottom, first, second }` with equal shares and one separator cell between children
-  (`sodium-core/src/layout.rs`, `tabs.rs`, `compositor.rs`). Creating a pane splits the focused
-  pane equally and puts the new pane in the second half: `LeftRight` (to the right) when the
-  focused pane's inner rect has `width >= height`, otherwise `TopBottom` (below). The new pane
-  becomes focused; no manual split-direction or ratio commands exist.
+  TopBottom, first, second, share }` with a per-split per-mille `share` (500 by default, equal)
+  and one separator cell between children (`sodium-core/src/layout.rs`, `tabs.rs`,
+  `compositor.rs`). Creating a pane splits the focused pane with share 500 and puts the new pane
+  in the second half: `LeftRight` (to the right) when the focused pane's inner rect has
+  `width >= height`, otherwise `TopBottom` (below). The new pane becomes focused; there is no
+  manual split-direction command.
 - **Why** — this is the user's BSPWM-style single-bind behavior: deterministic, balanced, with no
-  extra layout command surface.
-- **Trap** — adding split-direction/ratio options, largest-leaf placement or "smart" resizing.
-  Also treat separators as structural grid cells (`│`, `─`, junctions) that consume a cell and
-  reduce PTY inner sizes; drawing them as overlay decoration breaks layout and clipping math.
+  extra layout command surface, while `resize-pane` updates a share and `swap-pane` exchanges
+  leaf ids without rebuilding the tree.
+- **Trap** — adding split-direction options, largest-leaf placement or "smart" resizing. Also
+  treat separators as structural grid cells (`│`, `─`, junctions) that consume a cell and reduce
+  PTY inner sizes; drawing them as overlay decoration breaks layout and clipping math. Zoom and
+  floating panes are separate tab flags, not extra BSP layout modes.
+
+### Pane border style
+
+- **Decision** — `panes.border_lines` selects `"single"` (default) or `"double"` box-drawing
+  glyphs for tiled dividers and the floating border; `panes.active_border_color` optionally sets
+  the foreground colour of border cells within one cell of the focused tiled pane's rectangle
+  (junctions stay continuous) and the floating border while the floating pane is focused. Both
+  are daemon-owned compositor settings applied live by `reload-config`; `[panes]` is strictly
+  validated and omitted from serialization only when the optional colour is absent.
+- **Why** — maps tmux's `pane-border-lines double` and `pane-active-border-style fg=brightred`
+  directly to sodium config without new window chrome, protocol fields or layout changes.
+- **Trap** — colouring inactive borders, breaking junctions when only one side is active, styling
+  the floating border while a tiled pane is focused, or storing these in client-only `colors.*`
+  even though the daemon composes border cells.
+
+### Pane resize and swap
+
+- **Decision** — `resize-pane -L|-R|-U|-D [cells]` (tmux defaults: `leader ctrl+arrow` = 1 cell,
+  `leader alt+arrow` = 5 cells) moves the focused tiled pane's nearest matching border:
+  horizontal split for left/right, vertical for up/down, innermost matching ancestor first.
+  Geometry computes each split from `share` as `available * share / 1000`, clamped to recursive
+  subtree minima (`min_width`/`min_height`); resize converts the clamped desired length back to a
+  share with ceiling so the current cell result is exact. `swap-pane -U|-D` (`leader {`/`}`)
+  exchanges leaf pane ids with the previous/next leaf in depth-first order, wrapping; split axes
+  and shares stay in place, focus stays on the same pane id, and PTYs resize to the new rects.
+  Floating panes reject both with a clear error; resizing while zoomed updates the hidden ratio
+  and keeps zoom. A resize chord latches repeat mode so OS key repeat while holding the chord
+  keeps resizing without pressing the leader again; any different chord exits repeat mode and is
+  processed normally, and swap actions do not latch.
+- **Why** — matches tmux's default resize/swap bindings, preserves pane processes and ratios
+  across window resizes, and keeps the BSP tree as the single owner of geometry.
+- **Trap** — resetting siblings to equal shares after resize (breaks repeat resizes/window
+  resize), swapping whole subtrees instead of pane ids (loses ratios), clamping only direct
+  children (nested splits collapse to zero), forgetting to resize PTYs after resize/swap, or
+  letting a floating pane enter the BSP layout for resize/swap. Arrow direction moves the border
+  itself (`Left`/`Up` decrease first share, `Right`/`Down` increase it), so both the grow and
+  shrink arrows work regardless of which child contains the focused pane.
 
 ### Pane close and focus
 
@@ -274,6 +355,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   foreground/background, and a contiguous tab window that keeps the active tab visible. Status
   formats use tmux-like `#{token}` placeholders: `session`, `tab`, `tab_index`, `tab_title`,
   `user`, `host`, `cwd`, `git_branch`, `git_status`, `git_dirty`, and `widget:<name>`/`lua:<name>`.
+  Templates also support `#[fg=#rrggbb]`/`#[fg=default]` directives, `|headN`/`|tailN` filters,
+  and `#{index}`/`#{title}` aliases; optional `tabs.format` / `tabs.current_format` replace the
+  legacy `N:title` labels with styled per-tab segments (template-owned spacing, no implicit
+  separator) while preserving the active-tab overflow window.
   The daemon refreshes status tokens from the focused pane (live OS process cwd where exposed,
   else initial daemon cwd, with OSC 7/OSC 9;9 from the shell overriding) and git status at most
   twice per second; Lua widgets run in the same refresh. The row is still
@@ -282,8 +367,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   giving users tmux-like configured widgets (user, branch, dirty status) without adding chrome
   outside the grid.
 - **Trap** — hiding the row when there is only one tab (layout jumps), rendering it as a widget
-  outside the grid, letting the active tab scroll out of view when narrow, or blocking PTY pumping
-  by running git/Lua on every frame instead of the cached status refresh.
+  outside the grid, letting the active tab scroll out of view when narrow, blocking PTY pumping
+  by running git/Lua on every frame instead of the cached status refresh, executing shell commands
+  from `#(...)` format syntax, or allowing malformed style directives to silently become text.
 
 ### Tab-bar edge
 
@@ -306,17 +392,22 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Keymap safety grammar
 
-- **Decision** — direct chords must include `ctrl` or `alt`, or be a function key; direct chords
-  use ASCII letters/digits or named keys (no `super`, no punctuation chords). A leader binding's
-  second key is one plain key token; it may be a single printable punctuation character such as
-  `:` for `leader :` (`command-prompt`). Unmatched input passes through; a leader followed by an
-  unbound key discards that key and returns to normal; pressing the leader twice sends one literal
-  leader input.
+- **Decision** — direct chords must include `ctrl` or `alt`, be a function key, or be `shift` plus
+  a navigation key (`left`/`right`/`up`/`down`/home/end/page/insert/delete) for tmux-style
+  `S-Left`/`S-Right`; direct chords use ASCII letters/digits or named keys (no `super`, no
+  punctuation chords). A leader binding's
+  second token is either one plain key (including a single printable punctuation character such
+  as `:` for `leader :` or `{`/`}` for swap-pane) or a full modified chord such as
+  `leader ctrl+left` / `leader alt+down` for resize-pane. Unmatched input passes through; a leader
+  followed by an unbound chord discards it and returns to normal; pressing the leader twice sends
+  one literal leader input.
 - **Why** — never steal plain typing, keep the parser small enough for TUI byte-stream parity,
-  avoid surprising forwarding of unknown leader sequences, and allow tmux's `prefix :` prompt
-  without opening direct punctuation chords.
+  avoid surprising forwarding of unknown leader sequences, allow tmux's `prefix :` prompt, and
+  carry tmux's modified-arrow resize bindings after the leader.
 - **Trap** — allowing bare-letter direct bindings, `super` or direct punctuation chords, or
-  forwarding the second key of an unknown leader sequence to the terminal.
+  forwarding the second chord of an unknown leader sequence to the terminal. Resize repeat is a
+  same-chord latch cleared by any different chord, GUI literal input, or TUI raw bytes; non-resize
+  actions never enter repeat.
 
 ### Keymap conflicts
 
@@ -408,13 +499,18 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Decision** — the daemon stores decoded RGBA images and placement maps (bounded store, oldest
   eviction), sends `GraphicsImage`/`GraphicsPlace`/`GraphicsRemove`, and both clients use that
   single source: TUI forwards Kitty `a=t`/`a=p`, native Windows composites RGBA images with GDI.
+  When a floating pane is visible, tiled placements whose origin cell lies inside its outer
+  rectangle are omitted from the composed placements; floating-pane placements clip to the inner
+  rectangle and zoomed-pane placements to the full content area.
   Kitty unicode-placeholder virtual placements are expanded by libghostty into per-row
   placements; the wire carries pixel size, source crop and layer so both clients draw the same
   rows without collapsing placements that share an image/placement id.
 - **Why** — libghostty in the daemon is the one tracking source, so both clients stay aligned
   with the composed grid and scrollback, including clipping per pane.
 - **Trap** — forwarding raw PTY escape bytes to clients or letting each client parse graphics
-  itself; that duplicates state and desyncs scrollback, pane clipping and removals.
+  itself; that duplicates state and desyncs scrollback, pane clipping and removals. Also letting
+  a tiled placement whose origin is behind a floating pane paint over the overlay; the daemon
+  filters those origins before sending placements.
 
 ### TUI Kitty detection
 
@@ -472,12 +568,15 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 - **Decision** — in the native client, dragging selects visible terminal cells within one pane
   (not tab bar or dividers), highlights them with `colors.selection`, and `ctrl+shift+c` or
-  `ctrl+insert` copies the selected text to the system clipboard. TUI selection/copy stays with
-  the host terminal.
+  `ctrl+insert` copies the selected text to the system clipboard; typing a non-copy key or
+  pasting dismisses the selection so stale blocks never stay painted over new terminal input.
+  TUI selection/copy stays with the host terminal.
 - **Why** — completes the selection feature instead of leaving a highlight-only half-behavior;
   host terminals already implement their own selection.
 - **Trap** — leaving selection without copy, adding custom selection menus, letting a drag span
-  panes/tab bar/dividers, or building a selection UI in TUI.
+  panes/tab bar/dividers, building a selection UI in TUI, changing selection state without
+  posting a window repaint so the highlight stays frozen until terminal output triggers a frame,
+  or leaving a selection highlighted after typing replaces the terminal contents.
 
 ### Mouse reporting to PTY applications
 
@@ -557,8 +656,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   implements tmux-like commands: `rename-session`, `rename-tab`/`rename-window` (optional
   1-based index, title up to 64 chars), `new-tab`/`new-window`, `new-pane`/`split-window`,
   `close-tab`, `close-pane`, `select-tab`, `next-tab`, `prev-tab`, `next-pane`, `focus-left`,
-  `focus-right`, `focus-up`, `focus-down`, `select-pane`,
-  `detach`/`detach-client`, plus registered Lua plugin commands. Responses are
+  `focus-right`, `focus-up`, `focus-down`, `select-pane`, `zoom-pane`, `new-floating-pane`,
+  `resize-pane -L|-R|-U|-D [cells]`, `swap-pane -U|-D`, `detach`/`detach-client`, plus registered
+  Lua plugin commands. Responses are
   `CommandResult { ok, message, detach }`; errors show as a temporary status-row notice without
   closing the attached connection. `SessionRenamed` tells the GUI client to update its connection
   spec and local switch endpoint. The same dispatcher backs `sodium command <session> <line>`,

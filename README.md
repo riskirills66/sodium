@@ -22,8 +22,8 @@
 
 | | |
 |---|---|
-| **Flat, capable surface** | One cell-rendered status/tab row. No sidebars, dashboards, custom window chrome or session-resurrection daemons. Automatic tab titles follow the program's OSC title (`pwsh`, `zsh`, file names) and fall back to the shell name. |
-| **BSP panes** | One `new-pane` action splits the focused pane along its longer visual side and focuses the new pane. Stable pane ids, one-cell dividers, spatial `focus-left/right/up/down` navigation, cyclic `next-pane`. |
+| **Flat, capable surface** | One cell-rendered status/tab row with optional tmux-style styled tab/status formats (`#[fg=…]`, tokens/filters). No sidebars, dashboards, custom window chrome or session-resurrection daemons. Automatic tab titles follow the program's OSC title (`pwsh`, `zsh`, file names) and fall back to the shell name. |
+| **BSP panes** | One `new-pane` action splits the focused pane along its longer visual side and focuses the new pane. Stable pane ids, one-cell dividers (optional double lines and active-pane border colour via `[panes]`), spatial `focus-left/right/up/down` navigation, cyclic `next-pane`, tiled `resize-pane` (`leader ctrl+arrow` 1 cell, `leader alt+arrow` 5) and `swap-pane` (`leader {`/`}`), full-content `zoom-pane` (`leader z`), and one centered `new-floating-pane` overlay (`leader f`) per tab. |
 | **Two real clients** | A native Win32/GDI window on Windows (standard title bar, drag selection/copy, clipboard image/file upload, per-DPI icon, optional padding) and a fullscreen TUI that runs in any terminal, including over SSH. |
 | **libghostty-vt engine** | The pinned Ghostty VT core (`v1.4.0`) built from the vendored source with Zig `0.17.0` and checked-in bindings. No runtime loader, no fallback emulator. |
 | **Kitty graphics** | RGBA and PNG images, chunked transfers, virtual Unicode placeholders, placements clipped per pane, scroll-aware; composited natively by GDI or forwarded through the TUI. |
@@ -98,11 +98,15 @@ Press the leader, then the second key. Override any action under `[keys.bind]`.
 | Next tab | `leader n` | Previous tab | `leader p` |
 | Select tab 1–9 | `leader 1` … `leader 9` | Close tab | `leader x` |
 | Next pane | `leader o` | Close pane | `leader k` |
-| Focus left / right / up / down | `focus-left/right/up/down` (unbound) | Detach | `leader d` |
-| Command prompt | `leader :` | | |
+| Zoom pane | `leader z` | New floating pane | `leader f` |
+| Resize pane 1 cell | `leader ctrl+arrow` (hold to repeat) | Resize pane 5 cells | `leader alt+arrow` (hold to repeat) |
+| Swap pane up / down | `leader {` / `}` | Detach | `leader d` |
+| Focus left / right / up / down | `focus-left/right/up/down` (unbound) | Command prompt | `leader :` |
 
-Direct chords use `ctrl`/`alt`/`shift` plus letters, digits or named keys; a leader second key may
-be a single printable punctuation character (e.g. `leader :`, `leader %`, `leader &`). See
+Direct chords use `ctrl`/`alt`/`shift` plus letters, digits or named keys; `shift` alone is valid
+with navigation keys (`shift+left`/`shift+right` can switch tabs like tmux `S-Left`/`S-Right`). A
+leader second key may be a single printable punctuation character (e.g. `leader :`, `leader %`,
+`leader &`) or a modified chord (e.g. `leader ctrl+left`, `leader alt+down`). See
 [Keybindings](docs/operations.md#keybindings) for the full grammar and action list.
 
 Native window extras: `ctrl+shift+c` / `ctrl+insert` copy, `ctrl+v` / `ctrl+shift+v` /
@@ -187,11 +191,16 @@ Full schema, token reference and Lua API: [Configuration](docs/operations.md#con
 Sessions, tabs, panes and commands without a window, TUI or TTY:
 
 ```sh
+sodium --help
 sodium session list
 sodium session new work
 sodium tab new work
 sodium pane run work -- 'git status'
 sodium pane capture work --lines 20
+sodium pane zoom work
+sodium pane resize work left 5
+sodium pane swap work up
+sodium pane new-floating work
 sodium command work 'rename-tab build logs'
 sodium command work reload-config
 sodium session kill work

@@ -14,8 +14,8 @@ use sodium_core::keymap::{KeyChord, KeyMapper, Keymap, MapperState};
 use sodium_core::server::{read_client_message, write_client_message};
 use sodium_core::transport::{ClientStream, Listener};
 use sodium_proto::{
-    Cell, Color, Command, KeyCode, Message, Mods, MouseAction, MouseButton, MouseTracking, Resize,
-    UploadResult, attrs, error_code, tabs_position,
+    Cell, CellMetrics, Color, Command, KeyCode, Message, Mods, MouseAction, MouseButton,
+    MouseTracking, Resize, UploadResult, ViewportMetrics, attrs, error_code, tabs_position,
 };
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
@@ -51,6 +51,14 @@ const ICON_256: &[u8] = include_bytes!("../../assets/sodium-256.png");
 struct Point {
     x: i32,
     y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AbcFloat {
+    a: f32,
+    b: f32,
+    c: f32,
 }
 
 #[repr(C)]
@@ -210,6 +218,7 @@ const WINDOWS_MONOSPACE_FAMILIES: [&str; 4] =
 const ZOOM_STEP: f64 = 1.0;
 const MIN_FONT_SIZE: f64 = 4.0;
 const MAX_FONT_SIZE: f64 = 72.0;
+const LOGPIXELSY: i32 = 90;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -254,6 +263,8 @@ unsafe extern "system" {
     fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
+    fn GetDC(hwnd: Hwnd) -> Hdc;
+    fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
     fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut c_void;
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn GetConsoleWindow() -> Hwnd;
@@ -280,6 +291,7 @@ unsafe extern "system" {
         height: i32,
         flags: u32,
     ) -> *mut c_void;
+    fn SetProcessDPIAware() -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -309,6 +321,8 @@ unsafe extern "system" {
     ) -> Hfont;
     fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
     fn DeleteDC(hdc: Hdc) -> i32;
+    fn GetDeviceCaps(hdc: Hdc, index: i32) -> i32;
+    fn GetCharABCWidthsFloatW(hdc: Hdc, first: u32, last: u32, abc: *mut AbcFloat) -> i32;
     fn CreateDIBSection(
         hdc: Hdc,
         info: *const BitmapInfo,
@@ -540,6 +554,8 @@ struct WindowState {
     pending_high_surrogate: Option<u16>,
     cell_w: i32,
     cell_h: i32,
+    cell_metrics: CellMetrics,
+    font_px: u16,
     fonts: BTreeMap<String, Hfont>,
     glyph_fonts: Vec<Hfont>,
     glyph_cache: HashMap<GlyphKey, GlyphBitmap>,
@@ -566,7 +582,8 @@ impl WindowState {
         updates_rx: Receiver<ModelUpdate>,
     ) -> Self {
         let theme = Theme::from_config(&config);
-        let (cw, ch) = measure_cell_px(&theme).unwrap_or_else(|| theme.cell_size_px());
+        let measured = measure_font(&theme).unwrap_or_else(|| fallback_font(&theme));
+        let (cw, ch) = measured.cell.pixels();
         let remote_ssh = spec.ssh.is_some();
         Self {
             grid: Grid::default(),
@@ -592,6 +609,8 @@ impl WindowState {
             pending_high_surrogate: None,
             cell_w: i32::from(cw).max(1),
             cell_h: i32::from(ch).max(1),
+            cell_metrics: measured.cell,
+            font_px: measured.font_px,
             fonts: BTreeMap::new(),
             glyph_fonts: vec![std::ptr::null_mut(); 65_536],
             glyph_cache: HashMap::new(),
@@ -878,20 +897,22 @@ impl WindowState {
         if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
             return;
         }
-        let (cols, rows) = grid_size_for_client(
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            self.padding(),
-            self.cell_w,
-            self.cell_h,
-        );
-        let cw = self.cell_w.clamp(1, i32::from(u16::MAX)) as u16;
-        let ch = self.cell_h.clamp(1, i32::from(u16::MAX)) as u16;
+        let padding = self.padding();
+        let client_w = (rect.right - rect.left).max(0);
+        let client_h = (rect.bottom - rect.top).max(0);
+        let inset = padding.max(0).saturating_mul(2);
+        let usable_w = client_w.saturating_sub(inset).max(1);
+        let usable_h = client_h.saturating_sub(inset).max(1);
+        let (cols, rows) =
+            grid_size_for_client(client_w, client_h, padding, self.cell_w, self.cell_h);
         self.send(Message::Resize(Resize {
             cols,
             rows,
-            cell_w_px: cw,
-            cell_h_px: ch,
+            cell_metrics: self.cell_metrics,
+            viewport: ViewportMetrics {
+                width_px: usable_w as u32,
+                height_px: usable_h as u32,
+            },
         }));
     }
 
@@ -979,10 +1000,12 @@ impl WindowState {
         self.mapper = KeyMapper::new();
         self.theme = theme;
         if font_changed {
-            let (cw, ch) =
-                measure_cell_px(&self.theme).unwrap_or_else(|| self.theme.cell_size_px());
+            let measured = measure_font(&self.theme).unwrap_or_else(|| fallback_font(&self.theme));
+            let (cw, ch) = measured.cell.pixels();
             self.cell_w = i32::from(cw).max(1);
             self.cell_h = i32::from(ch).max(1);
+            self.cell_metrics = measured.cell;
+            self.font_px = measured.font_px;
             self.clear_fonts();
         }
         let new_chrome = (config.chrome.enabled, self.theme.opacity);
@@ -1142,14 +1165,63 @@ fn face_matches(hdc: Hdc, family: &str) -> bool {
     String::from_utf16_lossy(&actual[..end]).eq_ignore_ascii_case(family)
 }
 
-fn measure_cell_px(theme: &Theme) -> Option<(u16, u16)> {
+#[derive(Clone, Copy)]
+struct MeasuredFont {
+    cell: CellMetrics,
+    font_px: u16,
+}
+
+fn fallback_font(theme: &Theme) -> MeasuredFont {
+    let (width, height) = theme.cell_size_px();
+    MeasuredFont {
+        cell: CellMetrics::from_px(width, height),
+        font_px: theme.font_px(),
+    }
+}
+
+fn font_px_for_dpi(theme: &Theme, dpi: i32) -> u16 {
+    let dpi = if dpi > 0 { f64::from(dpi) } else { 96.0 };
+    ((theme.font.size * dpi / 72.0).round() as i64).clamp(1, 4096) as u16
+}
+
+/// Make GDI report and render at the display's real DPI instead of being DPI-virtualized.
+pub(crate) fn init_dpi_awareness() {
+    // SAFETY: SetProcessDPIAware has no arguments and is safe to call more than once.
+    unsafe {
+        SetProcessDPIAware();
+    }
+}
+
+/// Accurate fractional cell metrics for the initial handshake, before any window exists.
+pub(crate) fn startup_cell_metrics(config: &Config) -> CellMetrics {
+    let theme = Theme::from_config(config);
+    measure_font(&theme)
+        .map(|measured| measured.cell)
+        .unwrap_or_else(|| fallback_font(&theme).cell)
+}
+
+fn measure_font(theme: &Theme) -> Option<MeasuredFont> {
     let families = effective_font_families(theme);
-    let font_height = -i32::from(theme.font_px());
     // SAFETY: CreateCompatibleDC returns a memory DC or null.
     let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
     if dc.is_null() {
         return None;
     }
+    // SAFETY: the screen DC is owned by this function and released below.
+    let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
+    let dpi = if screen_dc.is_null() {
+        96
+    } else {
+        // SAFETY: screen_dc is a valid DC; LOGPIXELSY is a documented GDI index.
+        let dpi = unsafe { GetDeviceCaps(screen_dc, LOGPIXELSY) };
+        // SAFETY: screen_dc was returned by GetDC above.
+        unsafe {
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+        }
+        dpi
+    };
+    let font_px = font_px_for_dpi(theme, dpi);
+    let font_height = -i32::from(font_px);
     let mut measured = None;
     for family in &families {
         let font = create_named_font(family, font_height);
@@ -1166,10 +1238,32 @@ fn measure_cell_px(theme: &Theme) -> Option<(u16, u16)> {
                     && size.cx > 0
                     && size.cy > 0
                 {
-                    measured = Some((
-                        size.cx.clamp(1, i32::from(u16::MAX)) as u16,
-                        size.cy.clamp(1, i32::from(u16::MAX)) as u16,
-                    ));
+                    let mut abc = AbcFloat::default();
+                    let advance = if GetCharABCWidthsFloatW(
+                        dc,
+                        u32::from(sample),
+                        u32::from(sample),
+                        &mut abc,
+                    ) != 0
+                    {
+                        let total = abc.a + abc.b + abc.c;
+                        if total.is_finite() && total > 0.0 {
+                            total
+                        } else {
+                            size.cx as f32
+                        }
+                    } else {
+                        size.cx as f32
+                    };
+                    let width_milli = (f64::from(advance) * 1000.0)
+                        .round()
+                        .clamp(1.0, f64::from(u32::MAX))
+                        as u32;
+                    let height_milli = size.cy.clamp(1, i32::from(u16::MAX)) as u32 * 1000;
+                    measured = Some(MeasuredFont {
+                        cell: CellMetrics::from_milli_px(width_milli, height_milli),
+                        font_px,
+                    });
                 }
             }
             SelectObject(dc, previous);
@@ -1201,9 +1295,12 @@ fn zoom_font(hwnd: Hwnd, delta: f64) {
             return false;
         }
         state.theme.font.size = next;
-        let (cw, ch) = measure_cell_px(&state.theme).unwrap_or_else(|| state.theme.cell_size_px());
+        let measured = measure_font(&state.theme).unwrap_or_else(|| fallback_font(&state.theme));
+        let (cw, ch) = measured.cell.pixels();
         state.cell_w = i32::from(cw).max(1);
         state.cell_h = i32::from(ch).max(1);
+        state.cell_metrics = measured.cell;
+        state.font_px = measured.font_px;
         state.clear_fonts();
         true
     });
@@ -1910,36 +2007,43 @@ unsafe extern "system" fn window_proc(
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse_xy(lparam);
                 begin_mouse_button(hwnd, MouseButton::Left, x, y);
+                wake_window();
                 0
             }
             WM_RBUTTONDOWN => {
                 let (x, y) = mouse_xy(lparam);
                 begin_mouse_button(hwnd, MouseButton::Right, x, y);
+                wake_window();
                 0
             }
             WM_MBUTTONDOWN => {
                 let (x, y) = mouse_xy(lparam);
                 begin_mouse_button(hwnd, MouseButton::Middle, x, y);
+                wake_window();
                 0
             }
             WM_MOUSEMOVE => {
                 let (x, y) = mouse_xy(lparam);
                 move_mouse(x, y);
+                wake_window();
                 0
             }
             WM_LBUTTONUP => {
                 let (x, y) = mouse_xy(lparam);
                 end_mouse_button(MouseButton::Left, x, y);
+                wake_window();
                 0
             }
             WM_RBUTTONUP => {
                 let (x, y) = mouse_xy(lparam);
                 end_mouse_button(MouseButton::Right, x, y);
+                wake_window();
                 0
             }
             WM_MBUTTONUP => {
                 let (x, y) = mouse_xy(lparam);
                 end_mouse_button(MouseButton::Middle, x, y);
+                wake_window();
                 0
             }
             WM_MOUSEWHEEL => {
@@ -1992,6 +2096,7 @@ unsafe extern "system" fn window_proc(
                                     state.dirty = true;
                                 }
                             } else if character >= ' ' {
+                                clear_selection_in(state);
                                 let mut bytes = [0u8; 4];
                                 let encoded = character.encode_utf8(&mut bytes);
                                 state.send(upload::typed_text_message(encoded));
@@ -2389,26 +2494,34 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
         mods = mods.union(Mods::SHIFT);
     }
     if ctrl && !alt && vk == VK_C && shift {
+        clear_repeat_state();
         copy_selection_to_clipboard(hwnd);
         return true;
     }
     if ctrl && !alt && vk == VK_INSERT {
+        clear_repeat_state();
         copy_selection_to_clipboard(hwnd);
         return true;
     }
     if ctrl && !alt && vk == VK_V {
+        clear_repeat_state();
+        clear_selection();
         paste_clipboard(hwnd);
         return true;
     }
     if !ctrl && !alt && shift && vk == VK_INSERT {
+        clear_repeat_state();
+        clear_selection();
         paste_clipboard(hwnd);
         return true;
     }
     if ctrl && !alt && (vk == VK_OEM_PLUS || vk == VK_ADD) {
+        clear_repeat_state();
         zoom_font(hwnd, ZOOM_STEP);
         return true;
     }
     if ctrl && !alt && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+        clear_repeat_state();
         zoom_font(hwnd, -ZOOM_STEP);
         return true;
     }
@@ -2418,6 +2531,8 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     if strip_shift {
         mods = Mods(mods.bits() & !Mods::SHIFT.bits());
     }
+    // Any non-copy key dismisses a native selection before it reaches the terminal or keymap.
+    clear_selection();
     let printable = matches!(key, KeyCode::Char(_) | KeyCode::Space);
     let leader_pending = WINDOW_STATE.with(|cell| {
         cell.borrow()
@@ -2426,6 +2541,8 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     });
     if plain_key_bypasses_keymap(printable, ctrl, alt, leader_pending) {
         // Plain typing is delivered through WM_CHAR as literal input.
+        clear_repeat_state();
+        wake_window();
         return false;
     }
     if printable && ctrl && alt && !leader_pending {
@@ -2461,6 +2578,7 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
                     copy_selection_to_clipboard(hwnd);
                 }
                 KeyAction::Prompt => {
+                    clear_selection_in(state);
                     state.prompt = Some(String::new());
                     state.notice = None;
                     state.dirty = true;
@@ -2475,6 +2593,30 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
         }
     }
     true
+}
+
+fn clear_repeat_state() {
+    WINDOW_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.mapper.reset_repeat();
+        }
+    });
+}
+
+fn clear_selection_in(state: &mut WindowState) {
+    let had_selection = state.selection.take().is_some();
+    let was_dragging = std::mem::replace(&mut state.dragging, false);
+    if had_selection || was_dragging {
+        state.dirty = true;
+    }
+}
+
+fn clear_selection() {
+    WINDOW_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            clear_selection_in(state);
+        }
+    });
 }
 
 fn copy_selection_to_clipboard(hwnd: Hwnd) {
@@ -2665,6 +2807,7 @@ fn paint_window(hwnd: Hwnd) {
 
 fn glyph_font(
     theme: &Theme,
+    font_px: u16,
     fonts: &mut BTreeMap<String, Hfont>,
     glyph_fonts: &mut [Hfont],
     hdc: Hdc,
@@ -2676,7 +2819,7 @@ fn glyph_font(
         return cached;
     }
     let families = effective_font_families(theme);
-    let font_height = -i32::from(theme.font_px());
+    let font_height = -i32::from(font_px);
     let mut resolved: Hfont = std::ptr::null_mut();
     for family in &families {
         let font = *fonts
@@ -2832,6 +2975,7 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
         let WindowState {
             grid,
             theme,
+            font_px,
             fonts,
             glyph_fonts,
             glyph_cache,
@@ -2910,7 +3054,7 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
                     let ch = first_char.expect("checked above");
                     let mut encoded = [0u16; 2];
                     let units = ch.encode_utf16(&mut encoded);
-                    let font = glyph_font(theme, fonts, glyph_fonts, hdc, units[0]);
+                    let font = glyph_font(theme, *font_px, fonts, glyph_fonts, hdc, units[0]);
                     if !font.is_null() {
                         let fg_ref = rgb_ref(fg);
                         let bg_ref = rgb_ref(bg_color);
@@ -2953,7 +3097,7 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
                     }
                 }
                 let first = cell.text.encode_utf16().next().unwrap_or(b' ' as u16);
-                let font = glyph_font(theme, fonts, glyph_fonts, hdc, first);
+                let font = glyph_font(theme, *font_px, fonts, glyph_fonts, hdc, first);
                 let color = rgb_ref(fg);
                 // SAFETY: hdc and the RGB color are valid for the paint cycle.
                 unsafe {
@@ -3236,11 +3380,23 @@ mod tests {
     }
 
     #[test]
+    fn startup_metrics_are_usable_before_the_window_exists() {
+        let metrics = startup_cell_metrics(&Config::default());
+        assert!(metrics.width_milli_px > 0);
+        assert!(metrics.height_milli_px > 0);
+        assert!(metrics.pixels().0 > 0);
+        assert!(metrics.pixels().1 > 0);
+    }
+
+    #[test]
     fn measured_cell_height_fits_the_default_font() {
         let theme = Theme::from_config(&Config::default());
-        let (width, height) = measure_cell_px(&theme).expect("GDI font measurement");
+        let measured = measure_font(&theme).expect("GDI font measurement");
+        let (width, height) = measured.cell.pixels();
         assert!(width > 0);
-        assert!(height >= theme.font_px());
+        assert!(height >= measured.font_px);
+        assert!(measured.cell.width_milli_px > 0);
+        assert!(measured.cell.height_milli_px > 0);
     }
 
     #[test]
@@ -3278,7 +3434,8 @@ mod tests {
     #[test]
     fn glyph_bitmap_renders_foreground_and_background() {
         let theme = Theme::from_config(&Config::default());
-        let (cell_w, cell_h) = measure_cell_px(&theme).expect("GDI font measurement");
+        let measured = measure_font(&theme).expect("GDI font measurement");
+        let (cell_w, cell_h) = measured.cell.pixels();
         // SAFETY: a memory DC and a font handle are created and released in this test.
         let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
         assert!(!dc.is_null());
@@ -3286,7 +3443,7 @@ mod tests {
             .into_iter()
             .next()
             .expect("font families are never empty");
-        let font = create_named_font(&family, -i32::from(theme.font_px()));
+        let font = create_named_font(&family, -i32::from(measured.font_px));
         assert!(!font.is_null());
         let glyph = render_glyph_bitmap(
             dc,

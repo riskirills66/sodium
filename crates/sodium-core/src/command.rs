@@ -1,5 +1,7 @@
 //! Tmux-like command prompt / headless command dispatch.
 
+use sodium_proto::{PaneResizeDirection, PaneSwapDirection};
+
 use crate::session::{CloseOutcome, FocusDirection, SessionError, SessionManager};
 
 /// Result of one command line executed against the focused session/tab.
@@ -141,6 +143,63 @@ pub fn dispatch(
             let pane = manager.new_pane(session).map_err(map_error)?;
             Ok(CommandReply::message(format!("created pane {pane}")))
         }
+        "new-floating-pane" => {
+            if !args.is_empty() {
+                return Err(format!("usage: {name}"));
+            }
+            let pane = manager.new_floating_pane(session).map_err(map_error)?;
+            Ok(CommandReply::message(format!(
+                "created floating pane {pane}"
+            )))
+        }
+        "zoom-pane" => {
+            if !args.is_empty() {
+                return Err(format!("usage: {name}"));
+            }
+            toggle_zoom_reply(manager, session)
+        }
+        "resize-pane" => {
+            if args.len() == 1 && args[0] == "-Z" {
+                return toggle_zoom_reply(manager, session);
+            }
+            let (direction, cells) = parse_resize_pane_args(&args)?;
+            let pane = manager
+                .session(session)
+                .ok_or_else(|| SessionError::NotFound(session.to_string()))
+                .map_err(map_error)?
+                .active_pane_id();
+            let changed = manager
+                .resize_pane(session, None, direction, cells)
+                .map_err(map_error)?;
+            Ok(CommandReply::message(if changed {
+                format!("resized pane {pane}")
+            } else {
+                "no border to resize".to_string()
+            }))
+        }
+        "swap-pane" => {
+            if args.len() != 1 {
+                return Err("usage: swap-pane -U|-D".to_string());
+            }
+            let direction = match args[0].as_str() {
+                "-U" => PaneSwapDirection::Up,
+                "-D" => PaneSwapDirection::Down,
+                _ => return Err("usage: swap-pane -U|-D".to_string()),
+            };
+            let pane = manager
+                .session(session)
+                .ok_or_else(|| SessionError::NotFound(session.to_string()))
+                .map_err(map_error)?
+                .active_pane_id();
+            let changed = manager
+                .swap_pane(session, None, direction)
+                .map_err(map_error)?;
+            Ok(CommandReply::message(if changed {
+                format!("swapped pane {pane}")
+            } else {
+                "no other pane to swap".to_string()
+            }))
+        }
         "close-tab" | "kill-tab" => {
             if !args.is_empty() {
                 return Err(format!("usage: {name}"));
@@ -218,7 +277,8 @@ pub fn dispatch(
                 .session_mut(session)
                 .ok_or_else(|| SessionError::NotFound(session.to_string()))
                 .map_err(map_error)?
-                .next_pane();
+                .next_pane()
+                .map_err(map_error)?;
             Ok(CommandReply::message(format!("focused pane {pane}")))
         }
         "select-pane" => {
@@ -290,6 +350,46 @@ pub fn dispatch(
     }
 }
 
+fn toggle_zoom_reply(manager: &mut SessionManager, session: &str) -> Result<CommandReply, String> {
+    let pane = manager
+        .session(session)
+        .ok_or_else(|| SessionError::NotFound(session.to_string()))
+        .map_err(map_error)?
+        .active_pane_id();
+    let zoomed = manager.toggle_zoom(session, None).map_err(map_error)?;
+    Ok(CommandReply::message(if zoomed {
+        format!("zoomed pane {pane}")
+    } else {
+        format!("unzoomed pane {pane}")
+    }))
+}
+
+fn parse_resize_pane_args(args: &[String]) -> Result<(PaneResizeDirection, u16), String> {
+    const USAGE: &str = "usage: resize-pane -L|-R|-U|-D [cells]";
+    let Some(flag) = args.first() else {
+        return Err(USAGE.to_string());
+    };
+    let direction = match flag.as_str() {
+        "-L" => PaneResizeDirection::Left,
+        "-R" => PaneResizeDirection::Right,
+        "-U" => PaneResizeDirection::Up,
+        "-D" => PaneResizeDirection::Down,
+        _ => return Err(USAGE.to_string()),
+    };
+    if args.len() > 2 {
+        return Err(USAGE.to_string());
+    }
+    let cells = match args.get(1) {
+        Some(value) => value
+            .parse::<u16>()
+            .ok()
+            .filter(|cells| (1..=1000).contains(cells))
+            .ok_or_else(|| "resize cells must be between 1 and 1000".to_string())?,
+        None => 1,
+    };
+    Ok((direction, cells))
+}
+
 fn parse_tab_title_args(input: &str) -> Result<(Option<u16>, String), String> {
     if let Some((first, rest)) = split_command(input)
         && let Ok(index) = first.parse::<u16>()
@@ -352,6 +452,100 @@ mod tests {
         assert_eq!(reply.message, "no pane in that direction");
         assert!(dispatch(&mut manager, "dirs", "focus-left now").is_err());
         manager.close_session("dirs").expect("close");
+    }
+
+    #[tokio::test]
+    async fn resize_and_swap_commands_update_layout() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 60, 20).expect("attach");
+        let first = manager.session("work").unwrap().active_pane_id();
+        let second = manager.new_pane("work").expect("split");
+        {
+            let session = manager.session_mut("work").unwrap();
+            assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (29, 19));
+            assert_eq!(
+                session.pane(second).unwrap().pty().size().unwrap(),
+                (30, 19)
+            );
+        }
+        let reply = dispatch(&mut manager, "work", "resize-pane -L 5").expect("resize");
+        assert_eq!(reply.message, format!("resized pane {second}"));
+        {
+            let session = manager.session_mut("work").unwrap();
+            assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (24, 19));
+            assert_eq!(
+                session.pane(second).unwrap().pty().size().unwrap(),
+                (35, 19)
+            );
+        }
+        let reply = dispatch(&mut manager, "work", "resize-pane -R 5").expect("shrink");
+        assert_eq!(reply.message, format!("resized pane {second}"));
+        {
+            let session = manager.session_mut("work").unwrap();
+            assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (29, 19));
+            assert_eq!(
+                session.pane(second).unwrap().pty().size().unwrap(),
+                (30, 19)
+            );
+        }
+        let reply = dispatch(&mut manager, "work", "resize-pane -L 5").expect("grow");
+        assert_eq!(reply.message, format!("resized pane {second}"));
+        {
+            let session = manager.session_mut("work").unwrap();
+            assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (24, 19));
+            assert_eq!(
+                session.pane(second).unwrap().pty().size().unwrap(),
+                (35, 19)
+            );
+        }
+        let reply = dispatch(&mut manager, "work", "swap-pane -U").expect("swap");
+        assert_eq!(reply.message, format!("swapped pane {second}"));
+        let session = manager.session_mut("work").unwrap();
+        assert_eq!(
+            session.tab(0).unwrap().layout().leaves(),
+            vec![second, first]
+        );
+        assert_eq!(
+            session.pane(second).unwrap().pty().size().unwrap(),
+            (24, 19)
+        );
+        assert_eq!(session.pane(first).unwrap().pty().size().unwrap(), (35, 19));
+        let reply = dispatch(&mut manager, "work", "swap-pane -D").expect("swap back");
+        assert_eq!(reply.message, format!("swapped pane {second}"));
+        assert!(dispatch(&mut manager, "work", "resize-pane -X").is_err());
+        assert!(dispatch(&mut manager, "work", "resize-pane -L 0").is_err());
+        assert!(dispatch(&mut manager, "work", "resize-pane -L 5 extra").is_err());
+        assert!(dispatch(&mut manager, "work", "swap-pane").is_err());
+        assert!(dispatch(&mut manager, "work", "swap-pane -L").is_err());
+        assert!(dispatch(&mut manager, "work", "resize-pane -Z").is_ok());
+        assert!(dispatch(&mut manager, "work", "resize-pane -Z").is_ok());
+        manager.close_session("work").expect("close");
+
+        manager.attach("solo", 60, 20).expect("attach solo");
+        let reply = dispatch(&mut manager, "solo", "resize-pane -L").expect("single pane resize");
+        assert_eq!(reply.message, "no border to resize");
+        let reply = dispatch(&mut manager, "solo", "swap-pane -U").expect("single pane swap");
+        assert_eq!(reply.message, "no other pane to swap");
+        manager.close_session("solo").expect("close");
+    }
+
+    #[tokio::test]
+    async fn zoom_and_floating_commands_update_pane_state() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("work", 80, 24).expect("attach");
+        let first = manager.session("work").unwrap().active_pane_id();
+        let reply = dispatch(&mut manager, "work", "new-floating-pane").expect("floating");
+        let floating = manager.session("work").unwrap().active_pane_id();
+        assert_ne!(floating, first);
+        assert_eq!(reply.message, format!("created floating pane {floating}"));
+        assert_eq!(manager.session("work").unwrap().total_panes(), 2);
+        let reply = dispatch(&mut manager, "work", "zoom-pane").expect("zoom");
+        assert_eq!(reply.message, format!("zoomed pane {floating}"));
+        let reply = dispatch(&mut manager, "work", "zoom-pane").expect("unzoom");
+        assert_eq!(reply.message, format!("unzoomed pane {floating}"));
+        assert!(dispatch(&mut manager, "work", "zoom-pane now").is_err());
+        assert!(dispatch(&mut manager, "work", "new-floating-pane now").is_err());
+        manager.close_session("work").expect("close");
     }
 
     #[test]

@@ -57,7 +57,7 @@ Versioning is `0.1.0` across the workspace crates for v0.1. Version lives in eac
 |Command|What it does|
 |---|---|
 |`sodiumd`|Run the daemon in the foreground. Loads and validates config first, binds the local endpoint, serves sessions, and exits when the last session closes (removing its socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
-|`sodium [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI on Windows. `--tui` forces TUI (nested inside a sodium pane); `--gui` forces the native GUI. Config is loaded before parsing/spawning anything. Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
+|`sodium [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI on Windows. `--tui` forces TUI (nested inside a sodium pane); `--gui` forces the native GUI. `-h`/`--help` prints CLI help and exits 0 without contacting a daemon. Config is loaded before parsing/spawning anything (help is the exception). Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
 |`sodium bridge`|Internal hidden subcommand used as the remote side of `ssh -T <target> sodium bridge`: ensures the local daemon is running and copies stdin/stdout to/from the daemon socket byte-for-byte. Takes no arguments.|
 
 `sodium` auto-starts `sodiumd` when no local listener can be connected (attach and headless
@@ -131,16 +131,17 @@ With no file, all defaults apply. Optional `init.lua` and `plugins/*.lua` live n
 `config.toml`; see **Lua configuration and plugins** below. Remote ownership: the client's local
 config owns - `chrome.enabled`, `chrome.padding`, `font.*`, `colors.*` (including `colors.unfocused_dim`),
 `background.opacity`, `tabs.position` and `keys.*`; `tabs.position` is sent in the protocol
-handshake. The daemon host's config owns `shell`, `status.*`, `upload.remote_dir`,
-`upload.max_mb` and the Lua plugin host (`lua.*`, `plugins/*.lua`); for remote uploads the
+handshake. The daemon host's config owns `shell`, `status.*`, `tabs.format`, `tabs.current_format`,
+`panes.*`, `upload.remote_dir`, `upload.max_mb` and the Lua plugin host (`lua.*`, `plugins/*.lua`); for remote uploads the
 daemon's `upload.max_mb` is authoritative. Config-level Lua overrides run in both clients and
 daemon, so a local `init.lua` can adjust local appearance/keybindings over SSH.
 
 `reload-config` (aliases `reload`, `source-file`) hot-reloads configuration without restarting:
 run it from the command prompt (`leader :`) or as `sodium command <session> reload-config`. The
 daemon re-reads its config file, rebuilds status templates and the Lua plugin host, and applies
-`shell` (new panes), `upload.*` (next uploads and attachments), `colors.unfocused_dim` and
-`status.*` to live sessions, then tells every attached client to reload its local config. Clients
+`shell` (new panes), `upload.*` (next uploads and attachments), `colors.unfocused_dim`, `panes.*`,
+`status.*`, `tabs.format` and `tabs.current_format` to live sessions, then tells every attached
+client to reload its local config. Clients
 re-read their own config and apply `keys.*`, `tabs.position`, `chrome.enabled`, `chrome.padding`, `font.*`,
 `colors.*` and `background.opacity` live; the TUI applies `keys.*` and `tabs.position`. Invalid
 config or Lua in the daemon fails the command with the error and leaves every running setting
@@ -163,13 +164,17 @@ unchanged; an invalid client config shows the error and keeps the previous clien
 |`colors.unfocused_dim`|float|`0.45`|finite, `0.0..=1.0`; `0.0` disables unfocused-pane dimming, `1.0` blends fully to `colors.background`. Daemon marks unfocused pane cells with DIM; native blends colors, TUI forwards SGR 2.|
 |`background.opacity`|float|`1.0`|finite, `0.0..=1.0`; `0.0` fully transparent, `1.0` opaque.|
 |`tabs.position`|string|`"top"`|`top` or `bottom`.|
+|`tabs.format`|string (optional)|absent|tmux-like styled format for inactive tabs (`#{index}`, `#{title}`, tokens/filters/directives); ≤1024 chars, no controls. When either format is set, tabs use the templates instead of legacy `N:title` labels. Daemon-owned, live via `reload-config`.|
+|`tabs.current_format`|string (optional)|absent|tmux-like styled format for the active tab; same validation; falls back to `tabs.format` if only one is set.|
+|`panes.border_lines`|string|`"single"`|`single` or `double`; box-drawing style for tiled dividers and the floating-pane border. Daemon-owned, live via `reload-config`.|
+|`panes.active_border_color`|string (optional)|absent|`#rrggbb`; foreground colour for border cells adjacent to the focused pane (and the floating border while focused); absent keeps the default foreground. Daemon-owned, live via `reload-config`.|
 |`upload.remote_dir`|string|`"/tmp/sodium-uploads"`|non-empty, no NUL, absolute POSIX (`/…`) or Windows (`C:\…`, `\\…`) path.|
 |`upload.max_mb`|integer|`20`|`1..=4096`; larger uploads fail with `upload too large`.|
 |`shell`|string (optional)|absent|non-empty, no NUL; path or command name. Existence is not a config error; resolution happens at terminal start.|
 |`keys.leader`|string chord|`"ctrl+b"`|direct-chord grammar; must include `ctrl` or `alt`, or be `f1`–`f12`.|
-|`keys.bind.<action>`|string|defaults below|direct-chord grammar or `leader <key>`; known action; no duplicate sequences; direct chord cannot equal the leader. Leader second key may be a single printable punctuation token (for example `leader :`).|
-|`status.left`|string|`""`|single-line status text at the row's left edge; `#{token}` placeholders; max 1024 chars, no control characters.|
-|`status.right`|string|`""`|single-line status text right-aligned on the same row; same validation as `status.left`.|
+|`keys.bind.<action>`|string|defaults below|direct-chord grammar or `leader <key>`; known action; no duplicate sequences; direct chord cannot equal the leader. Leader second key may be one plain key token or a modified chord (for example `leader :`, `leader ctrl+left`).|
+|`status.left`|string|`""`|single-line status text at the row's left edge; `#{token}` placeholders and `#[fg=#rrggbb]`/`#[fg=default]` directives; max 1024 chars, no control characters.|
+|`status.right`|string|`""`|single-line status text right-aligned on the same row; same tokens/filters/directives and validation as `status.left`.|
 |`lua.enabled`|bool|`true`|`false` disables `init.lua` config overrides and daemon plugin loading.|
 |`lua.init`|string (optional)|absent|relative to the config directory or absolute; when set the file must exist. When absent, `init.lua` next to `config.toml` is loaded if present.|
 |`lua.plugins_dir`|string (optional)|absent|relative to the config directory or absolute directory of `*.lua` files loaded sorted into the daemon Lua host. When absent, `plugins/` next to `config.toml` is loaded if present; an explicit missing directory is a config/startup error.|
@@ -206,7 +211,12 @@ Kinds are client-side (`sodium-core::keymap`), so local bindings work over SSH. 
 |`close-tab`|`leader x`|
 |`next-pane`|`leader o`|
 |`focus-left`, `focus-right`, `focus-up`, `focus-down`|unbound| 
+|`resize-left-1`, `resize-right-1`, `resize-up-1`, `resize-down-1`|`leader ctrl+left`, `leader ctrl+right`, `leader ctrl+up`, `leader ctrl+down`|
+|`resize-left-5`, `resize-right-5`, `resize-up-5`, `resize-down-5`|`leader alt+left`, `leader alt+right`, `leader alt+up`, `leader alt+down`|
+|`swap-pane-up`, `swap-pane-down`|`leader {`, `leader }`|
 |`close-pane`|`leader k`|
+|`zoom-pane`|`leader z`|
+|`new-floating-pane`|`leader f`|
 |`detach`|`leader d`|
 |`command-prompt`|`leader :`|
 
@@ -217,20 +227,26 @@ Reduced chord grammar:
   The key is an ASCII letter/digit or a named key: `enter`, `tab`, `backspace`, `escape`,
   `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`,
   `delete`, `f1`–`f12`.
-- A direct chord must include `ctrl` or `alt`, or be a function key; `shift` alone with a
-  letter/digit is text and rejected. No `super` modifier and no direct punctuation chords exist.
-- A leader binding is the literal token `leader` followed by one plain key token with no
-  modifiers; that token may be one printable punctuation character (for example `:` for
-  `command-prompt`, the tmux-style prefix prompt).
+- A direct chord must include `ctrl` or `alt`, be a function key, or be `shift` plus a navigation
+  key (`up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`);
+  `shift` alone with a letter/digit/text key is rejected. No `super` modifier and no direct
+  punctuation chords exist.
+- A leader binding is the literal token `leader` followed by one key token: either one plain
+  key with no modifiers (including one printable punctuation character, for example `:` for
+  `command-prompt` or `{`/`}` for tmux swap-pane) or a full modified chord such as
+  `leader ctrl+left` or `leader alt+down` (resize-pane by 1 or 5 cells).
 - Validation rejects unknown actions, malformed chords, bare printable direct chords, bad
   `leader` bindings, duplicate direct chords, duplicate leader sequences, any direct chord equal
   to the leader, and any leader binding when the leader itself is invalid.
 
 State machine: normal state forwards unmatched input unchanged to the active terminal. The
-leader chord enters waiting; the next bound second key performs that action (or opens the local
-command prompt for `command-prompt`), the leader chord itself sends one literal leader input and
-returns to normal, and any other key is discarded and returns to normal. Bracketed paste bypasses
-the keymap entirely. Native GUI receives full chords
+leader chord enters waiting; the next bound second chord (plain key or modified chord) performs
+that action (or opens the local command prompt for `command-prompt`), the leader chord itself
+sends one literal leader input and
+returns to normal, and any other key is discarded and returns to normal. After a resize action,
+same-chord keydowns keep resending that resize (held-key repeat) without the leader; any different
+chord exits repeat mode and is processed normally, and non-resize actions do not latch. Bracketed
+paste bypasses the keymap entirely. Native GUI receives full chords
 from platform key events; TUI decodes the byte stream (control bytes, `ESC` prefix as alt, common
 CSI/SS3 keys, F-keys, UTF-8 printable text, bracketed paste). Chords the host terminal intercepts
 or encodes ambiguously (for example `ctrl+shift+t`) simply never match a different binding — the
@@ -254,9 +270,13 @@ escapes):
 |`rename-tab [index] <title>` / `rename-window`|Set a tab title (1-based optional index, default active tab; title ≤ 64 chars, no control characters). Labels render as `index:title`.|
 |`new-tab` / `new-window`|Create and activate a tab.|
 |`new-pane` / `split-window`|Split the focused pane using the BSP auto-placement rule.|
+|`new-floating-pane`|Create and focus a centered floating pane above the current tab's tiles.|
+|`resize-pane -L|-R|-U|-D [cells]`|Resize the focused tiled pane's nearest border one cell (default) or `1..=1000` cells in that direction; no-op at an edge/minimum. `resize-pane -Z` toggles zoom.|
+|`swap-pane -U|-D`|Swap the focused tiled pane's layout position with the previous (`-U`) or next (`-D`) pane in layout order, wrapping; focus stays on the same pane.|
 |`close-tab` / `kill-tab`, `close-pane` / `kill-pane`|Close the active tab or focused pane (respecting the session-end rules).|
 |`select-tab <index>` / `select-window`, `next-tab`, `prev-tab`|Change the active tab.|
 |`next-pane`, `select-pane <pane-id>`|Change focused pane.|
+|`zoom-pane`|Toggle zoom on the focused pane, filling the content area or restoring the tiles.|
 |`focus-left`, `focus-right`, `focus-up`, `focus-down`|Focus the adjacent pane in that spatial direction; no-op at an edge.|
 |`detach` / `detach-client`|Detach the current client.|
 |`reload-config` / `reload`, `source-file`|Reload the daemon config and tell attached clients to reload their local config (see **Configuration**).|
@@ -265,16 +285,23 @@ escapes):
 ## Status row and widgets
 
 The existing single cell-rendered row doubles as a tmux-like status line: `status.left` is drawn
-at the left edge, tabs follow it (each tab shows `N:title` using its automatic title or
-`rename-tab` title, falling back to the ordinal alone; active tab reversed), and `status.right`
-is right-aligned. Overflow keeps the active tab visible.
+at the left edge, tabs follow it, and `status.right` is right-aligned. Without custom tab formats
+each tab shows `N:title` using its automatic title or `rename-tab` title (falling back to the
+ordinal alone) with the active tab reversed. When `tabs.format` or `tabs.current_format` is set,
+inactive tabs use `tabs.format`, the active tab uses `tabs.current_format` (falling back to the
+other if one is unset), templates own all spacing (no implicit separator), and overflow still
+keeps the active tab visible.
 
-Templates expand `#{token}` placeholders; unknown tokens expand to empty:
+Templates expand `#{token}` placeholders; unknown tokens expand to empty. Tokens accept
+`|headN` (first N characters plus `...` when longer) and `|tailN` (when longer than N, `...`
+plus the last N-3 characters) filters, e.g. `#{title|head5}` or `#{cwd|tail15}`. Inline
+`#[fg=#rrggbb]` changes the foreground for following characters and `#[fg=default]` resets it;
+malformed/unsupported directives are config errors:
 
 |Token|Value|
 |---|---|
 |`#{session}`|Attached session name.|
-|`#{tab}`, `#{tab_index}`, `#{tab_title}`|Active tab label (`index` or `index:title`), 1-based index, title.|
+|`#{tab}`, `#{tab_index}`, `#{tab_title}`|Active tab label (`index` or `index:title`), 1-based index, title; in tab formats `#{index}` and `#{title}` are per-tab aliases (`title` falls back to the index when empty).|
 |`#{user}`, `#{host}`|`USERNAME`/`USER` (fallback `user`), `COMPUTERNAME`/`HOSTNAME` (fallback `host`).|
 |`#{cwd}`|Focused pane's working directory: live OS process cwd where available (Linux `/proc`, Windows PEB for cmd/Unix shells), falling back to the initial daemon cwd; OSC 7 (`file://…`) or OSC 9;9 sequences emitted by the shell override it. PowerShell's `Set-Location` does not update the Windows process cwd, so without a prompt emitting OSC 7 it stays at the starting directory; shows `-` when empty.|
 |`#{git_branch}`|`git` branch in that cwd (`HEAD` when detached, `-` outside a repo).|
@@ -292,9 +319,13 @@ Example `config.toml`:
 [colors]
 unfocused_dim = 0.5
 
+[tabs]
+format = "#[fg=#31748f]  #[fg=#c4a7e7]#{index}#[fg=#6e6a86] #{title|head5}"
+current_format = "#[fg=#31748f]  #[fg=#ea9a97]#[fg=#ebbcba] #{title}"
+
 [status]
 left = "#{session} #{user}@#{host}"
-right = "#{git_branch}#{git_dirty} #{git_status}"
+right = "#[fg=#eb6f92]#{user}#[fg=default] / #[fg=#f6c177]#{host} #{git_branch}#{git_dirty} #{git_status}"
 ```
 
 ## Lua configuration and plugins
@@ -341,6 +372,12 @@ right = " #{widget:clock}"
 
 ## Headless control CLI
 
+`sodium --help` / `sodium -h` prints the full CLI command list; putting `-h`/`--help` after a
+command group (`sodium session --help`, `sodium tab --help`, `sodium pane --help`,
+`sodium command --help`, `sodium attach --help`, `sodium bridge --help`) prints that group's
+commands and options. Help writes plain text to stdout and exits 0 without starting or contacting
+a daemon.
+
 `sodium session ...`, `sodium tab ...` and `sodium pane ...` are short-lived control
 connections: no window, no TUI, no raw mode, no TTY requirement, plain stdout/stderr. Any number
 of control connections may run, including while a client is attached, and they never consume the
@@ -372,6 +409,10 @@ remote daemon.
 |`sodium command <session> <line…>`|Run the same tmux-like command dispatcher as the prompt (rename/new/close/select, Lua plugin commands) against the session; print the command result text plus `\n` when non-empty (empty for silent commands).|
 |`sodium pane list <session>`|Lines `<pane-id>\t<tab-index>\t<focused or unfocused>\t<pid>`, sorted by pane id.|
 |`sodium pane new <session>`|Auto-split the focused pane of the active tab, focus the new pane, print `<pane-id>`.|
+|`sodium pane new-floating <session>`|Create and focus a centered floating pane above the active tab's tiles, print `<pane-id>`; a tab holds at most one floating pane.|
+|`sodium pane zoom <session> [--pane <pane-id>]`|Toggle zoom on the target pane (default focused; `--pane` selects its tab/pane first). Print nothing.|
+|`sodium pane resize <session> [--pane <pane-id>] <left|right|up|down> [cells]`|Resize the target tiled pane's nearest border by `cells` (default 1, valid `1..=1000`); `--pane` selects its tab/pane first. Print nothing.|
+|`sodium pane swap <session> [--pane <pane-id>] <up|down>`|Swap the target tiled pane's layout position with the previous/next pane in layout order; `--pane` selects its tab/pane first. Print nothing.|
 |`sodium pane select <session> <pane-id>`|Select the tab containing that pane and focus it; an attached client follows. Print nothing.|
 |`sodium pane close <session> <pane-id>`|End that pane's process and collapse its layout; closing the last pane closes the tab, and closing the last tab ends the session and disconnects any client. Print nothing.|
 |`sodium pane run <session> [--pane <pane-id>] -- <command>`|Write the single command verbatim followed by CR to the target pane and return immediately without waiting for prompts. Print nothing.|
@@ -381,8 +422,13 @@ remote daemon.
 
 Errors print matching plain text to stderr and change nothing: `session '<name>' not found`,
 `tab <index> not found in session '<name>'`, `pane <id> not found in session '<name>'`,
-`no room for a new pane`, `session limit reached: <limit>`, `capture lines must be between 1 and
-10000`, `session name '<name>' is invalid`, `usage error: <detail>`.
+`no room for a new pane`, `no room for a floating pane`, `tab already has a floating pane`,
+`cannot split a floating pane; focus a tiled pane first`,
+`cannot resize a floating pane; focus a tiled pane first`,
+`cannot swap a floating pane; focus a tiled pane first`,
+`resize cells must be between 1 and 1000`, `session limit reached: <limit>`,
+`capture lines must be between 1 and 10000`, `session name '<name>' is invalid`,
+`usage error: <detail>`.
 
 ## Sessions, tabs, panes and BSP layout
 
@@ -406,13 +452,46 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
   ends the session. Unfocused panes are dimmed per `colors.unfocused_dim`.
 - **Panes** are single terminal processes with a daemon-unique monotonic `PaneId(u32)`. Ids are
   never reused and stay valid until the pane closes. Each tab has one binary space-partition
-  (BSP) tree: `Split { axis: LeftRight | TopBottom, first, second }`, equal shares, with one
-  separator cell reserved between children.
-- **Auto-placement:** `new-pane`/`pane new` splits the focused pane into equal halves and puts the
-  new pane in the second half. Orientation uses visual size: `LeftRight` when the focused pane's
-  cell width × client cell width is at least cell height × client cell height (falling back to a
-  1:2 cell when pixel metrics are unavailable), so a tall right-hand pane splits below; otherwise
-  `TopBottom`. The new pane becomes focused. No manual split-direction or ratio commands exist.
+  (BSP) tree: `Split { axis: LeftRight | TopBottom, first, second, share }`, where `share` is the
+  first child's per-mille portion of the available axis length (500 by default) and one separator
+  cell is reserved between children. A tab may also hold at most one floating pane outside
+  the BSP tree, drawn in a centered 3/4 box (border plus inner terminal) above the tiles.
+- **Zoom and floating:** `zoom-pane` / `pane zoom` / `leader z` makes the target pane fill the
+  content area (the tab/status row stays) and resizes only that pane to the full area; hidden
+  panes keep their tile PTY size until unzoom. Focusing another pane, splitting, closing the
+  zoomed pane, or selecting another pane clears zoom; unzooming restores the BSP layout and all
+  PTY sizes. Each tab keeps its own zoom across tab switches. `new-floating-pane` /
+  `pane new-floating` / `leader f` creates one centered floating pane over the tiles, focuses it,
+  and leaves the tiled geometry unchanged; a second request in the same tab fails without
+  creating a process. The floating pane takes part in input, mouse focus, pane cycling/selection,
+  resize, capture, and close; closing it returns focus to the tiles, and closing the last tiled
+  pane while a floating pane exists promotes the floating pane to a tiled leaf. A focused
+  floating pane cannot be split; focus a tile first.
+- **Resize and swap:** `resize-pane` / `pane resize` / leader `ctrl+arrow` (1 cell) or
+  `alt+arrow` (5 cells) moves the focused tiled pane's nearest matching border in the arrow
+  direction (left/right within an LR ancestor, up/down within a TB ancestor), clamps both sides to
+  their recursive subtree minima, stores the new share, and resizes affected PTYs. The arrow moves
+  the border itself, so the opposite arrow shrinks the focused pane when it is on that side of the
+  split. No matching split or an already-limited border is a no-op; a floating pane fails with a
+  clear error. Resizing while zoomed updates the hidden ratio and keeps zoom. `swap-pane` /
+  `pane swap` / `leader {`/`}` swaps the focused pane's leaf with the previous/next leaf in
+  depth-first layout order (wrapping),
+  keeps split ratios and processes in place, and leaves focus on the same pane id. A floating pane
+  cannot be resized or swapped. Holding the same resize chord after it fires repeats the resize
+  on each repeated keydown without pressing the leader again; any different chord exits repeat
+  mode and is handled normally, and swap actions do not latch repeat.
+- **Auto-placement:** `new-pane`/`pane new` splits the focused pane with a 500 share (equal
+  halves) and puts the new pane in the second half. Orientation uses actual rendered pane pixels: `LeftRight` when the
+  focused pane's rendered width is at least its rendered height, otherwise `TopBottom`, so a tall
+  right-hand pane splits below. Clients report cell metrics in thousandths of a pixel
+  (`CellMetrics`) plus the padded client grid area in physical pixels (`ViewportMetrics`); the
+  native GUI measures the selected font at the display's DPI, enables DPI awareness, and sends
+  both in the initial `Hello` and every `Resize` before the first split. Orientation uses each
+  pane's share of the rendered viewport pixels (including sub-cell remainder), so a 75×37 right
+  pane inside a 150×38 grid in a 1350×697 px viewport is 675×678.7 px and splits below. The TUI
+  reports zeros because host terminals do not expose reliable pixel metrics and keeps the 1:2
+  fallback. The new pane becomes focused. There is no manual split-direction option; resize and
+  swap are explicit commands on tiled panes.
 - **Room check:** each child needs at least a 1×1 inner rect (`LeftRight` needs width ≥ 3,
   `TopBottom` needs height ≥ 3); otherwise creation fails with `no room for a new pane` and no
   state changes.
@@ -424,10 +503,18 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
   selects the pane's tab. Closing a pane removes its leaf, promotes its sibling, recomputes
   geometry, and focuses the previous leaf in depth-first order or the first.
 - **Geometry:** separators are single composed-grid cells (`│` for `LeftRight`, `─` for
-  `TopBottom`, box junctions where they meet); they are structural grid cells excluded from
-  terminal text and capture. Whenever the client size, active tab, focus/layout or close changes,
-  pane rects are recomputed excluding the tab-bar row and dividers and each pane's PTY is resized
-  to its inner rect.
+  `TopBottom`, box junctions where they meet; `panes.border_lines = "double"` draws `║`/`═` and
+  double junctions instead) and are structural grid cells excluded from terminal text and
+  capture. The floating border is a one-cell box around its inner terminal rect (`┌─┐│└┘`, or
+  `╔╗╚╝═║` in double mode). `panes.active_border_color` colours divider cells touching the
+  focused pane (including junction corners) and the floating border while it is focused.
+  Whenever the client size, active tab, focus/layout, resize, swap, zoom or close
+  changes, pane rects are recomputed excluding the tab-bar row and dividers and each visible
+  pane's PTY is
+  resized to its inner rect. In a zoomed tab only the zoomed pane is visible and sized; a floating
+  pane hidden by zoom (or by a tab too small for a 3×3 border) keeps its previous PTY size until
+  visible again. Tiled Kitty placements whose origin lies behind the floating box are omitted so
+  images never paint over the overlay.
 - **Limits:** at most 32 tabs and 64 panes per session; exceeding either returns
   `session limit reached: <limit>` and changes nothing.
 
@@ -495,8 +582,11 @@ single attached client receives view frames; control connections receive results
   `chrome.enabled = false` removes title bar, border and controls. When the process owns its
   console exclusively (for example launched from Explorer), the GUI hides and detaches that
   console before showing the window; launched from an existing terminal, the terminal stays.
-  Cell width and line height are measured from the selected font's GDI metrics so glyphs and
-  descenders are not clipped. `ctrl++` zooms in and `ctrl+-` zooms out temporarily (1 pt steps,
+  Cell width and line height are measured from the selected font's DPI-aware GDI metrics
+  (fractional ABC advances included) so glyphs and descenders are not clipped and the daemon gets
+  accurate rendered pane pixel dimensions before the first split. `Resize` also carries the padded
+  client grid pixel size so split orientation accounts for the rendered viewport share beyond
+  whole cell multiples. `ctrl++` zooms in and `ctrl+-` zooms out temporarily (1 pt steps,
   4..=72 pt, client-process lifetime only; `config.toml` is not rewritten). The
   renderer uses configured
   font family/size and fallback glyphs, configured foreground/background/palette/cursor colours,
@@ -518,8 +608,9 @@ single attached client receives view frames; control connections receive results
   instead of reaching the pane, and Enter/Escape/Backspace/Ctrl+C control the prompt.
 - **Mouse selection and copy:** dragging selects visible terminal cells within one pane (not the
   tab bar or dividers) and highlights them with `colors.selection`. `ctrl+shift+c` and
-  `ctrl+insert` copy the selected text to the system clipboard. Clicking any pane focuses it
-  (`FocusPane`), moving keyboard routing there.
+  `ctrl+insert` copy the selected text to the system clipboard. Typing any non-copy key or
+  pasting dismisses the selection immediately; copy shortcuts keep it. Clicking any pane focuses
+  it (`FocusPane`), moving keyboard routing there.
 - **Mouse wheel and reporting:** when the focused terminal application has enabled mouse
   reporting, the native client forwards left/right/middle buttons, drag motion, modifiers and
   wheel events as `Mouse`; the daemon encodes them with libghostty's mouse encoder in the
@@ -584,6 +675,10 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
    sodium session list                       # smoke<TAB>1<TAB>0
    sodium tab new smoke                      # 2<TAB><pane-id>
    sodium pane new smoke                     # <pane-id>
+   sodium pane resize smoke left 5           # resize nearest border
+   sodium pane swap smoke up                  # swap layout position
+   sodium pane new-floating smoke            # <pane-id>
+   sodium pane zoom smoke                    # toggles full-content zoom
    sodium pane list smoke                    # id<TAB>tab<TAB>focused|unfocused<TAB>pid lines
    sodium pane run smoke -- 'echo hello'
    sodium pane capture smoke --lines 20      # eventually contains hello
@@ -597,10 +692,13 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
 
 3. **TUI:** `sodium` in an existing terminal outside sodium (and `sodium --tui` anywhere)
    attaches in the host terminal; verify the status/tab row, `ctrl+b s` splits right/below per BSP
-   rule, `ctrl+b o` cycles focus, `ctrl+b :` opens the `:` prompt (try `rename-tab build` and
-   `rename-session work`), `ctrl+b d` detaches and restores terminal modes/cursor, and attaching
-   again resumes the same tabs and panes. `sodium --gui` still opens the native window on
-   Windows.
+   rule, `ctrl+b o` cycles focus, `ctrl+b z` toggles full-content zoom, `ctrl+b f` opens a
+   centered floating pane (and close it with `ctrl+b k`), `ctrl+b ctrl+arrow` / `ctrl+b
+   alt+arrow` resizes the focused pane, `ctrl+b {` / `ctrl+b }` swaps positions, `ctrl+b :` opens
+   the `:` prompt (try
+   `rename-tab build` and `rename-session work`), `ctrl+b d` detaches and restores terminal
+   modes/cursor, and attaching again resumes the same tabs and panes. `sodium --gui` still opens
+   the native window on Windows.
 4. **Native (Windows):** `sodium --gui` (or launching `sodium.exe` from Explorer) opens the
    minimal Win32 window with standard title bar; `chrome.enabled = false` hides decorations;
    verify configured colours/font/opacity, drag selection with `ctrl+shift+c`/`ctrl+insert`,

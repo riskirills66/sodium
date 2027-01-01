@@ -3,13 +3,176 @@
 
 use sodium_core::control::{MAX_CAPTURE_LINES, parse_key_chord, run_input};
 use sodium_core::session::{DEFAULT_SESSION, validate_session_name};
-use sodium_proto::ControlAction;
+use sodium_proto::{ControlAction, PaneResizeDirection, PaneSwapDirection};
 
 use crate::CliError;
+
+/// Which command list `sodium --help` should print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpTopic {
+    Main,
+    Attach,
+    Bridge,
+    Session,
+    Tab,
+    Pane,
+    Command,
+}
+
+impl HelpTopic {
+    pub fn text(self) -> &'static str {
+        match self {
+            HelpTopic::Main => HELP_MAIN,
+            HelpTopic::Attach => HELP_ATTACH,
+            HelpTopic::Bridge => HELP_BRIDGE,
+            HelpTopic::Session => HELP_SESSION,
+            HelpTopic::Tab => HELP_TAB,
+            HelpTopic::Pane => HELP_PANE,
+            HelpTopic::Command => HELP_COMMAND,
+        }
+    }
+}
+
+const HELP_MAIN: &str = "\
+sodium — terminal multiplexer
+
+Usage:
+  sodium [attach] [--tui|--gui] [--ssh <target>] [<session>]
+  sodium session <new|list|kill|rename> ...
+  sodium tab <list|new|select|close|rename> ...
+  sodium pane <list|new|new-floating|zoom|resize|swap|select|close|run|send|key|capture> ...
+  sodium command <session> <line...>
+  sodium bridge
+  sodium --help | -h
+
+Commands:
+  session new <name>                               Create a detached session
+  session list                                     List sessions
+  session kill <name>                              Close a session and its panes
+  session rename <name> <new-name>                 Rename a session
+  tab list <session>                               List tabs
+  tab new <session>                                Create and activate a tab
+  tab select <session> <index>                     Activate a tab
+  tab close <session> <index>                      Close a tab
+  tab rename <session> <index|active> <title...>   Rename a tab
+  pane list <session>                              List panes
+  pane new <session>                               Split the focused pane (BSP)
+  pane new-floating <session>                      Create a centered floating pane
+  pane zoom <session> [--pane <pane-id>]           Toggle full-content zoom
+  pane resize <session> [--pane <id>] <left|right|up|down> [cells]
+                                                   Resize the nearest border (1..1000 cells)
+  pane swap <session> [--pane <id>] <up|down>      Swap pane layout position
+  pane select <session> <pane-id>                  Focus a pane and its tab
+  pane close <session> <pane-id>                   Close a pane
+  pane run <session> [--pane <id>] -- <command>    Run a command in a pane
+  pane send <session> [--pane <id>] <text>         Write literal text to a pane
+  pane key <session> [--pane <id>] <key>           Send one encoded key/chord
+  pane capture <session> [--pane <id>] [--lines <n>]
+                                                   Capture pane text and scrollback
+  command <session> <line...>                      Run a prompt/daemon command
+  bridge                                           Internal SSH stdio bridge
+
+Options:
+  --tui           Force the terminal (TUI) client
+  --gui           Force the native Windows GUI client
+  --ssh <target>  Target a remote daemon over ssh (works with every command)
+  -h, --help      Show this help; put it after a group for that group's commands
+
+Exit codes: 0 success, 1 target/runtime failure, 2 usage/config error.
+";
+
+const HELP_ATTACH: &str = "\
+Usage: sodium [attach] [--tui|--gui] [--ssh <target>] [<session>]
+
+Attach to <session> (default 'default'), creating it if absent, and resume live
+tabs, panes and scrollback while the daemon still owns the processes.
+
+Options:
+  --tui           Force the terminal (TUI) client (default in an existing terminal)
+  --gui           Force the native Windows GUI client
+  --ssh <target>  Attach to a remote daemon via 'ssh -T <target> sodium bridge'
+  -h, --help      Show this help
+
+Exit codes: 0 success, 1 target/runtime failure, 2 usage/config error.
+";
+
+const HELP_BRIDGE: &str = "\
+Usage: sodium bridge
+
+Internal SSH stdio bridge used by 'sodium --ssh <target>'. It ensures the local
+daemon is running and copies stdin/stdout to/from the local daemon socket.
+";
+
+const HELP_SESSION: &str = "\
+Usage: sodium session <command> ...
+
+Commands:
+  new <name>           Create a detached session, printing nothing
+  list                 Print <name>\\t<panes>\\t<attached 0|1> lines
+  kill <name>          Close all panes and remove the session
+  rename <name> <new>  Rename a session, keeping attached clients connected
+
+Options: --ssh <target>, -h/--help
+";
+
+const HELP_TAB: &str = "\
+Usage: sodium tab <command> ...
+
+Commands:
+  list <session>                            Print <index>\\t<active>\\t<panes>
+  new <session>                             Create and activate a tab; print <index>\\t<pane-id>
+  select <session> <index>                  Activate a 1-based tab index
+  close <session> <index>                   Close a tab
+  rename <session> <index|active> <title>   Set a tab title
+
+Options: --ssh <target>, -h/--help
+";
+
+const HELP_PANE: &str = "\
+Usage: sodium pane <command> ...
+
+Commands:
+  list <session>                     Print <id>\\t<tab>\\t<focused>\\t<pid>
+  new <session>                      Split the focused pane; print <pane-id>
+  new-floating <session>             Create a floating pane; print <pane-id>
+  zoom <session> [--pane <id>]       Toggle full-content zoom on a pane
+  resize <session> [--pane <id>] <left|right|up|down> [cells]
+                                     Resize the nearest border by 1..1000 cells
+  swap <session> [--pane <id>] <up|down>
+                                     Swap pane position in layout order
+  select <session> <pane-id>         Focus a pane and its tab
+  close <session> <pane-id>          Close a pane
+  run <session> [--pane <id>] -- <command>
+                                     Write one command followed by CR
+  send <session> [--pane <id>] <text>
+                                     Write literal UTF-8 text
+  key <session> [--pane <id>] <key>  Send one encoded key/chord
+  capture <session> [--pane <id>] [--lines <n>]
+                                     Print pane text and scrollback
+
+Options: --pane <pane-id>, --lines <n>, --ssh <target>, -h/--help
+";
+
+const HELP_COMMAND: &str = "\
+Usage: sodium command <session> <line...>
+
+Run the same daemon command dispatcher as the prompt. Examples:
+  rename-session <name>
+  rename-tab [index] <title>
+  new-tab, new-pane, new-floating-pane, zoom-pane
+  resize-pane -L|-R|-U|-D [cells], swap-pane -U|-D
+  close-tab, close-pane, select-tab <index>, next-tab, prev-tab
+  next-pane, select-pane <pane-id>, focus-left/right/up/down
+  detach, reload-config
+  <plugin command> [args...]
+
+Options: --ssh <target>, -h/--help
+";
 
 /// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandLine {
+    Help(HelpTopic),
     Bridge,
     Attach {
         session: String,
@@ -23,9 +186,48 @@ pub enum CommandLine {
     },
 }
 
+fn is_help_token(arg: &str) -> bool {
+    arg == "-h" || arg == "--help"
+}
+
+fn help_topic(rest: &[String]) -> Option<HelpTopic> {
+    let before_separator = rest
+        .iter()
+        .position(|arg| arg == "--")
+        .map_or(rest, |index| &rest[..index]);
+    if !before_separator.iter().any(|arg| is_help_token(arg)) {
+        return None;
+    }
+    Some(match rest.first().map(String::as_str) {
+        Some("session") => HelpTopic::Session,
+        Some("tab") => HelpTopic::Tab,
+        Some("pane") => HelpTopic::Pane,
+        Some("command") => HelpTopic::Command,
+        Some("bridge") => HelpTopic::Bridge,
+        Some("attach") => HelpTopic::Attach,
+        Some(arg) if arg.starts_with('-') && !is_help_token(arg) && arg != "--ssh" => {
+            HelpTopic::Attach
+        }
+        Some(arg) if arg.starts_with('-') => HelpTopic::Main,
+        Some(_) => HelpTopic::Attach,
+        None => HelpTopic::Main,
+    })
+}
+
+/// True when the arguments request help (`-h`/`--help`) before any `--` separator.
+pub fn wants_help(args: &[String]) -> bool {
+    match extract_ssh(args) {
+        Ok((rest, _)) => help_topic(&rest).is_some(),
+        Err(_) => false,
+    }
+}
+
 /// Parse `args` (without the program name) into a command line.
 pub fn parse(args: &[String]) -> Result<CommandLine, CliError> {
     let (rest, ssh) = extract_ssh(args)?;
+    if let Some(topic) = help_topic(&rest) {
+        return Ok(CommandLine::Help(topic));
+    }
     if rest.is_empty() {
         return Ok(CommandLine::Attach {
             session: DEFAULT_SESSION.to_string(),
@@ -265,6 +467,68 @@ fn parse_pane(args: &[String], ssh: Option<String>) -> Result<CommandLine, CliEr
                 session: validate_session(session)?,
             }
         }
+        "new-floating" => {
+            let session = exactly_one(rest, "pane new-floating <session>")?;
+            ControlAction::PaneNewFloating {
+                session: validate_session(session)?,
+            }
+        }
+        "zoom" => {
+            let parsed = parse_options(rest, true, false)?;
+            if parsed.positionals.len() != 1 {
+                return Err(usage("pane zoom <session> [--pane <pane-id>]"));
+            }
+            let session = validate_session(&parsed.positionals[0])?;
+            ControlAction::PaneZoom {
+                session,
+                pane: parsed.pane,
+            }
+        }
+        "resize" => {
+            let parsed = parse_options(rest, true, false)?;
+            if parsed.positionals.len() < 2 || parsed.positionals.len() > 3 {
+                return Err(usage(
+                    "pane resize <session> [--pane <pane-id>] <left|right|up|down> [cells]",
+                ));
+            }
+            let session = validate_session(&parsed.positionals[0])?;
+            let direction = parse_resize_direction(&parsed.positionals[1])?;
+            let cells = match parsed.positionals.get(2) {
+                Some(value) => value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|cells| (1..=1000).contains(cells))
+                    .ok_or_else(|| CliError::invalid("resize cells must be between 1 and 1000"))?,
+                None => 1,
+            };
+            ControlAction::PaneResize {
+                session,
+                pane: parsed.pane,
+                direction,
+                cells,
+            }
+        }
+        "swap" => {
+            let parsed = parse_options(rest, true, false)?;
+            if parsed.positionals.len() != 2 {
+                return Err(usage("pane swap <session> [--pane <pane-id>] <up|down>"));
+            }
+            let session = validate_session(&parsed.positionals[0])?;
+            let direction = match parsed.positionals[1].as_str() {
+                "up" => PaneSwapDirection::Up,
+                "down" => PaneSwapDirection::Down,
+                other => {
+                    return Err(usage(format!(
+                        "pane swap direction must be 'up' or 'down', got '{other}'"
+                    )));
+                }
+            };
+            ControlAction::PaneSwap {
+                session,
+                pane: parsed.pane,
+                direction,
+            }
+        }
         "select" | "close" => {
             if rest.len() != 2 {
                 return Err(usage(format!("pane {sub} <session> <pane-id>")));
@@ -329,6 +593,18 @@ fn parse_pane(args: &[String], ssh: Option<String>) -> Result<CommandLine, CliEr
         other => return Err(usage(format!("unknown pane subcommand '{other}'"))),
     };
     Ok(CommandLine::Control { action, ssh })
+}
+
+fn parse_resize_direction(value: &str) -> Result<PaneResizeDirection, CliError> {
+    match value {
+        "left" => Ok(PaneResizeDirection::Left),
+        "right" => Ok(PaneResizeDirection::Right),
+        "up" => Ok(PaneResizeDirection::Up),
+        "down" => Ok(PaneResizeDirection::Down),
+        other => Err(usage(format!(
+            "pane resize direction must be left, right, up or down, got '{other}'"
+        ))),
+    }
 }
 
 fn parse_pane_run(rest: &[String]) -> Result<ControlAction, CliError> {
@@ -481,6 +757,55 @@ mod tests {
 
     fn parse_err(args: &[&str]) -> CliError {
         parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()).expect_err("error")
+    }
+
+    #[test]
+    fn help_flags_select_topics_and_ignore_text_after_separator() {
+        assert_eq!(parse_ok(&["--help"]), CommandLine::Help(HelpTopic::Main));
+        assert_eq!(parse_ok(&["-h"]), CommandLine::Help(HelpTopic::Main));
+        assert_eq!(
+            parse_ok(&["--ssh", "me@box", "--help"]),
+            CommandLine::Help(HelpTopic::Main)
+        );
+        assert_eq!(
+            parse_ok(&["session", "--help"]),
+            CommandLine::Help(HelpTopic::Session)
+        );
+        assert_eq!(
+            parse_ok(&["tab", "list", "--help"]),
+            CommandLine::Help(HelpTopic::Tab)
+        );
+        assert_eq!(
+            parse_ok(&["pane", "zoom", "--help"]),
+            CommandLine::Help(HelpTopic::Pane)
+        );
+        assert_eq!(
+            parse_ok(&["command", "--help"]),
+            CommandLine::Help(HelpTopic::Command)
+        );
+        assert_eq!(
+            parse_ok(&["attach", "--help"]),
+            CommandLine::Help(HelpTopic::Attach)
+        );
+        assert_eq!(
+            parse_ok(&["bridge", "--help"]),
+            CommandLine::Help(HelpTopic::Bridge)
+        );
+        assert_eq!(
+            parse_ok(&["pane", "run", "s", "--", "--help"]),
+            CommandLine::Control {
+                action: ControlAction::PaneInput {
+                    session: "s".to_string(),
+                    pane: None,
+                    bytes: b"--help\r".to_vec(),
+                },
+                ssh: None,
+            }
+        );
+        assert_eq!(
+            parse_ok(&["pane", "send", "s", "--help"]),
+            CommandLine::Help(HelpTopic::Pane)
+        );
     }
 
     #[test]
@@ -671,6 +996,87 @@ mod tests {
                 ssh: None
             }
         );
+        assert_eq!(
+            parse_ok(&["pane", "new-floating", "s"]),
+            CommandLine::Control {
+                action: ControlAction::PaneNewFloating {
+                    session: "s".to_string()
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["pane", "zoom", "s"]),
+            CommandLine::Control {
+                action: ControlAction::PaneZoom {
+                    session: "s".to_string(),
+                    pane: None
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["pane", "zoom", "s", "--pane", "4"]),
+            CommandLine::Control {
+                action: ControlAction::PaneZoom {
+                    session: "s".to_string(),
+                    pane: Some(4)
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["pane", "resize", "s", "left"]),
+            CommandLine::Control {
+                action: ControlAction::PaneResize {
+                    session: "s".to_string(),
+                    pane: None,
+                    direction: PaneResizeDirection::Left,
+                    cells: 1
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["pane", "resize", "s", "--pane=4", "down", "5"]),
+            CommandLine::Control {
+                action: ControlAction::PaneResize {
+                    session: "s".to_string(),
+                    pane: Some(4),
+                    direction: PaneResizeDirection::Down,
+                    cells: 5
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["pane", "swap", "s", "up"]),
+            CommandLine::Control {
+                action: ControlAction::PaneSwap {
+                    session: "s".to_string(),
+                    pane: None,
+                    direction: PaneSwapDirection::Up
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&["pane", "swap", "s", "--pane", "4", "down"]),
+            CommandLine::Control {
+                action: ControlAction::PaneSwap {
+                    session: "s".to_string(),
+                    pane: Some(4),
+                    direction: PaneSwapDirection::Down
+                },
+                ssh: None
+            }
+        );
+        assert_eq!(parse_err(&["pane", "resize", "s"]).code, 2);
+        assert_eq!(parse_err(&["pane", "resize", "s", "sideways"]).code, 2);
+        assert_eq!(parse_err(&["pane", "resize", "s", "left", "0"]).code, 2);
+        assert_eq!(parse_err(&["pane", "resize", "s", "left", "1001"]).code, 2);
+        assert_eq!(parse_err(&["pane", "swap", "s"]).code, 2);
+        assert_eq!(parse_err(&["pane", "swap", "s", "left"]).code, 2);
         assert_eq!(
             parse_ok(&["pane", "select", "s", "7"]),
             CommandLine::Control {

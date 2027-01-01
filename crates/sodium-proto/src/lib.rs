@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 9;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_CELL_TEXT_LEN: usize = 16 * 1024;
 pub const MAX_UPLOAD_CHUNK_LEN: usize = 64 * 1024;
@@ -37,6 +37,111 @@ pub mod attrs {
     pub const STRIKETHROUGH: u16 = 1 << 4;
     pub const BLINK: u16 = 1 << 5;
     pub const DIM: u16 = 1 << 6;
+}
+
+/// Client-reported terminal cell size in thousandths of a pixel, preserving
+/// fractional rendered cell metrics through DPI-aware measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CellMetrics {
+    pub width_milli_px: u32,
+    pub height_milli_px: u32,
+}
+
+impl CellMetrics {
+    pub const fn from_px(width: u16, height: u16) -> Self {
+        Self {
+            width_milli_px: width as u32 * 1000,
+            height_milli_px: height as u32 * 1000,
+        }
+    }
+
+    pub const fn from_milli_px(width_milli_px: u32, height_milli_px: u32) -> Self {
+        Self {
+            width_milli_px,
+            height_milli_px,
+        }
+    }
+
+    /// Pixel cell dimensions rounded to the nearest integer (zero stays zero).
+    pub const fn pixels(self) -> (u16, u16) {
+        (
+            round_milli(self.width_milli_px),
+            round_milli(self.height_milli_px),
+        )
+    }
+}
+
+const fn round_milli(value: u32) -> u16 {
+    let whole = value / 1000;
+    let rounded = whole + if value % 1000 >= 500 { 1 } else { 0 };
+    if rounded > u16::MAX as u32 {
+        u16::MAX
+    } else {
+        rounded as u16
+    }
+}
+
+/// Padded client grid area in physical pixels, including any sub-cell remainder.
+/// Split orientation uses this with the cell grid dimensions to measure the
+/// actual rendered share of each pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ViewportMetrics {
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
+/// Direction for keyboard/CLI pane resize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneResizeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl PaneResizeDirection {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+            Self::Up => 2,
+            Self::Down => 3,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Left),
+            1 => Some(Self::Right),
+            2 => Some(Self::Up),
+            3 => Some(Self::Down),
+            _ => None,
+        }
+    }
+}
+
+/// Direction for layout-order pane swapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneSwapDirection {
+    Up,
+    Down,
+}
+
+impl PaneSwapDirection {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Up => 0,
+            Self::Down => 1,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Up),
+            1 => Some(Self::Down),
+            _ => None,
+        }
+    }
 }
 
 /// Modifier bits carried by `Key` and `PaneKey`.
@@ -177,6 +282,15 @@ pub enum Command {
     Detach,
     NextTab,
     PrevTab,
+    ToggleZoom,
+    NewFloatingPane,
+    ResizePane {
+        direction: PaneResizeDirection,
+        cells: u16,
+    },
+    SwapPane {
+        direction: PaneSwapDirection,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,8 +299,8 @@ pub struct Hello {
     pub session: String,
     pub cols: u16,
     pub rows: u16,
-    pub cell_w_px: u16,
-    pub cell_h_px: u16,
+    pub cell_metrics: CellMetrics,
+    pub viewport: ViewportMetrics,
     pub tabs_position: u8,
     pub kitty_graphics: bool,
 }
@@ -221,8 +335,8 @@ pub struct Cursor {
 pub struct Resize {
     pub cols: u16,
     pub rows: u16,
-    pub cell_w_px: u16,
-    pub cell_h_px: u16,
+    pub cell_metrics: CellMetrics,
+    pub viewport: ViewportMetrics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +469,24 @@ pub enum ControlAction {
     },
     PaneNew {
         session: String,
+    },
+    PaneNewFloating {
+        session: String,
+    },
+    PaneZoom {
+        session: String,
+        pane: Option<u32>,
+    },
+    PaneResize {
+        session: String,
+        pane: Option<u32>,
+        direction: PaneResizeDirection,
+        cells: u16,
+    },
+    PaneSwap {
+        session: String,
+        pane: Option<u32>,
+        direction: PaneSwapDirection,
     },
     PaneSelect {
         session: String,
@@ -584,8 +716,10 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
             writer.string(&hello.session);
             writer.u16(hello.cols);
             writer.u16(hello.rows);
-            writer.u16(hello.cell_w_px);
-            writer.u16(hello.cell_h_px);
+            writer.u32(hello.cell_metrics.width_milli_px);
+            writer.u32(hello.cell_metrics.height_milli_px);
+            writer.u32(hello.viewport.width_px);
+            writer.u32(hello.viewport.height_px);
             writer.u8(hello.tabs_position);
             writer.bool(hello.kitty_graphics);
         }
@@ -598,8 +732,10 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
         Message::Resize(resize) => {
             writer.u16(resize.cols);
             writer.u16(resize.rows);
-            writer.u16(resize.cell_w_px);
-            writer.u16(resize.cell_h_px);
+            writer.u32(resize.cell_metrics.width_milli_px);
+            writer.u32(resize.cell_metrics.height_milli_px);
+            writer.u32(resize.viewport.width_px);
+            writer.u32(resize.viewport.height_px);
         }
         Message::Scroll { delta_lines } => writer.i32(*delta_lines),
         Message::Paste { text } => writer.string(text),
@@ -769,8 +905,14 @@ pub fn decode_body(body: &[u8]) -> Result<Message, ProtoError> {
             session: reader.string()?,
             cols: reader.u16()?,
             rows: reader.u16()?,
-            cell_w_px: reader.u16()?,
-            cell_h_px: reader.u16()?,
+            cell_metrics: CellMetrics {
+                width_milli_px: reader.u32()?,
+                height_milli_px: reader.u32()?,
+            },
+            viewport: ViewportMetrics {
+                width_px: reader.u32()?,
+                height_px: reader.u32()?,
+            },
             tabs_position: reader.u8()?,
             kitty_graphics: reader.bool()?,
         }),
@@ -785,8 +927,14 @@ pub fn decode_body(body: &[u8]) -> Result<Message, ProtoError> {
         5 => Message::Resize(Resize {
             cols: reader.u16()?,
             rows: reader.u16()?,
-            cell_w_px: reader.u16()?,
-            cell_h_px: reader.u16()?,
+            cell_metrics: CellMetrics {
+                width_milli_px: reader.u32()?,
+                height_milli_px: reader.u32()?,
+            },
+            viewport: ViewportMetrics {
+                width_px: reader.u32()?,
+                height_px: reader.u32()?,
+            },
         }),
         6 => Message::Scroll {
             delta_lines: reader.i32()?,
@@ -1154,6 +1302,17 @@ impl Writer {
             Command::FocusPaneRight => self.u8(10),
             Command::FocusPaneUp => self.u8(11),
             Command::FocusPaneDown => self.u8(12),
+            Command::ToggleZoom => self.u8(13),
+            Command::NewFloatingPane => self.u8(14),
+            Command::ResizePane { direction, cells } => {
+                self.u8(15);
+                self.u8(direction.as_u8());
+                self.u16(cells);
+            }
+            Command::SwapPane { direction } => {
+                self.u8(16);
+                self.u8(direction.as_u8());
+            }
         }
     }
 
@@ -1193,6 +1352,37 @@ impl Writer {
             ControlAction::PaneNew { session } => {
                 self.u8(8);
                 self.string(session);
+            }
+            ControlAction::PaneNewFloating { session } => {
+                self.u8(17);
+                self.string(session);
+            }
+            ControlAction::PaneZoom { session, pane } => {
+                self.u8(18);
+                self.string(session);
+                self.opt_u32(*pane);
+            }
+            ControlAction::PaneResize {
+                session,
+                pane,
+                direction,
+                cells,
+            } => {
+                self.u8(19);
+                self.string(session);
+                self.opt_u32(*pane);
+                self.u8(direction.as_u8());
+                self.u16(*cells);
+            }
+            ControlAction::PaneSwap {
+                session,
+                pane,
+                direction,
+            } => {
+                self.u8(20);
+                self.string(session);
+                self.opt_u32(*pane);
+                self.u8(direction.as_u8());
             }
             ControlAction::PaneSelect { session, pane } => {
                 self.u8(9);
@@ -1536,6 +1726,21 @@ impl<'a> Reader<'a> {
             10 => Ok(Command::FocusPaneRight),
             11 => Ok(Command::FocusPaneUp),
             12 => Ok(Command::FocusPaneDown),
+            13 => Ok(Command::ToggleZoom),
+            14 => Ok(Command::NewFloatingPane),
+            15 => {
+                let direction = PaneResizeDirection::from_u8(self.u8()?).ok_or_else(|| {
+                    ProtoError::InvalidPayload("invalid resize direction".to_string())
+                })?;
+                let cells = self.u16()?;
+                Ok(Command::ResizePane { direction, cells })
+            }
+            16 => {
+                let direction = PaneSwapDirection::from_u8(self.u8()?).ok_or_else(|| {
+                    ProtoError::InvalidPayload("invalid swap direction".to_string())
+                })?;
+                Ok(Command::SwapPane { direction })
+            }
             other => Err(ProtoError::UnknownTag(other)),
         }
     }
@@ -1568,6 +1773,28 @@ impl<'a> Reader<'a> {
             }),
             8 => Ok(ControlAction::PaneNew {
                 session: self.string()?,
+            }),
+            17 => Ok(ControlAction::PaneNewFloating {
+                session: self.string()?,
+            }),
+            18 => Ok(ControlAction::PaneZoom {
+                session: self.string()?,
+                pane: self.opt_u32()?,
+            }),
+            19 => Ok(ControlAction::PaneResize {
+                session: self.string()?,
+                pane: self.opt_u32()?,
+                direction: PaneResizeDirection::from_u8(self.u8()?).ok_or_else(|| {
+                    ProtoError::InvalidPayload("invalid resize direction".to_string())
+                })?,
+                cells: self.u16()?,
+            }),
+            20 => Ok(ControlAction::PaneSwap {
+                session: self.string()?,
+                pane: self.opt_u32()?,
+                direction: PaneSwapDirection::from_u8(self.u8()?).ok_or_else(|| {
+                    ProtoError::InvalidPayload("invalid swap direction".to_string())
+                })?,
             }),
             9 => Ok(ControlAction::PaneSelect {
                 session: self.string()?,
@@ -1732,8 +1959,11 @@ mod tests {
             session: "default".to_string(),
             cols: 120,
             rows: 40,
-            cell_w_px: 9,
-            cell_h_px: 18,
+            cell_metrics: CellMetrics::from_px(9, 18),
+            viewport: ViewportMetrics {
+                width_px: 1350,
+                height_px: 697,
+            },
             tabs_position: tabs_position::BOTTOM,
             kitty_graphics: true,
         }));
@@ -1762,14 +1992,26 @@ mod tests {
             Command::Detach,
             Command::NextTab,
             Command::PrevTab,
+            Command::ToggleZoom,
+            Command::NewFloatingPane,
+            Command::ResizePane {
+                direction: PaneResizeDirection::Left,
+                cells: 5,
+            },
+            Command::SwapPane {
+                direction: PaneSwapDirection::Down,
+            },
         ] {
             roundtrip(Message::Command(command));
         }
         roundtrip(Message::Resize(Resize {
             cols: 80,
             rows: 24,
-            cell_w_px: 8,
-            cell_h_px: 16,
+            cell_metrics: CellMetrics::from_milli_px(8600, 23000),
+            viewport: ViewportMetrics {
+                width_px: 720,
+                height_px: 552,
+            },
         }));
         roundtrip(Message::Scroll { delta_lines: -17 });
         roundtrip(Message::Scroll { delta_lines: 0 });
@@ -2016,6 +2258,28 @@ mod tests {
             },
             ControlAction::PaneNew {
                 session: "work".to_string(),
+            },
+            ControlAction::PaneNewFloating {
+                session: "work".to_string(),
+            },
+            ControlAction::PaneZoom {
+                session: "work".to_string(),
+                pane: None,
+            },
+            ControlAction::PaneZoom {
+                session: "work".to_string(),
+                pane: Some(7),
+            },
+            ControlAction::PaneResize {
+                session: "work".to_string(),
+                pane: Some(7),
+                direction: PaneResizeDirection::Up,
+                cells: 5,
+            },
+            ControlAction::PaneSwap {
+                session: "work".to_string(),
+                pane: None,
+                direction: PaneSwapDirection::Down,
             },
             ControlAction::PaneSelect {
                 session: "work".to_string(),
@@ -2277,6 +2541,21 @@ mod tests {
             (Command::FocusPaneRight, 10),
             (Command::FocusPaneUp, 11),
             (Command::FocusPaneDown, 12),
+            (Command::ToggleZoom, 13),
+            (Command::NewFloatingPane, 14),
+            (
+                Command::ResizePane {
+                    direction: PaneResizeDirection::Right,
+                    cells: 1,
+                },
+                15,
+            ),
+            (
+                Command::SwapPane {
+                    direction: PaneSwapDirection::Up,
+                },
+                16,
+            ),
         ];
         for (command, tag) in cases {
             let body = encode_body(&Message::Command(command));

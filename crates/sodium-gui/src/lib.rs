@@ -92,6 +92,7 @@ pub async fn attach(
     #[cfg(windows)]
     {
         let mut stream = stream;
+        chrome::windows::init_dpi_awareness();
         handshake(&mut stream, &spec, config).await?;
         chrome::windows::run(stream, config.clone(), spec).await
     }
@@ -114,8 +115,9 @@ async fn handshake(
         session: spec.session.clone(),
         cols: 80,
         rows: 24,
-        cell_w_px: 0,
-        cell_h_px: 0,
+        // Measured before the first frame so even an immediate split uses real DPI metrics.
+        cell_metrics: chrome::windows::startup_cell_metrics(config),
+        viewport: sodium_proto::ViewportMetrics::default(),
         tabs_position,
         kitty_graphics: true,
     });

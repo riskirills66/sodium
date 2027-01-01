@@ -2,9 +2,9 @@
 
 use sodium_proto as proto;
 
-use crate::config::TabsPosition;
-use crate::layout::{DividerOrientation, Layout, Rect};
-use crate::status::StatusLine;
+use crate::config::{BorderLines, Rgb, TabsPosition};
+use crate::layout::{DividerOrientation, Layout, Rect, floating_rects, tab_geometry};
+use crate::status::{StatusLine, StyledChar, StyledText};
 use crate::terminal::{Color as TermColor, CursorShape as TermCursorShape, Snapshot};
 
 pub const TAB_BAR_ROWS: u16 = 1;
@@ -87,6 +87,8 @@ pub struct ComposeParams<'a> {
     pub active_tab_index: usize,
     pub layout: &'a Layout,
     pub focused_pane: u32,
+    pub zoomed_pane: Option<u32>,
+    pub floating_pane: Option<u32>,
 }
 
 /// Optional rendering features layered on the base composed grid.
@@ -98,6 +100,10 @@ pub struct ComposeOptions {
     pub tab_titles: Vec<String>,
     /// Configured left/right status text rendered on the tab bar row.
     pub status: StatusLine,
+    /// Box-drawing style for tiled dividers and the floating border.
+    pub border_lines: BorderLines,
+    /// Foreground colour for border cells adjacent to the focused pane.
+    pub pane_active_border: Option<Rgb>,
 }
 
 fn blank_cell() -> proto::Cell {
@@ -129,38 +135,43 @@ pub fn compose_with(
         active_tab_index,
         layout,
         focused_pane,
+        zoomed_pane,
+        floating_pane,
     } = *params;
     let total = cols as usize * rows as usize;
     let mut cells = vec![blank_cell(); total];
     let content = content_rect(cols, rows, position);
-    let geometry = layout.geometry(content);
+    let geometry = tab_geometry(layout, content, floating_pane, zoomed_pane);
+    let focused_rect = geometry.pane(focused_pane);
+    let active_border_color = |active: bool| {
+        if active {
+            options
+                .pane_active_border
+                .map_or(proto::Color::Default, |rgb| {
+                    proto::Color::Rgb(rgb.r, rgb.g, rgb.b)
+                })
+        } else {
+            proto::Color::Default
+        }
+    };
+    let floating = if zoomed_pane.is_none() {
+        floating_pane.and_then(|pane_id| {
+            floating_rects(content).map(|(outer, inner)| (pane_id, outer, inner))
+        })
+    } else {
+        None
+    };
 
-    // Copy pane snapshots into their rectangles.
+    // Copy tiled pane snapshots into their rectangles.
     for pane_rect in &geometry.panes {
+        if floating.is_some_and(|(pane_id, _, _)| pane_id == pane_rect.pane_id) {
+            continue;
+        }
         let Some(pane) = panes.iter().find(|pane| pane.pane_id == pane_rect.pane_id) else {
             continue;
         };
-        let snapshot = pane.snapshot;
-        for row in 0..pane_rect.rect.height {
-            let dest_row = pane_rect.rect.y as u32 + row as u32;
-            if dest_row >= rows as u32 {
-                continue;
-            }
-            for col in 0..pane_rect.rect.width {
-                let dest_col = pane_rect.rect.x as u32 + col as u32;
-                if dest_col >= cols as u32 {
-                    continue;
-                }
-                let mut source = snapshot
-                    .cell(row, col)
-                    .map(map_cell)
-                    .unwrap_or_else(blank_cell);
-                if options.dim_unfocused && pane_rect.pane_id != focused_pane {
-                    source.attrs |= proto::attrs::DIM;
-                }
-                cells[dest_row as usize * cols as usize + dest_col as usize] = source;
-            }
-        }
+        let dim = options.dim_unfocused && pane_rect.pane_id != focused_pane;
+        blit_pane(&mut cells, cols, rows, pane_rect.rect, pane.snapshot, dim);
     }
 
     // Mark divider cells and draw box-drawing characters with junctions.
@@ -196,16 +207,33 @@ pub fn compose_with(
                 let down = is_divider(xi, yi + 1);
                 let left = is_divider(xi - 1, yi);
                 let right = is_divider(xi + 1, yi);
-                let glyph = divider_glyph(up, down, left, right, orientation);
+                let glyph = divider_glyph(up, down, left, right, orientation, options.border_lines);
+                let active = focused_rect.is_some_and(|rect| borders_rect(rect, x, y));
                 cells[index] = proto::Cell {
                     text: glyph.to_string(),
                     width: 1,
-                    fg: proto::Color::Default,
+                    fg: active_border_color(active),
                     bg: proto::Color::Default,
                     attrs: 0,
                 };
             }
         }
+    }
+
+    // Draw the floating pane over the tiles and dividers.
+    if let Some((pane_id, outer, inner)) = floating {
+        if let Some(pane) = panes.iter().find(|pane| pane.pane_id == pane_id) {
+            let dim = options.dim_unfocused && pane_id != focused_pane;
+            blit_pane(&mut cells, cols, rows, inner, pane.snapshot, dim);
+        }
+        draw_floating_border(
+            &mut cells,
+            cols,
+            rows,
+            outer,
+            options.border_lines,
+            active_border_color(pane_id == focused_pane),
+        );
     }
 
     // Render the single tab-bar row: optional left status, tabs, right status.
@@ -241,6 +269,12 @@ pub fn compose_with(
         if row >= rows || col >= cols {
             return None;
         }
+        if let Some((pane_id, outer, _)) = floating
+            && pane_id != focused_pane
+            && outer.contains(col, row)
+        {
+            return None;
+        }
         Some(ComposedCursor {
             row,
             col,
@@ -258,6 +292,108 @@ pub fn compose_with(
         cells,
         cursor,
     }
+}
+
+fn blit_pane(
+    cells: &mut [proto::Cell],
+    cols: u16,
+    rows: u16,
+    rect: Rect,
+    snapshot: &Snapshot,
+    dim: bool,
+) {
+    for row in 0..rect.height {
+        let dest_row = rect.y as u32 + row as u32;
+        if dest_row >= rows as u32 {
+            continue;
+        }
+        for col in 0..rect.width {
+            let dest_col = rect.x as u32 + col as u32;
+            if dest_col >= cols as u32 {
+                continue;
+            }
+            let mut source = snapshot
+                .cell(row, col)
+                .map(map_cell)
+                .unwrap_or_else(blank_cell);
+            if dim {
+                source.attrs |= proto::attrs::DIM;
+            }
+            cells[dest_row as usize * cols as usize + dest_col as usize] = source;
+        }
+    }
+}
+
+fn draw_floating_border(
+    cells: &mut [proto::Cell],
+    cols: u16,
+    rows: u16,
+    outer: Rect,
+    lines: BorderLines,
+    fg: proto::Color,
+) {
+    if outer.width < 2 || outer.height < 2 {
+        return;
+    }
+    let (top_left, top_right, bottom_left, bottom_right, horizontal, vertical) = match lines {
+        BorderLines::Single => ("┌", "┐", "└", "┘", "─", "│"),
+        BorderLines::Double => ("╔", "╗", "╚", "╝", "═", "║"),
+    };
+    let glyph = |text: &str| proto::Cell {
+        text: text.to_string(),
+        width: 1,
+        fg,
+        bg: proto::Color::Default,
+        attrs: 0,
+    };
+    let right = outer.x + outer.width - 1;
+    let bottom = outer.y + outer.height - 1;
+    let mut put = |x: u16, y: u16, text: &str| {
+        if x < cols && y < rows {
+            cells[y as usize * cols as usize + x as usize] = glyph(text);
+        }
+    };
+    for x in outer.x..=right {
+        put(
+            x,
+            outer.y,
+            if x == outer.x {
+                top_left
+            } else if x == right {
+                top_right
+            } else {
+                horizontal
+            },
+        );
+        put(
+            x,
+            bottom,
+            if x == outer.x {
+                bottom_left
+            } else if x == right {
+                bottom_right
+            } else {
+                horizontal
+            },
+        );
+    }
+    for y in (outer.y + 1)..bottom {
+        put(outer.x, y, vertical);
+        put(right, y, vertical);
+    }
+}
+
+fn borders_rect(rect: Rect, x: u16, y: u16) -> bool {
+    if rect.width == 0 || rect.height == 0 {
+        return false;
+    }
+    let left = i32::from(rect.x);
+    let top = i32::from(rect.y);
+    let right = left + i32::from(rect.width) - 1;
+    let bottom = top + i32::from(rect.height) - 1;
+    let x = i32::from(x);
+    let y = i32::from(y);
+    x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= bottom + 1
 }
 
 fn map_cell(cell: &crate::terminal::SnapshotCell) -> proto::Cell {
@@ -284,30 +420,104 @@ fn divider_glyph(
     left: bool,
     right: bool,
     orientation: DividerOrientation,
+    lines: BorderLines,
 ) -> char {
     let vertical = up || down;
     let horizontal = left || right;
+    let single = lines == BorderLines::Single;
     if vertical && horizontal {
         match (up, down, left, right) {
-            (true, true, true, true) => '┼',
-            (true, true, true, false) => '┤',
-            (true, true, false, true) => '├',
-            (true, false, true, true) => '┴',
-            (false, true, true, true) => '┬',
-            (false, true, false, true) => '┌',
-            (false, true, true, false) => '┐',
-            (true, false, false, true) => '└',
-            (true, false, true, false) => '┘',
-            _ => '┼',
+            (true, true, true, true) => {
+                if single {
+                    '┼'
+                } else {
+                    '╬'
+                }
+            }
+            (true, true, true, false) => {
+                if single {
+                    '┤'
+                } else {
+                    '╣'
+                }
+            }
+            (true, true, false, true) => {
+                if single {
+                    '├'
+                } else {
+                    '╠'
+                }
+            }
+            (true, false, true, true) => {
+                if single {
+                    '┴'
+                } else {
+                    '╩'
+                }
+            }
+            (false, true, true, true) => {
+                if single {
+                    '┬'
+                } else {
+                    '╦'
+                }
+            }
+            (false, true, false, true) => {
+                if single {
+                    '┌'
+                } else {
+                    '╔'
+                }
+            }
+            (false, true, true, false) => {
+                if single {
+                    '┐'
+                } else {
+                    '╗'
+                }
+            }
+            (true, false, false, true) => {
+                if single {
+                    '└'
+                } else {
+                    '╚'
+                }
+            }
+            (true, false, true, false) => {
+                if single {
+                    '┘'
+                } else {
+                    '╝'
+                }
+            }
+            _ => {
+                if single {
+                    '┼'
+                } else {
+                    '╬'
+                }
+            }
         }
     } else if vertical {
-        '│'
+        if single { '│' } else { '║' }
     } else if horizontal {
-        '─'
+        if single { '─' } else { '═' }
     } else {
         match orientation {
-            DividerOrientation::Vertical => '│',
-            DividerOrientation::Horizontal => '─',
+            DividerOrientation::Vertical => {
+                if single {
+                    '│'
+                } else {
+                    '║'
+                }
+            }
+            DividerOrientation::Horizontal => {
+                if single {
+                    '─'
+                } else {
+                    '═'
+                }
+            }
         }
     }
 }
@@ -318,6 +528,16 @@ fn divider_glyph(
 /// and the contiguous window keeps the active tab visible when tabs overflow.
 pub fn tab_bar_cells(width: u16, tab_count: usize, active_index: usize) -> Vec<proto::Cell> {
     status_bar_cells(width, tab_count, active_index, &[], &StatusLine::default())
+}
+
+fn styled_cell(cell: StyledChar) -> proto::Cell {
+    proto::Cell {
+        text: cell.ch.to_string(),
+        width: 1,
+        fg: cell.fg,
+        bg: proto::Color::Default,
+        attrs: 0,
+    }
 }
 
 fn status_bar_cells(
@@ -332,31 +552,26 @@ fn status_bar_cells(
     if width == 0 {
         return cells;
     }
-    let left: Vec<char> = status.left.chars().take(width).collect();
-    let right: Vec<char> = status.right.chars().take(width).collect();
-    let text_cell = |ch: char| proto::Cell {
-        text: ch.to_string(),
-        width: 1,
-        fg: proto::Color::Default,
-        bg: proto::Color::Default,
-        attrs: 0,
-    };
-    for (index, ch) in left.iter().enumerate() {
-        cells[index] = text_cell(*ch);
+    let left = status.left.cells();
+    let right = status.right.cells();
+    let left_visible = left.len().min(width);
+    for (index, cell) in left[..left_visible].iter().enumerate() {
+        cells[index] = styled_cell(*cell);
     }
+    let right = &right[..right.len().min(width)];
     let right_start = width.saturating_sub(right.len());
-    for (index, ch) in right.iter().enumerate() {
+    for (index, cell) in right.iter().enumerate() {
         if right_start + index < width {
-            cells[right_start + index] = text_cell(*ch);
+            cells[right_start + index] = styled_cell(*cell);
         }
     }
     if tab_count == 0 {
         return cells;
     }
-    let tabs_start = if left.is_empty() {
+    let tabs_start = if left_visible == 0 {
         0
     } else {
-        (left.len() + 1).min(width)
+        (left_visible + 1).min(width)
     };
     let tabs_end = if right.is_empty() {
         width
@@ -367,6 +582,46 @@ fn status_bar_cells(
         return cells;
     }
     let available = tabs_end - tabs_start;
+    if !status.tabs.is_empty() {
+        let labels = &status.tabs;
+        let total: usize = labels.iter().map(StyledText::len).sum();
+        let active = active_index.min(labels.len() - 1);
+        let (start, end) = if total <= available {
+            (0, labels.len())
+        } else {
+            let mut start = active;
+            let mut end = active + 1;
+            let mut used = labels[active].len();
+            while start > 0 {
+                let add = labels[start - 1].len();
+                if used + add > available {
+                    break;
+                }
+                start -= 1;
+                used += add;
+            }
+            while end < labels.len() {
+                let add = labels[end].len();
+                if used + add > available {
+                    break;
+                }
+                end += 1;
+                used += add;
+            }
+            (start, end)
+        };
+        let mut x = tabs_start;
+        'segments: for label in &labels[start..end] {
+            for cell in label.cells() {
+                if x >= tabs_end {
+                    break 'segments;
+                }
+                cells[x] = styled_cell(*cell);
+                x += 1;
+            }
+        }
+        return cells;
+    }
     let active = active_index.min(tab_count - 1);
     let labels: Vec<String> = (0..tab_count)
         .map(|index| {
@@ -496,6 +751,8 @@ mod tests {
                 active_tab_index: 0,
                 layout: &layout,
                 focused_pane: 1,
+                zoomed_pane: None,
+                floating_pane: None,
             },
             &[PaneSnapshot {
                 pane_id: 1,
@@ -526,6 +783,8 @@ mod tests {
                 active_tab_index: 1,
                 layout: &layout,
                 focused_pane: 1,
+                zoomed_pane: None,
+                floating_pane: None,
             },
             &[PaneSnapshot {
                 pane_id: 1,
@@ -616,6 +875,8 @@ mod tests {
                 active_tab_index: 0,
                 layout: &layout,
                 focused_pane: 2,
+                zoomed_pane: None,
+                floating_pane: None,
             },
             &[
                 PaneSnapshot {
@@ -658,6 +919,151 @@ mod tests {
     }
 
     #[test]
+    fn layout_compositor_styles_double_borders_and_active_color() {
+        let content = content_rect(21, 21, TabsPosition::Top);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, content).expect("split 1");
+        layout.split_focused(2, 3, content).expect("split 2");
+        let snap1 = blank_snapshot(10, 20);
+        let snap2 = blank_snapshot(10, 9);
+        let snap3 = blank_snapshot(10, 10);
+        let panes = [
+            PaneSnapshot {
+                pane_id: 1,
+                snapshot: &snap1,
+            },
+            PaneSnapshot {
+                pane_id: 2,
+                snapshot: &snap2,
+            },
+            PaneSnapshot {
+                pane_id: 3,
+                snapshot: &snap3,
+            },
+        ];
+        let options = ComposeOptions {
+            border_lines: BorderLines::Double,
+            pane_active_border: Some(Rgb::new(0xeb, 0x6f, 0x92)),
+            ..ComposeOptions::default()
+        };
+        let grid = compose_with(
+            &ComposeParams {
+                cols: 21,
+                rows: 21,
+                position: TabsPosition::Top,
+                tab_count: 1,
+                active_tab_index: 0,
+                layout: &layout,
+                focused_pane: 2,
+                zoomed_pane: None,
+                floating_pane: None,
+            },
+            &panes,
+            &options,
+        );
+        // Double junctions and lines replace the single-line glyphs.
+        assert_eq!(grid.cell(1, 10).unwrap().text, "║");
+        assert_eq!(grid.cell(10, 10).unwrap().text, "╠");
+        assert_eq!(grid.cell(10, 11).unwrap().text, "═");
+        assert_eq!(grid.cell(20, 10).unwrap().text, "║");
+        // Segments adjacent to focused pane 2 are red; far segments stay default.
+        let active = proto::Color::Rgb(0xeb, 0x6f, 0x92);
+        assert_eq!(grid.cell(1, 10).unwrap().fg, active);
+        assert_eq!(grid.cell(10, 10).unwrap().fg, active);
+        assert_eq!(grid.cell(10, 11).unwrap().fg, active);
+        assert_eq!(grid.cell(20, 10).unwrap().fg, proto::Color::Default);
+
+        // The floating border uses the same line style and active color when focused.
+        let content = content_rect(20, 10, TabsPosition::Top);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, content).expect("split");
+        let snap1 = blank_snapshot(9, 9);
+        let snap2 = blank_snapshot(10, 9);
+        let snap3 = blank_snapshot(13, 4);
+        let panes = [
+            PaneSnapshot {
+                pane_id: 1,
+                snapshot: &snap1,
+            },
+            PaneSnapshot {
+                pane_id: 2,
+                snapshot: &snap2,
+            },
+            PaneSnapshot {
+                pane_id: 3,
+                snapshot: &snap3,
+            },
+        ];
+        let floating = compose_with(
+            &ComposeParams {
+                cols: 20,
+                rows: 10,
+                position: TabsPosition::Top,
+                tab_count: 1,
+                active_tab_index: 0,
+                layout: &layout,
+                focused_pane: 3,
+                zoomed_pane: None,
+                floating_pane: Some(3),
+            },
+            &panes,
+            &options,
+        );
+        assert_eq!(floating.cell(2, 2).unwrap().text, "╔");
+        assert_eq!(floating.cell(2, 16).unwrap().text, "╗");
+        assert_eq!(floating.cell(7, 2).unwrap().text, "╚");
+        assert_eq!(floating.cell(7, 16).unwrap().text, "╝");
+        assert_eq!(floating.cell(3, 2).unwrap().text, "║");
+        assert_eq!(floating.cell(2, 3).unwrap().text, "═");
+        assert_eq!(floating.cell(2, 2).unwrap().fg, active);
+        assert_eq!(floating.cell(1, 9).unwrap().text, "║");
+        assert_eq!(floating.cell(1, 9).unwrap().fg, proto::Color::Default);
+    }
+
+    #[test]
+    fn layout_compositor_custom_tabs_render_styled_segments() {
+        let layout = Layout::leaf(1);
+        let snapshot = blank_snapshot(20, 4);
+        let mut status = StatusLine::default();
+        status.tabs.push(StyledText::plain(" 1"));
+        let mut active = StyledText::default();
+        active.push('2', proto::Color::Rgb(0xeb, 0x6f, 0x92));
+        status.tabs.push(active);
+        status.right = StyledText::plain("R");
+        let options = ComposeOptions {
+            status,
+            ..ComposeOptions::default()
+        };
+        let grid = compose_with(
+            &ComposeParams {
+                cols: 20,
+                rows: 5,
+                position: TabsPosition::Top,
+                tab_count: 2,
+                active_tab_index: 1,
+                layout: &layout,
+                focused_pane: 1,
+                zoomed_pane: None,
+                floating_pane: None,
+            },
+            &[PaneSnapshot {
+                pane_id: 1,
+                snapshot: &snapshot,
+            }],
+            &options,
+        );
+        assert_eq!(grid.cell(0, 0).unwrap().text, " ");
+        assert_eq!(grid.cell(0, 1).unwrap().text, "1");
+        assert_eq!(grid.cell(0, 2).unwrap().text, "2");
+        assert_eq!(
+            grid.cell(0, 2).unwrap().fg,
+            proto::Color::Rgb(0xeb, 0x6f, 0x92)
+        );
+        assert_eq!(grid.cell(0, 18).unwrap().text, " ");
+        assert_eq!(grid.cell(0, 19).unwrap().text, "R");
+    }
+
+    #[test]
     fn layout_compositor_only_focused_pane_cursor_is_visible() {
         let content = content_rect(30, 10, TabsPosition::Top);
         let mut layout = Layout::leaf(1);
@@ -691,6 +1097,8 @@ mod tests {
                     active_tab_index: 0,
                     layout: &layout,
                     focused_pane: 1,
+                    zoomed_pane: None,
+                    floating_pane: None,
                 },
                 &panes,
             );
@@ -711,6 +1119,8 @@ mod tests {
                     active_tab_index: 0,
                     layout: &layout,
                     focused_pane: 2,
+                    zoomed_pane: None,
+                    floating_pane: None,
                 },
                 &panes,
             );
@@ -734,6 +1144,8 @@ mod tests {
                 active_tab_index: 0,
                 layout: &layout,
                 focused_pane: 2,
+                zoomed_pane: None,
+                floating_pane: None,
             },
             &[PaneSnapshot {
                 pane_id: 2,
@@ -760,6 +1172,8 @@ mod tests {
                 active_tab_index: 0,
                 layout: &layout,
                 focused_pane: 1,
+                zoomed_pane: None,
+                floating_pane: None,
             },
             &[PaneSnapshot {
                 pane_id: 1,
@@ -771,6 +1185,99 @@ mod tests {
         assert_eq!(grid.cell(1, 1).unwrap().width, 0);
         assert_eq!(grid.cell(1, 1).unwrap().text, "");
     }
+    #[test]
+    fn layout_compositor_draws_zoomed_pane_and_floating_overlay() {
+        let content = content_rect(20, 10, TabsPosition::Top);
+        let mut layout = Layout::leaf(1);
+        layout.split_focused(1, 2, content).expect("split");
+        let mut snap1 = blank_snapshot(20, 9);
+        set_text(&mut snap1, 0, 0, "T");
+        snap1.cursor.row = 0;
+        snap1.cursor.col = 0;
+        let mut snap2 = blank_snapshot(20, 9);
+        set_text(&mut snap2, 0, 0, "Z");
+        snap2.cursor.row = 0;
+        snap2.cursor.col = 0;
+        let mut snap3 = blank_snapshot(13, 4);
+        set_text(&mut snap3, 0, 0, "F");
+        snap3.cursor.row = 0;
+        snap3.cursor.col = 0;
+        let panes = [
+            PaneSnapshot {
+                pane_id: 1,
+                snapshot: &snap1,
+            },
+            PaneSnapshot {
+                pane_id: 2,
+                snapshot: &snap2,
+            },
+            PaneSnapshot {
+                pane_id: 3,
+                snapshot: &snap3,
+            },
+        ];
+
+        let zoomed = compose(
+            &ComposeParams {
+                cols: 20,
+                rows: 10,
+                position: TabsPosition::Top,
+                tab_count: 1,
+                active_tab_index: 0,
+                layout: &layout,
+                focused_pane: 2,
+                zoomed_pane: Some(2),
+                floating_pane: None,
+            },
+            &panes,
+        );
+        assert_eq!(zoomed.row_text(0), "1");
+        assert_eq!(zoomed.cell(1, 0).unwrap().text, "Z");
+        assert_eq!(zoomed.cell(1, 9).unwrap().text, " ");
+        assert_eq!(
+            zoomed.cursor,
+            Some(ComposedCursor {
+                row: 1,
+                col: 0,
+                shape: proto::CursorShape::Block,
+            })
+        );
+
+        let floating = compose(
+            &ComposeParams {
+                cols: 20,
+                rows: 10,
+                position: TabsPosition::Top,
+                tab_count: 1,
+                active_tab_index: 0,
+                layout: &layout,
+                focused_pane: 3,
+                zoomed_pane: None,
+                floating_pane: Some(3),
+            },
+            &panes,
+        );
+        // Content is 20x9 at row 1; outer border is (2, 2, 15, 6), inner (3, 3, 13, 4).
+        assert_eq!(floating.cell(1, 0).unwrap().text, "T");
+        assert_eq!(floating.cell(2, 2).unwrap().text, "┌");
+        assert_eq!(floating.cell(2, 16).unwrap().text, "┐");
+        assert_eq!(floating.cell(7, 2).unwrap().text, "└");
+        assert_eq!(floating.cell(7, 16).unwrap().text, "┘");
+        assert_eq!(floating.cell(3, 2).unwrap().text, "│");
+        assert_eq!(floating.cell(3, 3).unwrap().text, "F");
+        assert_eq!(
+            floating.cursor,
+            Some(ComposedCursor {
+                row: 3,
+                col: 3,
+                shape: proto::CursorShape::Block,
+            })
+        );
+        // The tiled divider at row 1 is visible above the overlay, but hidden inside it.
+        assert_eq!(floating.cell(1, 9).unwrap().text, "│");
+        assert_eq!(floating.cell(3, 9).unwrap().text, " ");
+    }
+
     #[test]
     fn compose_options_dim_unfocused_panes_and_draw_status_and_titles() {
         let content = content_rect(30, 6, TabsPosition::Top);
@@ -785,9 +1292,11 @@ mod tests {
             dim_unfocused: true,
             tab_titles: vec!["build".to_string(), String::new()],
             status: StatusLine {
-                left: "L".to_string(),
-                right: "R".to_string(),
+                left: StyledText::plain("L"),
+                right: StyledText::plain("R"),
+                ..StatusLine::default()
             },
+            ..ComposeOptions::default()
         };
         let grid = compose_with(
             &ComposeParams {
@@ -798,6 +1307,8 @@ mod tests {
                 active_tab_index: 0,
                 layout: &layout,
                 focused_pane: 2,
+                zoomed_pane: None,
+                floating_pane: None,
             },
             &[
                 PaneSnapshot {
