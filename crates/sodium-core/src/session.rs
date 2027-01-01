@@ -1100,6 +1100,7 @@ impl Session {
         let index = self.validate_tab_index(index)?;
         self.active_tab = index;
         self.sync_active_tab_sizes()?;
+        self.refresh_status();
         Ok(self.active_pane_id())
     }
 
@@ -1138,6 +1139,7 @@ impl Session {
         let outcome = self.remove_tab_at(index0);
         if outcome == CloseOutcome::TabClosed {
             self.sync_active_tab_sizes()?;
+            self.refresh_status();
         }
         Ok(outcome)
     }
@@ -1161,12 +1163,14 @@ impl Session {
                 if tab_index == self.active_tab {
                     self.sync_active_tab_sizes()?;
                 }
+                self.refresh_status();
                 Ok(CloseOutcome::PaneClosed { focused_pane })
             }
             None => {
                 let outcome = self.remove_tab_at(tab_index);
                 if outcome == CloseOutcome::TabClosed {
                     self.sync_active_tab_sizes()?;
+                    self.refresh_status();
                 }
                 Ok(outcome)
             }
@@ -1184,6 +1188,7 @@ impl Session {
         self.tabs[tab_index].focus(pane_id);
         self.active_tab = tab_index;
         self.sync_active_tab_sizes()?;
+        self.refresh_status();
         Ok((self.active_tab as u16 + 1, pane_id))
     }
 
@@ -2961,6 +2966,35 @@ mod tests {
             .expect("compose");
         assert!(grid.row_text(0).starts_with('R'), "{:?}", grid.row_text(0));
         manager.close_session("cfg").expect("close");
+    }
+
+    #[tokio::test]
+    async fn select_and_close_tab_refresh_status_indicator_immediately() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("tab-status", 20, 4).expect("attach");
+        let mut config = Config::default();
+        config.tabs.format = Some("I#{index} ".to_string());
+        config.tabs.current_format = Some("C#{index} ".to_string());
+        let status = StatusEngine::from_config(&config).expect("status engine");
+        manager.apply_config(&config, status);
+        manager.new_tab("tab-status").expect("tab 2");
+        let session = manager.session_mut("tab-status").unwrap();
+        assert_eq!(
+            session.compose().expect("compose").row_text(0).trim_end(),
+            "I1 C2"
+        );
+        session.select_tab(1).expect("select tab 1");
+        assert_eq!(
+            session.compose().expect("compose").row_text(0).trim_end(),
+            "C1 I2"
+        );
+        session.select_tab(2).expect("select tab 2");
+        session.close_tab(2).expect("close tab 2");
+        assert_eq!(
+            session.compose().expect("compose").row_text(0).trim_end(),
+            "C1"
+        );
+        manager.close_session("tab-status").expect("close");
     }
 
     #[test]

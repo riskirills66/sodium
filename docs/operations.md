@@ -285,7 +285,9 @@ escapes):
 ## Status row and widgets
 
 The existing single cell-rendered row doubles as a tmux-like status line: `status.left` is drawn
-at the left edge, tabs follow it, and `status.right` is right-aligned. Without custom tab formats
+at the left edge, tabs follow it, and `status.right` is right-aligned. Status widgets refresh at
+most every 500 ms, but tab selection, closing and renaming refresh the active-tab indicator
+immediately. Without custom tab formats
 each tab shows `N:title` using its automatic title or `rename-tab` title (falling back to the
 ordinal alone) with the active tab reversed. When `tabs.format` or `tabs.current_format` is set,
 inactive tabs use `tabs.format`, the active tab uses `tabs.current_format` (falling back to the
