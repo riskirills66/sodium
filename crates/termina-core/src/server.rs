@@ -26,9 +26,49 @@ use crate::upload::{self, UploadError, UploadSink};
 
 const MAX_GRID_CELLS: u32 = 500_000;
 const VIEW_FULL_ROW_FALLBACK: usize = 4096;
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 type SharedWriter = Arc<Mutex<WriteHalf<Stream>>>;
+
+#[cfg(windows)]
+mod high_resolution_timer {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+        fn timeEndPeriod(period: u32) -> u32;
+    }
+
+    pub struct Guard;
+
+    impl Guard {
+        pub fn new() -> Self {
+            // SAFETY: winmm is always present on Windows; the period is restored on drop.
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            Self
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: balances the matching timeBeginPeriod call.
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod high_resolution_timer {
+    pub struct Guard;
+
+    impl Guard {
+        pub fn new() -> Self {
+            Self
+        }
+    }
+}
 
 /// The bound daemon server and its shared state.
 pub struct Server {
@@ -56,6 +96,7 @@ impl Server {
 
     /// Serve connections and pump PTYs until the last session closes (R77).
     pub async fn run(self) {
+        let _timer = high_resolution_timer::Guard::new();
         let Server { listener, shared } = self;
         let pump_shared = shared.clone();
         let pump_task = tokio::spawn(async move {
@@ -280,7 +321,6 @@ struct ClientState {
     last_cursor: Option<Cursor>,
     last_places: Vec<GraphicsPlace>,
     uploads: UploadSink,
-    last_frame: tokio::time::Instant,
 }
 
 impl ClientState {
@@ -298,7 +338,6 @@ impl ClientState {
             last_cursor: None,
             last_places: Vec::new(),
             uploads: UploadSink::new(upload),
-            last_frame: tokio::time::Instant::now(),
         }
     }
 
@@ -815,16 +854,9 @@ async fn handle_attach(
                     break;
                 }
                 if wake.dirty.swap(false, Ordering::SeqCst) {
-                    let next_frame = state.last_frame + FRAME_INTERVAL;
-                    if tokio::time::Instant::now() < next_frame {
-                        tokio::time::sleep_until(next_frame).await;
-                    }
                     if wake.stopped.load(Ordering::SeqCst) {
                         break;
                     }
-                    // Coalesce every pump tick that landed during the pacing wait.
-                    let _ = wake.dirty.swap(false, Ordering::SeqCst);
-                    state.last_frame = tokio::time::Instant::now();
                     if !refresh_attached(&mut state, &shared).await {
                         break;
                     }

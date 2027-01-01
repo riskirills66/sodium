@@ -3,12 +3,13 @@
 //! selection/copy, drop and clipboard uploads (R15–R18, R21, R23, R31–R33, R40, R64).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use termina_core::config::{Config, TabsPosition};
+use termina_core::config::{Config, Rgb, TabsPosition};
 use termina_core::keymap::{KeyChord, KeyMapper, Keymap, MapperState};
 use termina_core::server::{read_client_message, write_client_message};
 use termina_proto::{Command, KeyCode, Message, Mods, Resize, UploadResult};
@@ -121,7 +122,8 @@ const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
-const WM_TIMER: u32 = 0x0113;
+const WM_APP_UPDATE: u32 = 0x8001;
+const WM_APP_TICK: u32 = 0x8002;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -163,8 +165,6 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const GGI_MARK_NONEXISTING_GLYPH: u32 = 1;
 const MB_OK: u32 = 0x0000_0000;
 const MB_ICONERROR: u32 = 0x0000_0010;
-const TIMER_ID: usize = 1;
-const TIMER_INTERVAL_MS: u32 = 16;
 const LWA_ALPHA: u32 = 0x0000_0002;
 const SW_HIDE: i32 = 0;
 const FIXED_PITCH: u32 = 0x01;
@@ -212,7 +212,7 @@ unsafe extern "system" {
     fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> Lresult;
-    fn SetTimer(hwnd: Hwnd, id: usize, interval: u32, proc: *const c_void) -> usize;
+    fn PostMessageW(hwnd: Hwnd, message: u32, wparam: Wparam, lparam: Lparam) -> i32;
     fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
     fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> Hdc;
     fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
@@ -230,6 +230,11 @@ unsafe extern "system" {
     fn SetClipboardData(format: u32, memory: Hglobal) -> Hglobal;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
     fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmFlush() -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -254,7 +259,15 @@ unsafe extern "system" {
     ) -> Hfont;
     fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
     fn DeleteDC(hdc: Hdc) -> i32;
-    fn CreateCompatibleBitmap(hdc: Hdc, width: i32, height: i32) -> Hgdiobj;
+    fn CreateDIBSection(
+        hdc: Hdc,
+        info: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: *mut c_void,
+        offset: u32,
+    ) -> Hgdiobj;
+    fn GdiFlush() -> i32;
     fn BitBlt(
         dest: Hdc,
         x: i32,
@@ -316,11 +329,30 @@ struct BackBuffer {
     previous: Hgdiobj,
     width: i32,
     height: i32,
+    bits: *mut u32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    font: usize,
+    fg: u32,
+    bg: u32,
+    ch: u32,
+    width: u16,
+}
+
+struct GlyphBitmap {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+}
+
+const GLYPH_CACHE_LIMIT: usize = 4096;
+const GLYPH_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 impl Drop for BackBuffer {
     fn drop(&mut self) {
-        // SAFETY: handles were created by CreateCompatibleDC/CreateCompatibleBitmap.
+        // SAFETY: handles were created by CreateCompatibleDC/CreateDIBSection.
         unsafe {
             if !self.previous.is_null() {
                 SelectObject(self.dc, self.previous);
@@ -346,7 +378,9 @@ struct WindowState {
     cell_w: i32,
     cell_h: i32,
     fonts: BTreeMap<String, Hfont>,
-    glyph_fonts: BTreeMap<u16, Hfont>,
+    glyph_fonts: Vec<Hfont>,
+    glyph_cache: HashMap<GlyphKey, GlyphBitmap>,
+    glyph_cache_bytes: usize,
     backbuffer: Option<BackBuffer>,
     pending_dialog: Option<String>,
     error: Option<String>,
@@ -354,6 +388,7 @@ struct WindowState {
     next_upload_id: u32,
     dirty: bool,
     suppress_char: bool,
+    last_update: Option<Instant>,
 }
 
 impl WindowState {
@@ -381,7 +416,9 @@ impl WindowState {
             cell_w: i32::from(cw).max(1),
             cell_h: i32::from(ch).max(1),
             fonts: BTreeMap::new(),
-            glyph_fonts: BTreeMap::new(),
+            glyph_fonts: vec![std::ptr::null_mut(); 65_536],
+            glyph_cache: HashMap::new(),
+            glyph_cache_bytes: 0,
             backbuffer: None,
             pending_dialog: None,
             error: None,
@@ -389,6 +426,7 @@ impl WindowState {
             next_upload_id: 1,
             dirty: true,
             suppress_char: false,
+            last_update: None,
         }
     }
 
@@ -431,6 +469,17 @@ impl WindowState {
     }
 
     fn apply_message(&mut self, message: Message) {
+        if matches!(
+            message,
+            Message::Full(_)
+                | Message::Cells(_)
+                | Message::Cursor(_)
+                | Message::GraphicsImage(_)
+                | Message::GraphicsPlace(_)
+                | Message::GraphicsRemove(_)
+        ) {
+            self.last_update = Some(Instant::now());
+        }
         match message {
             Message::Full(full) => {
                 if self.grid.apply_full(&full).is_ok() {
@@ -494,41 +543,6 @@ impl WindowState {
         }));
     }
 
-    fn font_for(&mut self, hdc: Hdc, text: &str) -> Hfont {
-        let first = text.encode_utf16().next().unwrap_or(b' ' as u16);
-        if let Some(&font) = self.glyph_fonts.get(&first) {
-            return font;
-        }
-        let families = effective_font_families(&self.theme);
-        let font_height = -i32::from(self.theme.font_px());
-        let mut resolved: Hfont = std::ptr::null_mut();
-        for family in &families {
-            let font = *self
-                .fonts
-                .entry(family.clone())
-                .or_insert_with(|| create_named_font(family, font_height));
-            if font.is_null() {
-                continue;
-            }
-            // SAFETY: font and hdc are valid GDI handles; first is a single UTF-16 unit.
-            unsafe {
-                let previous = SelectObject(hdc, font);
-                let mut glyph = 0u16;
-                let result = if face_matches(hdc, family) {
-                    GetGlyphIndicesW(hdc, &first, 1, &mut glyph, GGI_MARK_NONEXISTING_GLYPH)
-                } else {
-                    u32::MAX
-                };
-                SelectObject(hdc, previous);
-                if result != u32::MAX && glyph != 0xFFFF {
-                    resolved = font;
-                    break;
-                }
-            }
-        }
-        self.glyph_fonts.insert(first, resolved);
-        resolved
-    }
 
     fn ensure_backbuffer(&mut self, reference: Hdc, width: i32, height: i32) -> bool {
         if self
@@ -544,11 +558,40 @@ impl WindowState {
         if dc.is_null() {
             return false;
         }
-        // SAFETY: reference is a valid DC and dimensions are positive.
-        let bitmap = unsafe { CreateCompatibleBitmap(reference, width, height) };
-        if bitmap.is_null() {
-            // SAFETY: dc was created above.
+        let info = BitmapInfo {
+            header: BitmapInfoHeader {
+                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                width,
+                height: -height,
+                planes: 1,
+                bit_count: 32,
+                compression: 0,
+                size_image: 0,
+                x_pels_per_meter: 0,
+                y_pels_per_meter: 0,
+                clr_used: 0,
+                clr_important: 0,
+            },
+            colors: [0],
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: reference is a valid DC, info is a valid DIB header and bits receives the pixel pointer.
+        let bitmap = unsafe {
+            CreateDIBSection(
+                reference,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if bitmap.is_null() || bits.is_null() {
+            // SAFETY: dc was created above; bitmap may need deletion.
             unsafe {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
                 DeleteDC(dc);
             }
             return false;
@@ -561,12 +604,15 @@ impl WindowState {
             previous,
             width,
             height,
+            bits: bits.cast::<u32>(),
         });
         true
     }
 
     fn clear_fonts(&mut self) {
-        self.glyph_fonts.clear();
+        self.glyph_fonts.fill(std::ptr::null_mut());
+        self.glyph_cache.clear();
+        self.glyph_cache_bytes = 0;
         for font in self.fonts.values().copied() {
             if !font.is_null() {
                 // SAFETY: every cached font handle came from CreateFontW and is not selected.
@@ -613,6 +659,25 @@ impl WindowState {
 
 thread_local! {
     static WINDOW_STATE: RefCell<Option<WindowState>> = const { RefCell::new(None) };
+}
+
+static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+static UPDATE_POSTED: AtomicBool = AtomicBool::new(false);
+static TICK_POSTED: AtomicBool = AtomicBool::new(false);
+static TICK_STOP: AtomicBool = AtomicBool::new(false);
+
+fn wake_window() {
+    let hwnd = WINDOW_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+    if !UPDATE_POSTED.swap(true, Ordering::AcqRel) {
+        // SAFETY: hwnd is checked non-null and the custom message needs no storage.
+        let posted = unsafe { PostMessageW(hwnd as Hwnd, WM_APP_UPDATE, 0, 0) };
+        if posted == 0 {
+            UPDATE_POSTED.store(false, Ordering::Release);
+        }
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -802,6 +867,7 @@ where
                     if reader_tx.send(ModelUpdate::Message(message)).await.is_err() {
                         break;
                     }
+                    wake_window();
                 }
                 Ok(None) => {
                     let _ = reader_tx
@@ -809,6 +875,7 @@ where
                             "connection lost: server closed the connection".to_string(),
                         )))
                         .await;
+                    wake_window();
                     break;
                 }
                 Err(error) => {
@@ -817,6 +884,7 @@ where
                             "connection lost: {error}"
                         ))))
                         .await;
+                    wake_window();
                     break;
                 }
             }
@@ -831,6 +899,7 @@ where
                         "connection lost: {error}"
                     ))))
                     .await;
+                wake_window();
                 break;
             }
         }
@@ -907,6 +976,7 @@ fn run_window_loop(
             "native window init failed".to_string(),
         ));
     }
+    WINDOW_HWND.store(hwnd as isize, Ordering::Release);
     detach_exclusive_console();
     unsafe {
         if ex_style & chrome::WS_EX_LAYERED != 0 {
@@ -915,9 +985,31 @@ fn run_window_loop(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
         DragAcceptFiles(hwnd, 1);
-        let _ = SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, std::ptr::null());
     }
     resize_and_send(hwnd);
+    wake_window();
+    TICK_STOP.store(false, Ordering::Release);
+    let tick_hwnd = hwnd as usize;
+    let tick_thread = std::thread::spawn(move || {
+        while !TICK_STOP.load(Ordering::Acquire) {
+            // SAFETY: DwmFlush is valid on any thread and returns an HRESULT.
+            let hr = unsafe { DwmFlush() };
+            if TICK_STOP.load(Ordering::Acquire) {
+                break;
+            }
+            if hr < 0 {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            if !TICK_POSTED.swap(true, Ordering::AcqRel) {
+                // SAFETY: the window handle is checked for validity by PostMessageW.
+                let posted = unsafe { PostMessageW(tick_hwnd as Hwnd, WM_APP_TICK, 0, 0) };
+                if posted == 0 {
+                    TICK_POSTED.store(false, Ordering::Release);
+                    break;
+                }
+            }
+        }
+    });
 
     let mut msg = Msg {
         hwnd: std::ptr::null_mut(),
@@ -934,6 +1026,9 @@ fn run_window_loop(
             let _ = DispatchMessageW(&msg);
         }
     }
+    TICK_STOP.store(true, Ordering::Release);
+    let _ = tick_thread.join();
+    TICK_POSTED.store(false, Ordering::Release);
     let error = WINDOW_STATE.with(|cell| cell.borrow_mut().take().and_then(|state| state.error));
     match error {
         Some(message) => Err(GuiError::Failed(message)),
@@ -948,6 +1043,48 @@ fn resize_and_send(hwnd: Hwnd) {
             state.resize_client(hwnd);
         }
     });
+}
+
+fn apply_pending_updates(hwnd: Hwnd) -> Option<String> {
+    UPDATE_POSTED.store(false, Ordering::Release);
+    let mut show_dialog = None;
+    let mut should_quit = false;
+    WINDOW_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        while let Ok(update) = state.updates_rx.try_recv() {
+            match update {
+                ModelUpdate::Message(message) => state.apply_message(message),
+                ModelUpdate::Closed(result) => {
+                    if let Err(detail) = result {
+                        state.error = Some(detail);
+                        state.should_quit = true;
+                    }
+                }
+            }
+        }
+        if let Some(dialog) = state.pending_dialog.take() {
+            show_dialog = Some(dialog);
+        }
+        if state.should_quit {
+            should_quit = true;
+        } else if state.dirty {
+            state.dirty = false;
+            // SAFETY: hwnd is valid while the window procedure runs.
+            unsafe {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+    });
+    if should_quit {
+        // SAFETY: hwnd is valid while the window procedure runs.
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+    show_dialog
 }
 
 unsafe extern "system" fn window_proc(
@@ -970,6 +1107,8 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_DESTROY => {
+                WINDOW_HWND.store(0, Ordering::Release);
+                UPDATE_POSTED.store(false, Ordering::Release);
                 PostQuitMessage(0);
                 0
             }
@@ -979,38 +1118,24 @@ unsafe extern "system" fn window_proc(
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 0
             }
-            WM_TIMER => {
-                let mut show_dialog: Option<String> = None;
-                WINDOW_STATE.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    let Some(state) = borrow.as_mut() else {
-                        return;
-                    };
-                    while let Ok(update) = state.updates_rx.try_recv() {
-                        match update {
-                            ModelUpdate::Message(message) => state.apply_message(message),
-                            ModelUpdate::Closed(result) => {
-                                if let Err(detail) = result {
-                                    state.error = Some(detail);
-                                    state.should_quit = true;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(dialog) = state.pending_dialog.take() {
-                        show_dialog = Some(dialog);
-                    }
-                    if state.should_quit {
-                        DestroyWindow(hwnd);
-                    } else if state.dirty {
-                        state.dirty = false;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                });
-                if let Some(dialog) = show_dialog {
+            WM_APP_UPDATE => {
+                if let Some(dialog) = apply_pending_updates(hwnd) {
                     let title = wide("termina");
                     let text = wide(&dialog);
                     MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+                }
+                0
+            }
+            WM_APP_TICK => {
+                TICK_POSTED.store(false, Ordering::Release);
+                let active = WINDOW_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .and_then(|state| state.last_update)
+                        .is_some_and(|updated| updated.elapsed() < Duration::from_millis(120))
+                });
+                if active {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 0
             }
@@ -1390,18 +1515,21 @@ fn paint_window(hwnd: Hwnd) {
             return;
         };
         if state.ensure_backbuffer(hdc, width, height) {
-            let memory = state
-                .backbuffer
-                .as_ref()
-                .map(|backbuffer| backbuffer.dc)
-                .unwrap_or(hdc);
-            paint_state(memory, hwnd, state);
+            let (memory, bits, pitch) = match state.backbuffer.as_ref() {
+                Some(backbuffer) => (
+                    backbuffer.dc,
+                    backbuffer.bits,
+                    backbuffer.width.max(1) as usize,
+                ),
+                None => (hdc, std::ptr::null_mut(), 0),
+            };
+            paint_state(memory, hwnd, state, bits, pitch);
             // SAFETY: both DCs and client dimensions are valid for this paint cycle.
             unsafe {
                 let _ = BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
             }
         } else {
-            paint_state(hdc, hwnd, state);
+            paint_state(hdc, hwnd, state, std::ptr::null_mut(), 0);
         }
     });
     unsafe {
@@ -1420,43 +1548,36 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState) {
         FillRect(hdc, &client, brush);
         DeleteObject(brush);
         SetBkMode(hdc, TRANSPARENT);
+        if !dib_bits.is_null() {
+            GdiFlush();
+        }
     }
     let spans: Vec<(u16, u16, u16)> = state.selection.map(selection::spans).unwrap_or_default();
     let cell_w = state.cell_w.max(1);
     let cell_h = state.cell_h.max(1);
     let cols = state.grid.cols;
     let rows = state.grid.rows;
-    for row in 0..rows {
-        for col in 0..cols {
-            let Some(cell) = state.grid.cell(row, col).cloned() else {
-                continue;
-            };
-            if cell.width == 0 {
-                continue;
-            }
-            let mut fg = resolve_color(cell.fg, &state.theme.palette, state.theme.foreground);
-            let mut bg = resolve_color(cell.bg, &state.theme.palette, state.theme.background);
-            if cell.attrs & termina_proto::attrs::REVERSE != 0 {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            let selected = spans
-                .iter()
-                .any(|(span_row, start, end)| *span_row == row && col >= *start && col <= *end);
-            let bg_color = if selected { state.theme.selection } else { bg };
-            let x = i32::from(col) * cell_w;
-            let y = i32::from(row) * cell_h;
-            let rect = Rect {
-                left: x,
-                top: y,
-                right: x + cell_w,
-                bottom: y + cell_h,
-            };
-            if selected || bg_color != state.theme.background {
-                // SAFETY: GDI handles and rect are valid for the paint cycle.
-                unsafe {
-                    let brush = CreateSolidBrush(rgb_ref(bg_color));
-                    FillRect(hdc, &rect, brush);
-                    DeleteObject(brush);
+    {
+        let WindowState {
+            grid,
+            theme,
+            fonts,
+            glyph_fonts,
+            glyph_cache,
+            glyph_cache_bytes,
+            ..
+        } = state;
+        let has_dib = !dib_bits.is_null();
+        let mut selected_font: Hfont = std::ptr::null_mut();
+        let mut previous_font: Hfont = std::ptr::null_mut();
+        let mut last_color = u32::MAX;
+        for row in 0..rows {
+            for col in 0..cols {
+                let Some(cell) = grid.cell(row, col) else {
+                    continue;
+                };
+                if cell.width == 0 {
+                    continue;
                 }
             }
             // SAFETY: hdc is valid for the paint cycle.
@@ -1471,17 +1592,128 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState) {
                     let previous = if font.is_null() {
                         std::ptr::null_mut()
                     } else {
-                        SelectObject(hdc, font)
-                    };
-                    TextOutW(hdc, x, y, units.as_ptr(), units.len() as i32);
-                    if !previous.is_null() {
-                        SelectObject(hdc, previous);
+                        let rect = Rect {
+                            left: x,
+                            top: y,
+                            right: x + cell_w * i32::from(cell.width.max(1)),
+                            bottom: y + cell_h,
+                        };
+                        // SAFETY: GDI handles and rect are valid for the paint cycle.
+                        unsafe {
+                            let brush = CreateSolidBrush(rgb_ref(bg_color));
+                            FillRect(hdc, &rect, brush);
+                            DeleteObject(brush);
+                        }
+                    }
+                }
+                if cell.text.is_empty() || cell.text == " " {
+                    continue;
+                }
+                let mut chars = cell.text.chars();
+                let first_char = chars.next();
+                let single = first_char.is_some() && chars.next().is_none();
+                if has_dib && single {
+                    let ch = first_char.expect("checked above");
+                    let mut encoded = [0u16; 2];
+                    let units = ch.encode_utf16(&mut encoded);
+                    let font = glyph_font(theme, fonts, glyph_fonts, hdc, units[0]);
+                    if !font.is_null() {
+                        let fg_ref = rgb_ref(fg);
+                        let bg_ref = rgb_ref(bg_color);
+                        let key = GlyphKey {
+                            font: font as usize,
+                            fg: fg_ref,
+                            bg: bg_ref,
+                            ch: ch as u32,
+                            width: u16::from(cell.width),
+                        };
+                        if let Some(glyph) = glyph_cache.get(&key) {
+                            copy_glyph_bitmap(
+                                dib_bits,
+                                dib_pitch_pixels,
+                                x as usize,
+                                y as usize,
+                                glyph,
+                            );
+                            continue;
+                        }
+                        let bytes = usize::from(cell.width.max(1))
+                            .saturating_mul(cell_w as usize)
+                            .saturating_mul(cell_h as usize)
+                            .saturating_mul(4);
+                        if glyph_cache.len() < GLYPH_CACHE_LIMIT
+                            && *glyph_cache_bytes + bytes <= GLYPH_CACHE_MAX_BYTES
+                            && let Some(glyph) = render_glyph_bitmap(
+                                hdc,
+                                font,
+                                ch,
+                                cell_w.saturating_mul(i32::from(cell.width.max(1))),
+                                cell_h,
+                                fg_ref,
+                                bg_ref,
+                            )
+                        {
+                            copy_glyph_bitmap(
+                                dib_bits,
+                                dib_pitch_pixels,
+                                x as usize,
+                                y as usize,
+                                &glyph,
+                            );
+                            *glyph_cache_bytes += glyph.pixels.len() * 4;
+                            glyph_cache.insert(key, glyph);
+                            continue;
+                        }
+                    }
+                }
+                let first = cell.text.encode_utf16().next().unwrap_or(b' ' as u16);
+                let font = glyph_font(theme, fonts, glyph_fonts, hdc, first);
+                let color = rgb_ref(fg);
+                // SAFETY: hdc and the RGB color are valid for the paint cycle.
+                unsafe {
+                    if color != last_color {
+                        SetTextColor(hdc, color);
+                        last_color = color;
+                    }
+                    if !font.is_null() && font != selected_font {
+                        let previous = SelectObject(hdc, font);
+                        if selected_font.is_null() {
+                            previous_font = previous;
+                        }
+                        selected_font = font;
+                    }
+                    let mut stack = [0u16; 32];
+                    let mut len = 0usize;
+                    let mut overflow = false;
+                    for unit in cell.text.encode_utf16() {
+                        if len == stack.len() {
+                            overflow = true;
+                            break;
+                        }
+                        stack[len] = unit;
+                        len += 1;
+                    }
+                    if overflow {
+                        let units: Vec<u16> = cell.text.encode_utf16().collect();
+                        TextOutW(hdc, x, y, units.as_ptr(), units.len() as i32);
+                    } else {
+                        TextOutW(hdc, x, y, stack.as_ptr(), len as i32);
                     }
                 }
             }
         }
+        if !selected_font.is_null() {
+            // SAFETY: previous_font is the DC's selection before font switching.
+            unsafe {
+                SelectObject(hdc, previous_font);
+            }
+        }
     }
     // Kitty graphics composited at cell coordinates, clipped to each pane rectangle.
+    if state.graphics.images.is_empty() {
+        paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
+        return;
+    }
     let panes = state.panes();
     let content = state.content_rect();
     let visible = state.graphics.visible_placements(&panes, content);
@@ -1552,6 +1784,18 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState) {
             );
         }
     }
+    paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
+}
+
+fn paint_cursor(
+    hdc: Hdc,
+    state: &WindowState,
+    cell_w: i32,
+    cell_h: i32,
+    rows: u16,
+    cols: u16,
+    cursor_color: u32,
+) {
     if let Some(cursor) = state.grid.cursor.as_ref()
         && cursor.visible
         && cursor.row < rows
@@ -1628,6 +1872,46 @@ mod tests {
         let (width, height) = measure_cell_px(&theme).expect("GDI font measurement");
         assert!(width > 0);
         assert!(height >= theme.font_px());
+    }
+
+    #[test]
+    fn glyph_bitmap_renders_foreground_and_background() {
+        let theme = Theme::from_config(&Config::default());
+        let (cell_w, cell_h) = measure_cell_px(&theme).expect("GDI font measurement");
+        // SAFETY: a memory DC and a font handle are created and released in this test.
+        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+        assert!(!dc.is_null());
+        let family = effective_font_families(&theme)
+            .into_iter()
+            .next()
+            .expect("font families are never empty");
+        let font = create_named_font(&family, -i32::from(theme.font_px()));
+        assert!(!font.is_null());
+        let glyph = render_glyph_bitmap(
+            dc,
+            font,
+            'M',
+            i32::from(cell_w),
+            i32::from(cell_h),
+            rgb_ref(theme.foreground),
+            rgb_ref(theme.background),
+        )
+        .expect("glyph bitmap");
+        assert_eq!(glyph.width, usize::from(cell_w));
+        assert_eq!(glyph.height, usize::from(cell_h));
+        assert_eq!(glyph.pixels.len(), glyph.width * glyph.height);
+        assert!(
+            glyph
+                .pixels
+                .iter()
+                .any(|pixel| *pixel != rgb_dib(theme.background)),
+            "glyph pixels must differ from the background"
+        );
+        // SAFETY: dc and font are owned handles created above and no longer selected.
+        unsafe {
+            DeleteObject(font);
+            DeleteDC(dc);
+        }
     }
 
     #[test]
