@@ -584,10 +584,7 @@ impl Session {
     }
 
     /// Graphics removal events after `seq`, with the session's latest sequence number.
-    pub fn graphics_removes_since(
-        &self,
-        seq: u64,
-    ) -> (Vec<sodium_proto::GraphicsRemove>, u64) {
+    pub fn graphics_removes_since(&self, seq: u64) -> (Vec<sodium_proto::GraphicsRemove>, u64) {
         let removes = self
             .graphics_removes
             .iter()
@@ -610,7 +607,8 @@ impl Session {
     fn push_graphics_removes(&mut self, removes: Vec<sodium_proto::GraphicsRemove>) {
         for remove in removes {
             self.graphics_removes_seq += 1;
-            self.graphics_removes.push((self.graphics_removes_seq, remove));
+            self.graphics_removes
+                .push((self.graphics_removes_seq, remove));
         }
     }
 
@@ -2164,7 +2162,9 @@ mod tests {
         assert!(manager.session("work").unwrap().is_attached());
 
         // Control-created sessions start unattached and are not viewers (R20).
-        manager.new_session("control", 80, 24).expect("control session");
+        manager
+            .new_session("control", 80, 24)
+            .expect("control session");
         assert!(!manager.session("control").unwrap().is_attached());
         manager.close_session("work").expect("close");
         manager.close_session("control").expect("close");
@@ -2992,7 +2992,10 @@ mod tests {
             .terminal_mut()
             .scroll_metrics()
             .expect("scroll metrics");
-        assert!(scrollback_rows > 10, "expected scrollback, got {scrollback_rows}");
+        assert!(
+            scrollback_rows > 10,
+            "expected scrollback, got {scrollback_rows}"
+        );
 
         let grid_text = |grid: &ComposedGrid| {
             (0..grid.rows)
@@ -3030,7 +3033,10 @@ mod tests {
                 .compose_at_scroll(Some(top_row))
                 .expect("scrolled compose after output"),
         );
-        assert_eq!(pinned, pinned_again, "pinned rows must not move on new output");
+        assert_eq!(
+            pinned, pinned_again,
+            "pinned rows must not move on new output"
+        );
         let new_bottom = grid_text(&session.compose_at_scroll(None).expect("bottom compose"));
         assert!(new_bottom.contains("scroll-line-61"), "{new_bottom}");
 
@@ -3069,7 +3075,9 @@ mod tests {
         session.select_tab(1).expect("select tab 1");
         assert!(session.view_epoch() > epoch);
         let epoch = session.view_epoch();
-        session.select_tab(second.tab_index).expect("select new tab");
+        session
+            .select_tab(second.tab_index)
+            .expect("select new tab");
         assert!(session.view_epoch() > epoch);
         manager.close_session("scroll").expect("close");
     }

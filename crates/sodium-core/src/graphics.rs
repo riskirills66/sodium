@@ -373,10 +373,7 @@ impl GraphicsStore {
     }
 
     /// Chunked `GraphicsImage` messages for images not yet sent to this viewer.
-    pub fn pending_image_frames(
-        &mut self,
-        sent: &mut HashSet<u32>,
-    ) -> Vec<proto::GraphicsImage> {
+    pub fn pending_image_frames(&mut self, sent: &mut HashSet<u32>) -> Vec<proto::GraphicsImage> {
         let ids: Vec<u32> = self.images.keys().copied().collect();
         let mut frames = Vec::new();
         for id in ids {

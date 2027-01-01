@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sodium_proto::{
-    Cell, Cells, CellMetrics, Command, ControlResult, ControlValue, Cursor, Error, Full,
+    Cell, CellMetrics, Cells, Command, ControlResult, ControlValue, Cursor, Error, Full,
     GraphicsImage, GraphicsPlace, GraphicsRemove, Hello, HelloOk, MAX_FRAME_LEN,
     MAX_UPLOAD_CHUNK_LEN, Message, MouseTracking, PROTOCOL_VERSION, ProtoError, RowUpdate,
     UploadResult, ViewportMetrics, decode_frame, encode_frame, error_code, tabs_position,
@@ -139,6 +139,15 @@ impl Server {
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 _ = shared.shutdown.notified() => break,
+            }
+        }
+        // Let terminating connections flush their final frames before aborting idle ones.
+        let grace = tokio::time::sleep(Duration::from_millis(50));
+        tokio::pin!(grace);
+        while !tasks.is_empty() {
+            tokio::select! {
+                _ = &mut grace => break,
+                Some(_) = tasks.join_next() => {}
             }
         }
         tasks.abort_all();
@@ -525,12 +534,14 @@ impl ClientWake {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.notify.notify_one();
         let frame = encode_frame(&message);
-        let mut writer = self.writer.lock().await;
-        let _ = writer.write_all(&frame).await;
-        let _ = writer.flush().await;
-        let _ = writer.shutdown().await;
+        {
+            let mut writer = self.writer.lock().await;
+            let _ = writer.write_all(&frame).await;
+            let _ = writer.flush().await;
+            let _ = writer.shutdown().await;
+        }
+        self.notify.notify_one();
     }
 }
 
@@ -1057,17 +1068,17 @@ async fn handle_attach(
             Err(error) => Err(error),
         }
     };
-    let (created, viewer_id, removes_seq, grid, removes, images, places, mouse_tracking) = match initial
-    {
-        Ok(value) => value,
-        Err(error) => {
-            let (code, message) = session_error_to_proto(&error);
-            let _ = wake
-                .write_messages(&[Message::Error(Error::new(code, message))])
-                .await;
-            return Ok(());
-        }
-    };
+    let (created, viewer_id, removes_seq, grid, removes, images, places, mouse_tracking) =
+        match initial {
+            Ok(value) => value,
+            Err(error) => {
+                let (code, message) = session_error_to_proto(&error);
+                let _ = wake
+                    .write_messages(&[Message::Error(Error::new(code, message))])
+                    .await;
+                return Ok(());
+            }
+        };
     let upload = shared
         .upload
         .lock()
@@ -3026,7 +3037,10 @@ mod tests {
             if !text.trim().is_empty() {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "shell prompt timeout");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "shell prompt timeout"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3104,7 +3118,10 @@ mod tests {
         );
 
         // Scroll is clamped to the available scrollback (R17).
-        a.send(Message::Scroll { delta_lines: 100_000 }).await;
+        a.send(Message::Scroll {
+            delta_lines: 100_000,
+        })
+        .await;
         let top = a.recv_view().await;
         assert_ne!(top, live);
         a.send(Message::Scroll { delta_lines: 1 }).await;
@@ -3115,7 +3132,10 @@ mod tests {
                 .all(|m| !matches!(m, Message::Cells(_) | Message::Full(_))),
             "scroll beyond the top must clamp"
         );
-        a.send(Message::Scroll { delta_lines: -100_000 }).await;
+        a.send(Message::Scroll {
+            delta_lines: -100_000,
+        })
+        .await;
         let bottom = a.recv_view().await;
         assert!(bottom.contains("new-output-80"), "{bottom}");
         a.send(Message::Scroll { delta_lines: -1 }).await;
@@ -3152,6 +3172,232 @@ mod tests {
         )
         .await;
         drop((a, b));
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    async fn wait_prompt(shared: &Shared, session: &str) -> u32 {
+        let pane = {
+            let manager = shared.sessions.manager().lock().await;
+            manager.session(session).expect("session").active_pane_id()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let session = manager.session_mut(session).expect("session");
+                pane_text(session, pane)
+            };
+            if !text.trim().is_empty() {
+                return pane;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "shell prompt timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_view_contains(viewer: &mut ViewerClient, needle: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for view containing '{needle}'"
+            );
+            match tokio::time::timeout(remaining, viewer.recv_view()).await {
+                Ok(text) if text.contains(needle) => return text,
+                Ok(_) => {}
+                Err(_) => panic!("timed out waiting for view containing '{needle}'"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn server_viewer_second_attach_shares_cells_and_input() {
+        let endpoint = unique_endpoint("viewer-shared");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+
+        // Attaching to an absent name creates a session with one tab and one pane (R22).
+        let mut a = ViewerClient::connect(&endpoint, "shared", 30, 8, false).await;
+        {
+            let manager = shared.sessions.manager().lock().await;
+            let session = manager.session("shared").expect("created session");
+            assert_eq!(session.tab_count(), 1);
+            assert_eq!(session.total_panes(), 1);
+        }
+        let pane = wait_prompt(&shared, "shared").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        a.drain();
+
+        let mut b = ViewerClient::connect(&endpoint, "shared", 30, 8, false).await;
+        b.drain();
+
+        // Both attached viewers render the same cells (R1, R2).
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let terminal = manager
+                .session_mut("shared")
+                .expect("session")
+                .pane_mut(pane)
+                .expect("pane")
+                .terminal_mut();
+            terminal.feed(b"\r\nshared-cell-text\r\n");
+        }
+        shared.notify_session("shared");
+        let view_a = a.recv_view().await;
+        let view_b = b.recv_view().await;
+        assert!(view_a.contains("shared-cell-text"), "{view_a}");
+        assert_eq!(view_a, view_b);
+
+        // Input from B is applied once and shown to both viewers (R3).
+        b.send(Message::Input {
+            bytes: b"echo shared-input-marker\r".to_vec(),
+        })
+        .await;
+        let view_a = wait_view_contains(&mut a, "shared-input-marker").await;
+        let view_b = wait_view_contains(&mut b, "shared-input-marker").await;
+        assert!(view_a.contains("shared-input-marker"));
+        assert!(view_b.contains("shared-input-marker"));
+
+        // Control still works alongside viewers and sees the session attached (R20).
+        let mut control_stream = open_control(&endpoint).await;
+        match control_ok(&mut control_stream, 1, ControlAction::SessionList).await {
+            ControlValue::Sessions(infos) => {
+                assert_eq!(infos.len(), 1);
+                assert_eq!(infos[0].name, "shared");
+                assert!(infos[0].attached);
+            }
+            other => panic!("unexpected sessions: {other:?}"),
+        }
+        match control_ok(
+            &mut control_stream,
+            2,
+            ControlAction::PaneList {
+                session: "shared".to_string(),
+            },
+        )
+        .await
+        {
+            ControlValue::Panes(panes) => assert_eq!(panes.len(), 1),
+            other => panic!("unexpected panes: {other:?}"),
+        }
+
+        control_ok(
+            &mut control_stream,
+            3,
+            ControlAction::SessionKill {
+                name: "shared".to_string(),
+            },
+        )
+        .await;
+        drop((a, b));
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_viewer_session_end_reaches_every_viewer() {
+        let endpoint = unique_endpoint("viewer-end");
+        let (handle, _shared) = start_server(&endpoint, default_config()).await;
+        let mut a = ViewerClient::connect(&endpoint, "ending", 30, 8, false).await;
+        let mut b = ViewerClient::connect(&endpoint, "ending", 30, 8, false).await;
+
+        // Closing the last tab ends the session and disconnects every viewer (R10).
+        a.send(Message::Command(Command::CloseTab)).await;
+        for viewer in [&mut a, &mut b] {
+            match viewer.recv_until(|m| matches!(m, Message::Error(_))).await {
+                Message::Error(error) => {
+                    assert_eq!(error.code, error_code::SESSION_ENDED);
+                    assert_eq!(error.message, "session ended");
+                }
+                other => panic!("expected session ended error, got {other:?}"),
+            }
+        }
+        drop((a, b));
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_viewer_control_list_and_protocol_guard() {
+        let endpoint = unique_endpoint("viewer-guard");
+        let (handle, _shared) = start_server(&endpoint, default_config()).await;
+
+        let _a = ViewerClient::connect(&endpoint, "guarded", 30, 8, false).await;
+        let mut control_stream = open_control(&endpoint).await;
+        match control_ok(&mut control_stream, 1, ControlAction::SessionList).await {
+            ControlValue::Sessions(infos) => {
+                assert_eq!(infos.len(), 1);
+                assert_eq!(infos[0].name, "guarded");
+                assert!(infos[0].attached);
+            }
+            other => panic!("unexpected sessions: {other:?}"),
+        }
+        let _b = ViewerClient::connect(&endpoint, "guarded", 30, 8, false).await;
+
+        // A wrong protocol version is rejected and leaves viewers attached (R21).
+        let mut wrong = connect(&endpoint).await;
+        send(
+            &mut wrong,
+            Message::Hello(Hello {
+                version: 99,
+                session: "guarded".to_string(),
+                cols: 30,
+                rows: 8,
+                cell_metrics: CellMetrics::default(),
+                viewport: ViewportMetrics::default(),
+                tabs_position: tabs_position::TOP,
+                kitty_graphics: false,
+            }),
+        )
+        .await;
+        match recv(&mut wrong).await.expect("version error") {
+            Message::Error(error) => {
+                assert_eq!(error.code, error_code::BAD_HANDSHAKE);
+                assert_eq!(error.message, "unsupported protocol version 99");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+        drop(wrong);
+        match control_ok(&mut control_stream, 2, ControlAction::SessionList).await {
+            ControlValue::Sessions(infos) => assert!(infos[0].attached),
+            other => panic!("unexpected sessions: {other:?}"),
+        }
+        control_ok(
+            &mut control_stream,
+            3,
+            ControlAction::TabList {
+                session: "guarded".to_string(),
+            },
+        )
+        .await;
+
+        // `attached` stays true until the last viewer leaves (R20, R9).
+        drop(_a);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match control_ok(&mut control_stream, 4, ControlAction::SessionList).await {
+            ControlValue::Sessions(infos) => assert!(infos[0].attached),
+            other => panic!("unexpected sessions: {other:?}"),
+        }
+        drop(_b);
+        wait_session_attached(&endpoint, "guarded", false).await;
+        control_ok(
+            &mut control_stream,
+            5,
+            ControlAction::SessionKill {
+                name: "guarded".to_string(),
+            },
+        )
+        .await;
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("daemon exits")
@@ -3226,9 +3472,7 @@ mod tests {
         assert!(
             d.drain().iter().all(|m| !matches!(
                 m,
-                Message::GraphicsImage(_)
-                    | Message::GraphicsPlace(_)
-                    | Message::GraphicsRemove(_)
+                Message::GraphicsImage(_) | Message::GraphicsPlace(_) | Message::GraphicsRemove(_)
             )),
             "non-graphics viewer received graphics messages"
         );
@@ -3349,7 +3593,10 @@ mod tests {
             if position == TabsPosition::Bottom {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "tabs position not applied");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "tabs position not applied"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         a.recv_until(|m| matches!(m, Message::Cells(_) | Message::Full(_)))
