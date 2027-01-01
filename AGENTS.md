@@ -1,4 +1,4 @@
-# termina — Code Style and Standards
+# sodium — Code Style and Standards
 
 This repository runs a closed loop: memory before reading, claims before editing, skills for
 procedures, specs for features, worktree lanes for parallel work, docs for rules and rationale.
@@ -84,42 +84,42 @@ the pages, never replaces one.
 ## Workspace Crate Map
 
 Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at version
-`0.1.0` for the v0.1 release. Binaries `termina` and `terminad` live in `crates/termina-cli`.
+`0.1.0` for the v0.1 release. Binaries `sodium` and `sodiumd` live in `crates/sodium-cli`.
 
 |Crate|Owns|
 |---|---|
-|`crates/termina-ghostty-sys`|Pinned libghostty-vt source build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. No workspace dependency; the only crate that calls libghostty.|
-|`crates/termina-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
-|`crates/termina-core`|Config load/validation (including Lua overrides/plugins via `lua.rs`), shell resolution, session names, PTY/ConPTY with process-group signals, session/tab/BSP state, status row (`status.rs`), tmux-like command dispatch (`command.rs`), compositor, keymap, Kitty image store, upload sink, headless control, coalescing server and transports.|
-|`crates/termina-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
-|`crates/termina-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, drag selection and copy, drop/clipboard upload capture.|
-|`crates/termina-cli`|Bins `termina` and `terminad`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, headless `session`/`tab`/`pane` control and plain output.|
+|`crates/sodium-ghostty-sys`|Pinned libghostty-vt source build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. No workspace dependency; the only crate that calls libghostty.|
+|`crates/sodium-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
+|`crates/sodium-core`|Config load/validation (including Lua overrides/plugins via `lua.rs`), shell resolution, session names, PTY/ConPTY with process-group signals, session/tab/BSP state, status row (`status.rs`), tmux-like command dispatch (`command.rs`), compositor, keymap, Kitty image store, upload sink, headless control, coalescing server and transports.|
+|`crates/sodium-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
+|`crates/sodium-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, drag selection and copy, drop/clipboard upload capture.|
+|`crates/sodium-cli`|Bins `sodium` and `sodiumd`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, headless `session`/`tab`/`pane` control and plain output.|
 
 ## Dependencies
 
 The dependency list is exhaustive; adding a crate needs an explicit ask. Std comes first.
 
-- `tokio` — async IPC, PTY/process IO, signals and timers in `termina-core`, `termina-tui`,
-  `termina-gui` and `termina-cli`.
+- `tokio` — async IPC, PTY/process IO, signals and timers in `sodium-core`, `sodium-tui`,
+  `sodium-gui` and `sodium-cli`.
 - `toml`, `sha2` and `mlua` (`lua54`, `vendored`, `send`) — hand-validated config parsing,
   SHA-256 upload integrity, and local Lua config overrides/plugin commands and status widgets in
-  `termina-core`. Lua is embedded from the vendored source; no system Lua is required.
-- `png` — libghostty's Kitty PNG decode callback in `termina-ghostty-sys` and clipboard bitmap
-  encoding in `termina-gui`.
-- `portable-pty` — Unix PTY and Windows ConPTY creation/resize/child handling in `termina-core`.
-- `nix` — Unix-only process-group signalling for pane and session close in `termina-core`.
+  `sodium-core`. Lua is embedded from the vendored source; no system Lua is required.
+- `png` — libghostty's Kitty PNG decode callback in `sodium-ghostty-sys` and clipboard bitmap
+  encoding in `sodium-gui`.
+- `portable-pty` — Unix PTY and Windows ConPTY creation/resize/child handling in `sodium-core`.
+- `nix` — Unix-only process-group signalling for pane and session close in `sodium-core`.
 - `windows` — Windows-only Win32 window, GDI rendering, keyboard, clipboard, drop and shell APIs
-  in `termina-gui`.
+  in `sodium-gui`.
 - `gtk4` — declared in workspace dependencies for the later Linux native client; unused in v0.1.
 - Pinned build inputs: Ghostty `v1.4.0` at commit `83fb95624b0439ee660c2679b43b38c8b63769cd`
-  vendored as a git submodule at `crates/termina-ghostty-sys/vendor/ghostty`, built as
+  vendored as a git submodule at `crates/sodium-ghostty-sys/vendor/ghostty`, built as
   `libghostty-vt` with Zig `0.17.0`. Repo, tag, commit, Zig version and library name live in
-  `crates/termina-ghostty-sys/LIBGHOSTTY_PIN`; generated bindings are checked in at
-  `crates/termina-ghostty-sys/src/bindings.rs`.
+  `crates/sodium-ghostty-sys/LIBGHOSTTY_PIN`; generated bindings are checked in at
+  `crates/sodium-ghostty-sys/src/bindings.rs`.
 
 ## Milestones
 
-- **v0.1 (shipped scope):** `terminad`, pinned libghostty-vt engine, tabs with BSP panes,
+- **v0.1 (shipped scope):** `sodiumd`, pinned libghostty-vt engine, tabs with BSP panes,
   cell-rendered tab bar, TUI client with pane-clipped Kitty forwarding, headless
   `session`/`tab`/`pane` CLI control, SSH bridge, and a minimal Windows native client (Win32
   standard title bar, GDI grid rendering, native Kitty compositing, selection/copy, drop/paste
@@ -131,18 +131,18 @@ The dependency list is exhaustive; adding a crate needs an explicit ask. Std com
 
 ## Product Stance — Simple but Capable, Not Agentic
 
-`termina` is deliberately simple in surface and capable in what a terminal user needs: tabs, panes,
+`sodium` is deliberately simple in surface and capable in what a terminal user needs: tabs, panes,
 a single cell-rendered status/tab row, config, Kitty graphics, remote upload, a tmux-like command
 prompt and optional local Lua config/plugins. Keep the interface and codebase small; every feature
 must justify its screen space and complexity against a concrete terminal-user need.
 
-- **Never call it agentic.** `termina` is not an "agentic terminal multiplexer". Do not describe
+- **Never call it agentic.** `sodium` is not an "agentic terminal multiplexer". Do not describe
   it that way in docs, strings or comments, and do not add AI agents, agent orchestration,
   prompt/chat panes, workflow dashboards, plugin marketplaces or cloud accounts. Local Lua
   plugins are user scripts in the config directory, not an app platform.
 - **Capable also means headless CLI control.** Sessions, panes and the processes inside them are
-  drivable from `termina session ...`, `termina tab ...`, `termina pane ...` and
-  `termina command ...` without a GUI, TUI or TTY. Output is plain line-oriented text; headless
+  drivable from `sodium session ...`, `sodium tab ...`, `sodium pane ...` and
+  `sodium command ...` without a GUI, TUI or TTY. Output is plain line-oriented text; headless
   control adds no dashboards, spinners or chrome. A control connection is not an attached viewer
   and does not consume the one-attached-client slot. The tmux-like prompt (`leader :`, or a
   configured binding) runs the same command dispatcher (`rename-session`, `rename-tab`, layout,
@@ -150,7 +150,7 @@ must justify its screen space and complexity against a concrete terminal-user ne
 - **BSP-style panes.** One new-pane action splits the focused pane: the new pane opens to its right
   when the focused pane is at least as wide as tall, otherwise below it. No manual split-direction
   or ratio-layout commands; pane ids are stable, never reused.
-- **libghostty only.** `termina` uses libghostty, built from the pinned vendored source with the
+- **libghostty only.** `sodium` uses libghostty, built from the pinned vendored source with the
   pinned Zig toolchain, as its only terminal engine. No runtime library loader, no hand-written ABI,
   no fallback or alternative terminal emulator.
 - **Kitty-like native window.** The native client is a plain OS window with only the platform's
@@ -176,7 +176,7 @@ must justify its screen space and complexity against a concrete terminal-user ne
   titles, and opt-in configured `status.left`/`status.right` `#{token}` widgets (user, host, git
   branch/status, cwd, Lua widgets). Unfocused panes dim toward the background (`colors.unfocused_dim`)
   via the cell DIM attribute. Lua (`init.lua` + `plugins/*.lua`) is opt-in local config/plugins for
-  `termina.set`, `termina.command` and `termina.widget`.
+  `sodium.set`, `sodium.command` and `sodium.widget`.
 
 ## Code Generation Rules — Ponytail
 
@@ -259,13 +259,13 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
 ## Project Rules
 
 - **Stack:** Rust workspace (Cargo 1.99, edition 2024) with the six crates above; binaries
-  `termina` and `terminad` live in `crates/termina-cli`. `termina-proto` is std-only and only
-  `termina-ghostty-sys` calls libghostty.
+  `sodium` and `sodiumd` live in `crates/sodium-cli`. `sodium-proto` is std-only and only
+  `sodium-ghostty-sys` calls libghostty.
 - **Dependencies:** the list under Dependencies is exhaustive; std before any new dependency, and
   only on explicit ask. OS-specific crates are cfg-gated with a reason (`nix` on Unix, `windows`
   on Windows; GTK4/AppKit later).
 - **libghostty:** mandatory and pinned; built from the vendored submodule with the pinned Zig
-  (`crates/termina-ghostty-sys/LIBGHOSTTY_PIN`). No runtime library loader and no alternate
+  (`crates/sodium-ghostty-sys/LIBGHOSTTY_PIN`). No runtime library loader and no alternate
   terminal engine. Set `ZIG=/path/to/zig` when Zig is not on `PATH`.
 - **Checks:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, plus
   the loop tests — all run by `bash scripts/check_gate.sh`. Clippy warnings fail the gate, so no

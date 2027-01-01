@@ -20,7 +20,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Product stance
 
-- **Decision** — `termina` is a simple but capable terminal multiplexer: tabs, BSP panes, one
+- **Decision** — `sodium` is a simple but capable terminal multiplexer: tabs, BSP panes, one
   cell-rendered status/tab row, config (TOML plus optional Lua overrides/plugins), Kitty graphics,
   remote upload, headless CLI control and a tmux-like command prompt. It is never described as an
   "agentic terminal multiplexer"; there are no AI, agent, workflow, cloud or plugin-marketplace
@@ -28,7 +28,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Why** — the product is a focused terminal multiplexer. Capability adds CLI commands and
   opt-in cell-grid features, not separate UI panels, and clutter is the thing it deliberately
   avoids.
-- **Trap** — calling `termina` agentic in docs, strings or comments, or adding prompt/chat panes,
+- **Trap** — calling `sodium` agentic in docs, strings or comments, or adding prompt/chat panes,
   workflow dashboards, plugin marketplaces or account surfaces because they seem "capable".
 
 ### Session resume and no resurrect
@@ -46,8 +46,8 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Headless CLI control
 
-- **Decision** — `termina session`, `termina tab` and `termina pane` are short-lived control
-  connections (`crates/termina-cli`, `termina-core/src/control.rs`). They print plain
+- **Decision** — `sodium session`, `sodium tab` and `sodium pane` are short-lived control
+  connections (`crates/sodium-cli`, `sodium-core/src/control.rs`). They print plain
   text/TSV to stdout, errors to stderr, need no window, raw mode or TTY, auto-start the local
   daemon, and work over `--ssh`. Exit codes are 0 success, 1 runtime/target failure, 2
   usage/config/invalid argument.
@@ -69,7 +69,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Pane identity
 
 - **Decision** — each pane gets a stable daemon-unique `PaneId(u32)` from a monotonic counter
-  (`termina-core/src/tabs.rs`, `session.rs`). Ids are never reused and stay valid until the pane
+  (`sodium-core/src/tabs.rs`, `session.rs`). Ids are never reused and stay valid until the pane
   closes. Tab indexes are separate, 1-based display data.
 - **Why** — closing earlier panes otherwise shifts tab indexes and retargets scripts at the wrong
   process.
@@ -79,7 +79,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 - **Decision** — each tab owns one binary space-partition tree: `Split { axis: LeftRight |
   TopBottom, first, second }` with equal shares and one separator cell between children
-  (`termina-core/src/layout.rs`, `tabs.rs`, `compositor.rs`). Creating a pane splits the focused
+  (`sodium-core/src/layout.rs`, `tabs.rs`, `compositor.rs`). Creating a pane splits the focused
   pane equally and puts the new pane in the second half: `LeftRight` (to the right) when the
   focused pane's inner rect has `width >= height`, otherwise `TopBottom` (below). The new pane
   becomes focused; no manual split-direction or ratio commands exist.
@@ -176,26 +176,26 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Workspace shape
 
-- **Decision** — six crates under `crates/`: `termina-ghostty-sys`, `termina-proto`,
-  `termina-core`, `termina-tui`, `termina-gui`, `termina-cli`. `termina-proto` is std-only; only
-  `termina-ghostty-sys` calls libghostty; `termina-core` never imports a GUI toolkit.
+- **Decision** — six crates under `crates/`: `sodium-ghostty-sys`, `sodium-proto`,
+  `sodium-core`, `sodium-tui`, `sodium-gui`, `sodium-cli`. `sodium-proto` is std-only; only
+  `sodium-ghostty-sys` calls libghostty; `sodium-core` never imports a GUI toolkit.
 - **Why** — one crate per responsibility keeps the wire protocol dependency-free and confines
   the C/FFI and platform code to small leaves.
 - **Trap** — collapsing the workspace into one binary crate, leaking Tokio or platform types into
-  `termina-proto`, or moving libghostty calls into core/GUI/TUI.
+  `sodium-proto`, or moving libghostty calls into core/GUI/TUI.
 
 ### Async runtime and protocol codec
 
 - **Decision** — Tokio provides IPC, PTY/process IO, signals and timers in the runtime crates;
-  the `termina-proto` frame codec is synchronous and std-only, with hand-written wire encoding.
+  the `sodium-proto` frame codec is synchronous and std-only, with hand-written wire encoding.
 - **Why** — keeps the wire codec easy to test and shared identically by daemon, TUI and GUI.
-- **Trap** — pulling Tokio or async traits into `termina-proto`, or replacing the explicit codec
+- **Trap** — pulling Tokio or async traits into `sodium-proto`, or replacing the explicit codec
   with serde while claiming the dependency list is still exact.
 
 ### libghostty pin and only engine
 
 - **Decision** — libghostty-vt is built from the pinned Ghostty submodule
-  (`crates/termina-ghostty-sys/vendor/ghostty`, pin in `LIBGHOSTTY_PIN`) with the pinned Zig
+  (`crates/sodium-ghostty-sys/vendor/ghostty`, pin in `LIBGHOSTTY_PIN`) with the pinned Zig
   toolchain and linked statically by `build.rs`. Bindings are generated from the pinned header
   and checked in; a safe wrapper exposes terminal operations. There is no runtime library loader,
   hand-written ABI, optional engine or alternate terminal emulator.
@@ -208,7 +208,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Native rendering (Windows GDI)
 
-- **Decision** — in v0.1 the Windows native client (`crates/termina-gui`) draws the composed
+- **Decision** — in v0.1 the Windows native client (`crates/sodium-gui`) draws the composed
   cell grid and RGBA Kitty images with Win32 GDI from daemon frames produced by libghostty in the
   daemon.
 - **Why** — libghostty-vt exposes render-state snapshots, not a GPU renderer C API; GDI satisfies
@@ -248,7 +248,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Session state
 
 - **Decision** — sessions, tabs, panes, terminals and scrollback live only in the daemon's
-  in-memory map (`termina-core/src/server.rs`, `session.rs`). No database or files.
+  in-memory map (`sodium-core/src/server.rs`, `session.rs`). No database or files.
 - **Why** — nothing in the requirements asks for restart survival; in-memory state is simpler and
   matches the detach/no-resurrect semantics.
 - **Trap** — adding SQLite or file snapshots, or assuming a restarted daemon can list or restore
@@ -267,8 +267,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Tabs and the status/tab row
 
 - **Decision** — the single cell-rendered row inside the terminal grid is always present:
-  optional `status.left` text, 1-based tab labels (ordinal when untitled, `N:title` after
-  `rename-tab`), optional right-aligned `status.right` text, active tab reversed in default
+  optional `status.left` text, 1-based tab labels (`N:title` where the title is the explicit
+  `rename-tab` title, else the focused pane's terminal title from OSC 0/2 reduced to an
+  executable basename when it is a path, else its shell name; ordinal alone only when none
+  exists), optional right-aligned `status.right` text, active tab reversed in default
   foreground/background, and a contiguous tab window that keeps the active tab visible. Status
   formats use tmux-like `#{token}` placeholders: `session`, `tab`, `tab_index`, `tab_title`,
   `user`, `host`, `cwd`, `git_branch`, `git_status`, `git_dirty`, and `widget:<name>`/`lua:<name>`.
@@ -295,7 +297,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Keymap ownership and style
 
 - **Decision** — keymap parsing and the client state machine are shared client code
-  (`termina-core/src/keymap.rs`). Each action can be a direct chord or a leader binding; default
+  (`sodium-core/src/keymap.rs`). Each action can be a direct chord or a leader binding; default
   leader is `ctrl+b`.
 - **Why** — local keybindings must work on remote attach, both binding styles are useful, and
   tmux-compatible defaults are expected.
@@ -505,21 +507,21 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Client mode selection and in-GUI session switching
 
-- **Decision** — a CLI launched from an existing terminal outside termina defaults to TUI;
+- **Decision** — a CLI launched from an existing terminal outside sodium defaults to TUI;
   launching without an existing terminal or with `--gui` opens the native GUI; `--tui` forces the
-  terminal client. Pane shells get `TERMINA=1`, `TERMINA_SESSION` and `TERMINA_PANE`. Running
-  `termina [attach] [--ssh <target>] [<session>]` inside a native GUI pane sends a local switch
+  terminal client. Pane shells get `SODIUM=1`, `SODIUM_SESSION` and `SODIUM_PANE`. Running
+  `sodium [attach] [--ssh <target>] [<session>]` inside a native GUI pane sends a local switch
   request over a per-session user pipe/socket; the GUI attaches the target in the same window,
   pushes the old connection onto a return stack, and the CLI exits immediately. `--tui` inside a
   pane starts a nested TUI; `--gui` opens a new window. Target failure leaves the current
   attachment untouched; session exit, connection close or `ctrl+b d` returns to the previous
   session.
 - **Why** — running the multiplexer inside another terminal should stay in that terminal by
-  default, while an existing termina window should switch sessions (including over SSH) instead
+  default, while an existing sodium window should switch sessions (including over SSH) instead
   of spawning surprise windows. Keeping the return stack in the GUI preserves the local session
   and its pane shells, and the local switch endpoint is scoped to the user's runtime directory.
 - **Trap** — defaulting to GUI inside an ordinary terminal, spawning a second window for nested
-  `termina`, detaching before proving the target handshake succeeds, losing the previous session
+  `sodium`, detaching before proving the target handshake succeeds, losing the previous session
   when the target exits, or letting a target handle remote/file-drop uploads while locally
   attached.
 
@@ -551,14 +553,15 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Decision** — `command-prompt` is a client-local key action, default `leader :` (`ctrl+b :`).
   The native client and TUI enter a one-line prompt rendered on the status row (reverse video),
   supporting printable text, backspace, Enter, Escape and Ctrl+C; Enter sends
-  `Message::CommandLine { line }` to the daemon. The dispatcher (`termina-core/src/command.rs`)
+  `Message::CommandLine { line }` to the daemon. The dispatcher (`sodium-core/src/command.rs`)
   implements tmux-like commands: `rename-session`, `rename-tab`/`rename-window` (optional
   1-based index, title up to 64 chars), `new-tab`/`new-window`, `new-pane`/`split-window`,
-  `close-tab`, `close-pane`, `select-tab`, `next-tab`, `prev-tab`, `next-pane`, `select-pane`,
+  `close-tab`, `close-pane`, `select-tab`, `next-tab`, `prev-tab`, `next-pane`, `focus-left`,
+  `focus-right`, `focus-up`, `focus-down`, `select-pane`,
   `detach`/`detach-client`, plus registered Lua plugin commands. Responses are
   `CommandResult { ok, message, detach }`; errors show as a temporary status-row notice without
   closing the attached connection. `SessionRenamed` tells the GUI client to update its connection
-  spec and local switch endpoint. The same dispatcher backs `termina command <session> <line>`,
+  spec and local switch endpoint. The same dispatcher backs `sodium command <session> <line>`,
   `session rename`, and `tab rename`.
 - **Why** — tmux users expect `prefix :` for renaming and structural commands, while the daemon
   must remain the owner of session/tab names so CLI and GUI clients stay consistent.
@@ -569,15 +572,15 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Lua configuration and plugins
 
 - **Decision** — config optionally executes `init.lua` next to `config.toml` (or `[lua] init`)
-  while loading config; it may call `termina.set(path, value)` for any strict config key (for
+  while loading config; it may call `sodium.set(path, value)` for any strict config key (for
   example `font.size`, `status.left`, `keys.bind.new-tab`), and the resulting table is revalidated
   through the same strict parser. The daemon loads `plugins/*.lua` (or `[lua] plugins_dir`,
   sorted) plus `init.lua` into an embedded Lua 5.4 runtime (`mlua`, vendored); plugins register
-  `termina.command(name, fn(args, ctx))` and `termina.widget(name, fn(ctx))`. Status templates
-  reference widgets as `#{widget:name}`; prompt/`termina command` invokes plugin commands.
+  `sodium.command(name, fn(args, ctx))` and `sodium.widget(name, fn(ctx))`. Status templates
+  reference widgets as `#{widget:name}`; prompt/`sodium command` invokes plugin commands.
   `[lua] enabled = false` disables both; system Lua is never used. Context fields: `session`,
   `tab`, `tab_index`, `tab_title`, `cwd`, `user`, `host`.
-- **Why** — the user asked for Lua configuration and plugins without turning termina into an
+- **Why** — the user asked for Lua configuration and plugins without turning sodium into an
   agent platform; a small explicit API covers config overrides, custom commands and status
   widgets while keeping the strict config contract and offline/embedded builds.
 - **Trap** — loading plugins in GUI/TUI clients, mutating config behind strict validation,

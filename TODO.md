@@ -1,4 +1,4 @@
 - [x] Blurred panes should dimmed the terminal colors
-- [x] Termina should also have command like tmux, for example ctrl+b and : to open that command, like rename tabs, rename sessions, etc.. etc..
-- [x] Have termina lines can be configured line tmux, and have widgets in the lines like current user, current git status, current branch, etc
-- [x] Have lua extensibility for the configurations, make termina can have plugins
+- [x] Sodium should also have command like tmux, for example ctrl+b and : to open that command, like rename tabs, rename sessions, etc.. etc..
+- [x] Have sodium lines can be configured line tmux, and have widgets in the lines like current user, current git status, current branch, etc
+- [x] Have lua extensibility for the configurations, make sodium can have plugins

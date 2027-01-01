@@ -7,13 +7,13 @@ database, or touches production.
 ## Layout
 
 - Root `Cargo.toml` is a virtual workspace with six crates under `crates/`:
-  `termina-ghostty-sys`, `termina-proto`, `termina-core`, `termina-tui`, `termina-gui`,
-  `termina-cli`. All are version `0.1.0` for the v0.1 release.
-- Binaries: `termina` (`crates/termina-cli/src/main.rs`) and `terminad`
-  (`crates/termina-cli/src/bin/terminad.rs`). Build output is `target/` (ignored):
-  `target/debug/...` and `target/release/termina` / `target/release/terminad` (`.exe` on
+  `sodium-ghostty-sys`, `sodium-proto`, `sodium-core`, `sodium-tui`, `sodium-gui`,
+  `sodium-cli`. All are version `0.1.0` for the v0.1 release.
+- Binaries: `sodium` (`crates/sodium-cli/src/main.rs`) and `sodiumd`
+  (`crates/sodium-cli/src/bin/sodiumd.rs`). Build output is `target/` (ignored):
+  `target/debug/...` and `target/release/sodium` / `target/release/sodiumd` (`.exe` on
   Windows).
-- `crates/termina-ghostty-sys/vendor/ghostty` is the pinned Ghostty submodule used to build
+- `crates/sodium-ghostty-sys/vendor/ghostty` is the pinned Ghostty submodule used to build
   libghostty-vt (see **Prerequisites**).
 - Runtime state lives in the daemon's memory only. There are no databases, session files,
   logs or caches. The loop's only local state is untracked `.agents/live/` (claims) and
@@ -24,18 +24,18 @@ database, or touches production.
 |Platform|v0.1 status|Prerequisites / notes|
 |---|---|---|
 |Windows|Supported: daemon, TUI, headless CLI, native Windows client|Rust 1.99 toolchain, Zig 0.17.0 (pinned, see below), Git with `git submodule update --init --recursive`. The native client uses built-in Win32/GDI APIs through the `windows` crate; no extra GUI toolkit. `ssh.exe` on `PATH` for `--ssh`.|
-|Linux|Supported: daemon, TUI, headless CLI; CI builds and tests on `ubuntu-latest`|Rust 1.99, Zig 0.17.0, git submodule, `ssh` on `PATH`. The native GTK4 client is a later milestone: `termina` falls back to TUI there; GTK4 dev packages are only needed once that backend lands.|
-|macOS|Later milestone for the native client|No macOS CI job in v0.1. `termina-gui` reports unavailable, so attach uses TUI. The AppKit `NSWindow` bridge (`swiftc` from `build.rs`) lands with the macOS native client.|
+|Linux|Supported: daemon, TUI, headless CLI; CI builds and tests on `ubuntu-latest`|Rust 1.99, Zig 0.17.0, git submodule, `ssh` on `PATH`. The native GTK4 client is a later milestone: `sodium` falls back to TUI there; GTK4 dev packages are only needed once that backend lands.|
+|macOS|Later milestone for the native client|No macOS CI job in v0.1. `sodium-gui` reports unavailable, so attach uses TUI. The AppKit `NSWindow` bridge (`swiftc` from `build.rs`) lands with the macOS native client.|
 
 - **libghostty-vt** is mandatory, built from the vendored Ghostty `v1.4.0` commit
   `83fb95624b0439ee660c2679b43b38c8b63769cd` with Zig `0.17.0`; the pin lives in
-  `crates/termina-ghostty-sys/LIBGHOSTTY_PIN`. Missing submodule, wrong Zig version or a failed
+  `crates/sodium-ghostty-sys/LIBGHOSTTY_PIN`. Missing submodule, wrong Zig version or a failed
   build fails the workspace build; there is no fallback engine. Set `ZIG=<path>` if Zig is not
   named `zig` on `PATH`.
-- **SSH** uses the user's own `ssh` binary on `PATH`; `termina` never stores or handles
+- **SSH** uses the user's own `ssh` binary on `PATH`; `sodium` never stores or handles
   credentials. Access control is the OS user on the local socket/named pipe and SSH
   authentication remotely.
-- **Bun** is needed only for the loop scripts/tests (`package.json`), not to run `termina`.
+- **Bun** is needed only for the loop scripts/tests (`package.json`), not to run `sodium`.
 
 ## Building and deploying
 
@@ -52,16 +52,16 @@ Versioning is `0.1.0` across the workspace crates for v0.1. Version lives in eac
 
 ## Running
 
-### `terminad` and `termina`
+### `sodiumd` and `sodium`
 
 |Command|What it does|
 |---|---|
-|`terminad`|Run the daemon in the foreground. Loads and validates config first, binds the local endpoint, serves sessions, and exits when the last session closes (removing its socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
-|`termina [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI on Windows. `--tui` forces TUI (nested inside a termina pane); `--gui` forces the native GUI. Config is loaded before parsing/spawning anything. Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
-|`termina bridge`|Internal hidden subcommand used as the remote side of `ssh -T <target> termina bridge`: ensures the local daemon is running and copies stdin/stdout to/from the daemon socket byte-for-byte. Takes no arguments.|
+|`sodiumd`|Run the daemon in the foreground. Loads and validates config first, binds the local endpoint, serves sessions, and exits when the last session closes (removing its socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
+|`sodium [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI on Windows. `--tui` forces TUI (nested inside a sodium pane); `--gui` forces the native GUI. Config is loaded before parsing/spawning anything. Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
+|`sodium bridge`|Internal hidden subcommand used as the remote side of `ssh -T <target> sodium bridge`: ensures the local daemon is running and copies stdin/stdout to/from the daemon socket byte-for-byte. Takes no arguments.|
 
-`termina` auto-starts `terminad` when no local listener can be connected (attach and headless
-control both do this). The auto-starter runs the sibling `terminad` binary next to `termina`,
+`sodium` auto-starts `sodiumd` when no local listener can be connected (attach and headless
+control both do this). The auto-starter runs the sibling `sodiumd` binary next to `sodium`,
 waits up to 5 seconds retrying the connection, and prints `daemon did not start: <detail>` on
 failure. A missing config file is not an error: all defaults apply. On Windows the daemon is
 started without a console window, so closing a client window or its terminal does not stop the
@@ -69,19 +69,19 @@ daemon or its sessions; the daemon's ConPTY children retain normal Ctrl+C handli
 
 Local endpoint:
 
-- Unix: `$XDG_RUNTIME_DIR/termina/daemon.sock`, else `/tmp/termina-<uid>/daemon.sock`, directory
+- Unix: `$XDG_RUNTIME_DIR/sodium/daemon.sock`, else `/tmp/sodium-<uid>/daemon.sock`, directory
   mode `0700`, socket mode `0600`.
-- Windows: named pipe `\\.\pipe\termina-<user>` with a DACL granting only the current user.
+- Windows: named pipe `\\.\pipe\sodium-<user>` with a DACL granting only the current user.
 
 ### Client mode and session switching
 
-- **Launch mode:** from an existing terminal outside termina, `termina [attach]` defaults to TUI on
+- **Launch mode:** from an existing terminal outside sodium, `sodium [attach]` defaults to TUI on
   every OS (including Windows). `--gui` forces the native Windows GUI; launching without an
   existing terminal (Explorer/shortcut) also opens the native GUI. `--tui` and `--gui` are mutually
   exclusive.
-- **Inside a native GUI:** every pane shell receives `TERMINA=1`, `TERMINA_SESSION=<session>` and
-  `TERMINA_PANE=<pane-id>`. Running `termina [attach] [--ssh <target>] [<session>]` in that pane
-  from the same machine sends a local switch request to the GUI attached to `TERMINA_SESSION`;
+- **Inside a native GUI:** every pane shell receives `SODIUM=1`, `SODIUM_SESSION=<session>` and
+  `SODIUM_PANE=<pane-id>`. Running `sodium [attach] [--ssh <target>] [<session>]` in that pane
+  from the same machine sends a local switch request to the GUI attached to `SODIUM_SESSION`;
   the GUI attaches the target session in the same window and the command exits immediately. If
   the target is the current session the command is a successful no-op; if it is busy or fails,
   the error goes to the pane and the current GUI attachment is untouched. `--tui` inside a pane
@@ -90,16 +90,16 @@ Local endpoint:
   target session ending/exiting/connection closing reattaches the previous session in the same
   window; closing the window exits the GUI and does not return.
 - **Local IPC:** the native GUI listens on a per-session user-local endpoint
-  (`\\.\pipe\termina-gui-<user>-<session>` on Windows, `<runtime-dir>/gui-<session>.sock` on Unix)
+  (`\\.\pipe\sodium-gui-<user>-<session>` on Windows, `<runtime-dir>/gui-<session>.sock` on Unix)
   only while attached to a local session; requests carry the optional SSH target and session name.
-  Environment-based detection is intentional; terminals launched from inside a termina pane
+  Environment-based detection is intentional; terminals launched from inside a sodium pane
   inherit the markers.
 
 ### Remote SSH transport
 
 `--ssh <target>` (also `--ssh=<target>`) works for attach and every headless control command. The
-client spawns `ssh -T <target> termina bridge`; the remote daemon runs on the remote host and is
-auto-started by the remote `termina bridge`. The handshake completes before the client enters raw
+client spawns `ssh -T <target> sodium bridge`; the remote daemon runs on the remote host and is
+auto-started by the remote `sodium bridge`. The handshake completes before the client enters raw
 mode or opens a window, so SSH password/passphrase prompts stay usable. From any other terminal
 the default is TUI; `--gui` opens the native GUI locally on Windows. When run inside the current
 native GUI pane, the GUI itself opens the SSH bridge and switches to the remote session in the
@@ -108,11 +108,11 @@ connection failed: <detail>` and exits non-zero; a lost connection prints `conne
 <detail>`, restores the TUI/terminal or closes the GUI, and leaves the remote session running.
 
 On Windows, local connects retry `ERROR_PIPE_BUSY` briefly while the daemon creates its next
-named-pipe listener instance. This covers `termina bridge`'s two consecutive connects (probe then
+named-pipe listener instance. This covers `sodium bridge`'s two consecutive connects (probe then
 bridge) and clients starting together.
 
 `--ssh` may appear before or after the subcommand (it is extracted globally before `--`); giving
-it twice or without a target is a usage error. Issuing the remote command requires `termina` on
+it twice or without a target is a usage error. Issuing the remote command requires `sodium` on
 the remote host's login `PATH`.
 
 ## Configuration
@@ -123,25 +123,36 @@ Unknown keys or tables anywhere, wrong types, out-of-range values and invalid ke
 
 |OS|Path|
 |---|---|
-|Linux|`$XDG_CONFIG_HOME/termina/config.toml`, else `$HOME/.config/termina/config.toml`|
-|macOS|`$HOME/Library/Application Support/termina/config.toml`|
-|Windows|`%APPDATA%\termina\config.toml`|
+|Linux|`$XDG_CONFIG_HOME/sodium/config.toml`, else `$HOME/.config/sodium/config.toml`|
+|macOS|`$HOME/Library/Application Support/sodium/config.toml`|
+|Windows|`%APPDATA%\sodium\config.toml`|
 
 With no file, all defaults apply. Optional `init.lua` and `plugins/*.lua` live next to
 `config.toml`; see **Lua configuration and plugins** below. Remote ownership: the client's local
-config owns `chrome.enabled`, `font.*`, `colors.*` (including `colors.unfocused_dim`),
+config owns - `chrome.enabled`, `chrome.padding`, `font.*`, `colors.*` (including `colors.unfocused_dim`),
 `background.opacity`, `tabs.position` and `keys.*`; `tabs.position` is sent in the protocol
 handshake. The daemon host's config owns `shell`, `status.*`, `upload.remote_dir`,
 `upload.max_mb` and the Lua plugin host (`lua.*`, `plugins/*.lua`); for remote uploads the
 daemon's `upload.max_mb` is authoritative. Config-level Lua overrides run in both clients and
 daemon, so a local `init.lua` can adjust local appearance/keybindings over SSH.
 
+`reload-config` (aliases `reload`, `source-file`) hot-reloads configuration without restarting:
+run it from the command prompt (`leader :`) or as `sodium command <session> reload-config`. The
+daemon re-reads its config file, rebuilds status templates and the Lua plugin host, and applies
+`shell` (new panes), `upload.*` (next uploads and attachments), `colors.unfocused_dim` and
+`status.*` to live sessions, then tells every attached client to reload its local config. Clients
+re-read their own config and apply `keys.*`, `tabs.position`, `chrome.enabled`, `chrome.padding`, `font.*`,
+`colors.*` and `background.opacity` live; the TUI applies `keys.*` and `tabs.position`. Invalid
+config or Lua in the daemon fails the command with the error and leaves every running setting
+unchanged; an invalid client config shows the error and keeps the previous client config.
+
 ### Schema
 
 |Key|Type|Default|Validation / behaviour|
 |---|---|---|---|
 |`chrome.enabled`|bool|`true`|`false` hides the native title bar, border and window controls.|
-|`font.family`|string|`"monospace"`|non-empty; native renderer font family. On Windows the generic `monospace` alias resolves to an installed fixed-pitch family (Cascadia Mono, Consolas, Lucida Console, Courier New); an explicit family is tried first.|
+|`chrome.padding`|integer|`0`|`0..=256`; native Windows client inner padding in pixels around the rendered grid, painted with `colors.background`. Only the GUI is affected; the TUI ignores it. Reloaded live by `reload-config`.|
+|`font.family`|string|`"monospace"`|non-empty; native renderer font family. On Windows the generic `monospace` alias resolves to an installed fixed-pitch family (Cascadia Mono, Consolas, Lucida Console, Courier New); an explicit family is tried first. Use the installed GDI family name; Nerd Fonts often install abbreviated (for example `CaskaydiaCove NFM`, not `CaskaydiaCove Nerd Font Mono`).|
 |`font.size`|float|`13.0`|finite, `> 0.0`; points.|
 |`font.fallback`|array of strings|`[]`|each non-empty; platform fallback used after this list.|
 |`colors.palette`|array of 16 strings|built-in ANSI palette|exactly 16 `#rrggbb` (case-insensitive). Built-in: `#000000`, `#cd3131`, `#0dbc79`, `#e5e510`, `#2472c8`, `#bc3fbc`, `#11a8cd`, `#e5e5e5`, `#666666`, `#f14c4c`, `#23d18b`, `#f5f543`, `#3b8eea`, `#d670d6`, `#29b8db`, `#ffffff`.|
@@ -152,7 +163,7 @@ daemon, so a local `init.lua` can adjust local appearance/keybindings over SSH.
 |`colors.unfocused_dim`|float|`0.45`|finite, `0.0..=1.0`; `0.0` disables unfocused-pane dimming, `1.0` blends fully to `colors.background`. Daemon marks unfocused pane cells with DIM; native blends colors, TUI forwards SGR 2.|
 |`background.opacity`|float|`1.0`|finite, `0.0..=1.0`; `0.0` fully transparent, `1.0` opaque.|
 |`tabs.position`|string|`"top"`|`top` or `bottom`.|
-|`upload.remote_dir`|string|`"/tmp/termina-uploads"`|non-empty, no NUL, absolute POSIX (`/…`) or Windows (`C:\…`, `\\…`) path.|
+|`upload.remote_dir`|string|`"/tmp/sodium-uploads"`|non-empty, no NUL, absolute POSIX (`/…`) or Windows (`C:\…`, `\\…`) path.|
 |`upload.max_mb`|integer|`20`|`1..=4096`; larger uploads fail with `upload too large`.|
 |`shell`|string (optional)|absent|non-empty, no NUL; path or command name. Existence is not a config error; resolution happens at terminal start.|
 |`keys.leader`|string chord|`"ctrl+b"`|direct-chord grammar; must include `ctrl` or `alt`, or be `f1`–`f12`.|
@@ -182,7 +193,7 @@ arguments in the daemon's current directory; the daemon sets `TERM=xterm-256colo
 
 ### Keybindings
 
-Kinds are client-side (`termina-core::keymap`), so local bindings work over SSH. Default leader
+Kinds are client-side (`sodium-core::keymap`), so local bindings work over SSH. Default leader
 `ctrl+b`, default actions:
 
 |Action|Default|
@@ -194,6 +205,7 @@ Kinds are client-side (`termina-core::keymap`), so local bindings work over SSH.
 |`select-tab-1` … `select-tab-9`|`leader 1` … `leader 9`|
 |`close-tab`|`leader x`|
 |`next-pane`|`leader o`|
+|`focus-left`, `focus-right`, `focus-up`, `focus-down`|unbound| 
 |`close-pane`|`leader k`|
 |`detach`|`leader d`|
 |`command-prompt`|`leader :`|
@@ -245,14 +257,17 @@ escapes):
 |`close-tab` / `kill-tab`, `close-pane` / `kill-pane`|Close the active tab or focused pane (respecting the session-end rules).|
 |`select-tab <index>` / `select-window`, `next-tab`, `prev-tab`|Change the active tab.|
 |`next-pane`, `select-pane <pane-id>`|Change focused pane.|
+|`focus-left`, `focus-right`, `focus-up`, `focus-down`|Focus the adjacent pane in that spatial direction; no-op at an edge.|
 |`detach` / `detach-client`|Detach the current client.|
+|`reload-config` / `reload`, `source-file`|Reload the daemon config and tell attached clients to reload their local config (see **Configuration**).|
 |`<plugin command> [args…]`|Invoke a command registered by a Lua plugin.|
 
 ## Status row and widgets
 
 The existing single cell-rendered row doubles as a tmux-like status line: `status.left` is drawn
-at the left edge, tabs follow it (untitled tabs show ordinals; titled tabs show `N:title`; active
-tab reversed), and `status.right` is right-aligned. Overflow keeps the active tab visible.
+at the left edge, tabs follow it (each tab shows `N:title` using its automatic title or
+`rename-tab` title, falling back to the ordinal alone; active tab reversed), and `status.right`
+is right-aligned. Overflow keeps the active tab visible.
 
 Templates expand `#{token}` placeholders; unknown tokens expand to empty:
 
@@ -288,19 +303,19 @@ Lua is embedded (Lua 5.4 via vendored `mlua`); no system Lua is required. `[lua]
 disables all Lua loading.
 
 - **Config overrides (`init.lua`):** loaded next to `config.toml` (or `[lua] init = "path"`) during
-  config load in every process. It calls `termina.set(path, value)` for any strict config key;
-  dotted paths address nested tables, e.g. `termina.set("font.size", 16)`,
-  `termina.set("status.right", "#{git_branch}#{git_dirty}")`,
-  `termina.set("keys.bind.new-tab", "leader t")`. After the script runs, the full table is
+  config load in every process. It calls `sodium.set(path, value)` for any strict config key;
+  dotted paths address nested tables, e.g. `sodium.set("font.size", 16)`,
+  `sodium.set("status.right", "#{git_branch}#{git_dirty}")`,
+  `sodium.set("keys.bind.new-tab", "leader t")`. After the script runs, the full table is
   re-parsed through the same strict validation, so unknown keys/bad values are config errors.
 - **Plugins (`plugins/*.lua`):** loaded sorted into the daemon's Lua host (plus `init.lua` again
   for plugin registration). Available API:
-  - `termina.command(name, function(args, ctx) return "text" end)` registers a prompt/CLI command.
+  - `sodium.command(name, function(args, ctx) return "text" end)` registers a prompt/CLI command.
     `args` is a 1-based array; `ctx` has `session`, `tab`, `tab_index`, `tab_title`, `cwd`, `user`,
     `host`. Returned string/number/bool becomes the command result; nil is empty.
-  - `termina.widget(name, function(ctx) return "text" end)` registers a status widget referenced
+  - `sodium.widget(name, function(ctx) return "text" end)` registers a status widget referenced
     by `#{widget:name}` in `status.left`/`status.right`.
-  - `termina.log(message)` writes `[lua] <message>` to daemon stderr. `termina.set` is a no-op in
+  - `sodium.log(message)` writes `[lua] <message>` to daemon stderr. `sodium.set` is a no-op in
     the daemon plugin pass (config overrides already ran during config load).
 - Script load/syntax errors fail daemon startup with a `lua '<path>'` error (and config init
   errors exit 2 with `config error: lua ...`). Widget runtime errors warn and render empty; plugin
@@ -311,10 +326,10 @@ disables all Lua loading.
 Example `plugins/hello.lua`:
 
 ```lua
-termina.command("greet", function(args, ctx)
+sodium.command("greet", function(args, ctx)
     return "hi " .. tostring(args[1] or "") .. " from " .. ctx.session
 end)
-termina.widget("clock", function(ctx)
+sodium.widget("clock", function(ctx)
     return os.date("%H:%M")
 end)
 ```
@@ -326,7 +341,7 @@ right = " #{widget:clock}"
 
 ## Headless control CLI
 
-`termina session ...`, `termina tab ...` and `termina pane ...` are short-lived control
+`sodium session ...`, `sodium tab ...` and `sodium pane ...` are short-lived control
 connections: no window, no TUI, no raw mode, no TTY requirement, plain stdout/stderr. Any number
 of control connections may run, including while a client is attached, and they never consume the
 attached-client slot. They auto-start the local daemon like attach; add `--ssh <target>` for a
@@ -345,24 +360,24 @@ remote daemon.
 
 |Command|Stdout / effect|
 |---|---|
-|`termina session new <name>`|Create a session with one tab/one pane running the resolved shell and no attached client; print nothing. Duplicate name fails with `session '<name>' already exists`.|
-|`termina session list`|Lines `<name>\t<panes>\t<attached as 0 or 1>`, sorted by name. No sessions: print nothing and exit 0.|
-|`termina session kill <name>`|Close every pane and its process group where supported, remove the session, disconnect any attached client with `session ended`. Print nothing.|
-|`termina session rename <name> <new-name>`|Rename a session; attached client(s) stay attached and the GUI updates its switch endpoint. Print nothing.|
-|`termina tab rename <session> <index|active> <title…>`|Set a tab title (index 1-based, or `active`). Print nothing.|
-|`termina tab list <session>`|Lines `<index>\t<active or inactive>\t<panes>`, sorted by index.|
-|`termina tab new <session>`|Create a tab with one pane running the resolved shell, make it active, print `<index>\t<pane-id>`.|
-|`termina tab select <session> <index>`|Make the tab active and show its focused pane to any attached client. Print nothing.|
-|`termina tab close <session> <index>`|Close all panes in the tab and remove it; the last tab ends the session and disconnects any client. Print nothing.|
-|`termina command <session> <line…>`|Run the same tmux-like command dispatcher as the prompt (rename/new/close/select, Lua plugin commands) against the session; print the command result text plus `\n` when non-empty (empty for silent commands).|
-|`termina pane list <session>`|Lines `<pane-id>\t<tab-index>\t<focused or unfocused>\t<pid>`, sorted by pane id.|
-|`termina pane new <session>`|Auto-split the focused pane of the active tab, focus the new pane, print `<pane-id>`.|
-|`termina pane select <session> <pane-id>`|Select the tab containing that pane and focus it; an attached client follows. Print nothing.|
-|`termina pane close <session> <pane-id>`|End that pane's process and collapse its layout; closing the last pane closes the tab, and closing the last tab ends the session and disconnects any client. Print nothing.|
-|`termina pane run <session> [--pane <pane-id>] -- <command>`|Write the single command verbatim followed by CR to the target pane and return immediately without waiting for prompts. Print nothing.|
-|`termina pane send <session> [--pane <pane-id>] <text>`|Write `<text>` literally as UTF-8, no newline, keymap bypassed. Print nothing.|
-|`termina pane key <session> [--pane <pane-id>] <key>`|Encode one key/chord with the active terminal modes and write it keymap-bypassed. Print nothing.|
-|`termina pane capture <session> [--pane <pane-id>] [--lines <n>]`|Print the last `<n>` lines (`1..=10000`; default the pane's viewport height) of that pane's terminal plus scrollback, excluding tab bar, dividers and other panes; strip trailing blank cells per line and trailing blank lines; final `\n` only when non-empty.|
+|`sodium session new <name>`|Create a session with one tab/one pane running the resolved shell and no attached client; print nothing. Duplicate name fails with `session '<name>' already exists`.|
+|`sodium session list`|Lines `<name>\t<panes>\t<attached as 0 or 1>`, sorted by name. No sessions: print nothing and exit 0.|
+|`sodium session kill <name>`|Close every pane and its process group where supported, remove the session, disconnect any attached client with `session ended`. Print nothing.|
+|`sodium session rename <name> <new-name>`|Rename a session; attached client(s) stay attached and the GUI updates its switch endpoint. Print nothing.|
+|`sodium tab rename <session> <index|active> <title…>`|Set a tab title (index 1-based, or `active`). Print nothing.|
+|`sodium tab list <session>`|Lines `<index>\t<active or inactive>\t<panes>`, sorted by index.|
+|`sodium tab new <session>`|Create a tab with one pane running the resolved shell, make it active, print `<index>\t<pane-id>`.|
+|`sodium tab select <session> <index>`|Make the tab active and show its focused pane to any attached client. Print nothing.|
+|`sodium tab close <session> <index>`|Close all panes in the tab and remove it; the last tab ends the session and disconnects any client. Print nothing.|
+|`sodium command <session> <line…>`|Run the same tmux-like command dispatcher as the prompt (rename/new/close/select, Lua plugin commands) against the session; print the command result text plus `\n` when non-empty (empty for silent commands).|
+|`sodium pane list <session>`|Lines `<pane-id>\t<tab-index>\t<focused or unfocused>\t<pid>`, sorted by pane id.|
+|`sodium pane new <session>`|Auto-split the focused pane of the active tab, focus the new pane, print `<pane-id>`.|
+|`sodium pane select <session> <pane-id>`|Select the tab containing that pane and focus it; an attached client follows. Print nothing.|
+|`sodium pane close <session> <pane-id>`|End that pane's process and collapse its layout; closing the last pane closes the tab, and closing the last tab ends the session and disconnects any client. Print nothing.|
+|`sodium pane run <session> [--pane <pane-id>] -- <command>`|Write the single command verbatim followed by CR to the target pane and return immediately without waiting for prompts. Print nothing.|
+|`sodium pane send <session> [--pane <pane-id>] <text>`|Write `<text>` literally as UTF-8, no newline, keymap bypassed. Print nothing.|
+|`sodium pane key <session> [--pane <pane-id>] <key>`|Encode one key/chord with the active terminal modes and write it keymap-bypassed. Print nothing.|
+|`sodium pane capture <session> [--pane <pane-id>] [--lines <n>]`|Print the last `<n>` lines (`1..=10000`; default the pane's viewport height) of that pane's terminal plus scrollback, excluding tab bar, dividers and other panes; strip trailing blank cells per line and trailing blank lines; final `\n` only when non-empty.|
 
 Errors print matching plain text to stderr and change nothing: `session '<name>' not found`,
 `tab <index> not found in session '<name>'`, `pane <id> not found in session '<name>'`,
@@ -377,8 +392,13 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
   the connection leaves processes, tabs, scrollback and terminal contents running until the
   daemon or session ends.
 - **Tabs** are ordered starting at 1 and shown on one cell-rendered status/tab row (always
-  present, even with one tab) at `tabs.position`. Untitled labels are ordinal numbers; renamed
-  tabs display `N:title`; the active tab is drawn reversed. Optional configured `status.left` /
+  present, even with one tab) at `tabs.position`. Untitled tabs take an automatic title from the
+  focused pane's terminal title (OSC 0/2) when set, else the shell name (`pwsh`, `zsh`, `bash`, …),
+  and render as `N:title`; a title that is a program path is reduced to its basename without
+  `.exe` (`C:\Program Files\PowerShell\7\pwsh.exe` → `pwsh`); tabs renamed with `rename-tab` keep
+  the explicit title and override the
+  automatic one (the ordinal alone renders only when no title is available); the active tab is
+  drawn reversed. Optional configured `status.left` /
   `status.right` widgets flank the tab list on the same row (see **Status row and widgets**). When
   tabs exceed the available width, a contiguous window keeps the active tab visible. Opening a
   tab starts the resolved shell in one pane; closing a tab ends all its pane processes
@@ -397,7 +417,10 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
   `TopBottom` needs height ≥ 3); otherwise creation fails with `no room for a new pane` and no
   state changes.
 - **Focus and input:** only the active tab's focused pane receives input and renders a cursor.
-  `next-pane` cycles the active tab's leaves in depth-first order, wrapping. `pane select` first
+  `next-pane` cycles the active tab's leaves in depth-first order, wrapping; `focus-left`,
+  `focus-right`, `focus-up` and `focus-down` focus the nearest pane in that direction whose
+  rectangle overlaps the focused pane on the orthogonal axis (no-op when there is none).
+  `pane select` first
   selects the pane's tab. Closing a pane removes its leaf, promotes its sibling, recomputes
   geometry, and focuses the previous leaf in depth-first order or the first.
 - **Geometry:** separators are single composed-grid cells (`│` for `LeftRight`, `─` for
@@ -410,14 +433,14 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
 
 ## Daemon lifecycle
 
-- `terminad` loads and validates config, then binds the local endpoint. Binding is a singleton:
+- `sodiumd` loads and validates config, then binds the local endpoint. Binding is a singleton:
   only the winner serves; another starter that loses the bind exits cleanly with status 0.
   Concurrent auto-starters wait up to 5 seconds and connect to the winner.
 - A stale Unix socket path is removed only if it is an actual Unix socket owned by the current
   user; otherwise startup fails with a clear error and leaves the path untouched. The daemon
   removes its socket when it exits.
 - The daemon exits when the last session closes. An auto-started daemon that has not yet held a
-  session (for example started by `termina session list` with no sessions) stays up so the
+  session (for example started by `sodium session list` with no sessions) stays up so the
   client can connect; once a session it held closes, it shuts down.
 - Local file state is limited to the read-only config and transient upload temp files. Nothing is
   persisted; see **No resurrection** in `design-notes.md`.
@@ -464,6 +487,11 @@ single attached client receives view frames; control connections receive results
   SGR/truecolor.
  - **Native (v0.1 Windows):** handshake completes before the window opens. A minimal Win32 window
   with only the standard title bar is drawn with Win32 GDI from the daemon's composed cell frames;
+  the title bar, Alt+Tab and taskbar use the embedded Rosé Pine `>_` icon shipped in
+  `crates/sodium-gui/assets/` (`WM_SETICON` small/big sizes 16/24/32/48/256). `chrome.padding`
+  insets the rendered grid from the client edges by that many pixels (background colour fills the
+  gap; grid size, mouse mapping, selection, cursor and Kitty images shift with it); the TUI ignores
+  this client-only setting;
   `chrome.enabled = false` removes title bar, border and controls. When the process owns its
   console exclusively (for example launched from Explorer), the GUI hides and detaches that
   console before showing the window; launched from an existing terminal, the terminal stays.
@@ -518,8 +546,8 @@ pasted while attached to a remote SSH target upload as before.
   accepted: documents, images or plaintext up to the daemon's size limit; directories and
   unreadable files are rejected for uploads. Clipboard text paste is sent as `Paste` and bypasses
   the keymap.
-- The daemon (`termina-core::upload`) creates `upload.remote_dir` if missing, streams chunks to an
-  exclusive temp file `.termina-upload-<random>` (`create_new(true)`), hashes with SHA-256, counts
+- The daemon (`sodium-core::upload`) creates `upload.remote_dir` if missing, streams chunks to an
+  exclusive temp file `.sodium-upload-<random>` (`create_new(true)`), hashes with SHA-256, counts
   bytes, and rejects declared or received size over `upload.max_mb * 1,048,576` before writing
   more, removing the temp and returning failure `upload too large`. On end it requires exact
   length and SHA-256 match; any failure, missing active pane or aborted connection removes the
@@ -547,33 +575,33 @@ removes its endpoint. There are no log files or metrics endpoints by design.
 Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
 
 1. **Gate and build:** `bash scripts/check_gate.sh` ends with `all checks passed`;
-   `cargo build --release` produces `target/release/termina` and `target/release/terminad`.
-2. **Headless control lifecycle** (no TTY needed; lets the CLI auto-start `terminad`):
+   `cargo build --release` produces `target/release/sodium` and `target/release/sodiumd`.
+2. **Headless control lifecycle** (no TTY needed; lets the CLI auto-start `sodiumd`):
 
    ```sh
-   termina session list                       # empty output, exit 0
-   termina session new smoke                  # prints nothing
-   termina session list                       # smoke<TAB>1<TAB>0
-   termina tab new smoke                      # 2<TAB><pane-id>
-   termina pane new smoke                     # <pane-id>
-   termina pane list smoke                    # id<TAB>tab<TAB>focused|unfocused<TAB>pid lines
-   termina pane run smoke -- 'echo hello'
-   termina pane capture smoke --lines 20      # eventually contains hello
-   termina command smoke 'rename-tab build logs'   # renamed tab 1 ...
-   termina tab rename smoke active tests             # prints nothing
-   termina session rename smoke renamed               # prints nothing
-   termina session list                                # renamed<TAB>...<TAB>0
-   termina command renamed 'greet world'              # Lua plugin output, if configured
-   termina session kill renamed                       # prints nothing; daemon exits
+   sodium session list                       # empty output, exit 0
+   sodium session new smoke                  # prints nothing
+   sodium session list                       # smoke<TAB>1<TAB>0
+   sodium tab new smoke                      # 2<TAB><pane-id>
+   sodium pane new smoke                     # <pane-id>
+   sodium pane list smoke                    # id<TAB>tab<TAB>focused|unfocused<TAB>pid lines
+   sodium pane run smoke -- 'echo hello'
+   sodium pane capture smoke --lines 20      # eventually contains hello
+   sodium command smoke 'rename-tab build logs'   # renamed tab 1 ...
+   sodium tab rename smoke active tests             # prints nothing
+   sodium session rename smoke renamed               # prints nothing
+   sodium session list                                # renamed<TAB>...<TAB>0
+   sodium command renamed 'greet world'              # Lua plugin output, if configured
+   sodium session kill renamed                       # prints nothing; daemon exits
    ```
 
-3. **TUI:** `termina` in an existing terminal outside termina (and `termina --tui` anywhere)
+3. **TUI:** `sodium` in an existing terminal outside sodium (and `sodium --tui` anywhere)
    attaches in the host terminal; verify the status/tab row, `ctrl+b s` splits right/below per BSP
    rule, `ctrl+b o` cycles focus, `ctrl+b :` opens the `:` prompt (try `rename-tab build` and
    `rename-session work`), `ctrl+b d` detaches and restores terminal modes/cursor, and attaching
-   again resumes the same tabs and panes. `termina --gui` still opens the native window on
+   again resumes the same tabs and panes. `sodium --gui` still opens the native window on
    Windows.
-4. **Native (Windows):** `termina --gui` (or launching `termina.exe` from Explorer) opens the
+4. **Native (Windows):** `sodium --gui` (or launching `sodium.exe` from Explorer) opens the
    minimal Win32 window with standard title bar; `chrome.enabled = false` hides decorations;
    verify configured colours/font/opacity, drag selection with `ctrl+shift+c`/`ctrl+insert`,
    click-to-focus between panes, wheel scrollback, mouse reporting to an app that enables mode
@@ -581,29 +609,29 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
    quoted paths, Kitty image alignment while scrolling, and remote drop/paste upload over
    `--ssh`. Verify unfocused panes are dimmed, the status row shows configured `#{user}` /
    `#{git_branch}` / `#{git_status}` widgets, and `ctrl+b :` opens the prompt (try `rename-tab
-   build` and `rename-session work`; Esc/Ctrl+C cancels). In a pane run `termina <other-session>`:
+   build` and `rename-session work`; Esc/Ctrl+C cancels). In a pane run `sodium <other-session>`:
    the same window switches to that session and the command exits; exiting/detaching it returns
-   to the first session. `termina --tui <session>` in a pane runs a nested TUI instead.
-5. **Remote SSH:** with a reachable host that has `termina` on `PATH` and the submodule built,
-   from another terminal `termina --ssh <target>` attaches as TUI and `termina --ssh <target>
-   --gui` opens the native GUI locally (on Windows); inside the current GUI pane `termina --ssh
+   to the first session. `sodium --tui <session>` in a pane runs a nested TUI instead.
+5. **Remote SSH:** with a reachable host that has `sodium` on `PATH` and the submodule built,
+   from another terminal `sodium --ssh <target>` attaches as TUI and `sodium --ssh <target>
+   --gui` opens the native GUI locally (on Windows); inside the current GUI pane `sodium --ssh
    <target>` switches that window to the remote session and returns to the previous session when
-   it detaches/exits; `termina --ssh <target> session list` prints remote sessions. A wrong host
+   it detaches/exits; `sodium --ssh <target> session list` prints remote sessions. A wrong host
    prints `ssh connection failed: ...`; killing the connection prints `connection lost: ...` and
    leaves the remote session running.
 
 ## Rollback, backups and destructive commands
 
-- **Rollback:** keep the previous release's `termina` and `terminad` binaries; restore both by
+- **Rollback:** keep the previous release's `sodium` and `sodiumd` binaries; restore both by
   copying them back. There are no migrations or persisted session formats; a daemon restart loses
   all sessions, tabs, layouts, scrollback and processes (no resurrect). Remote uploaded files are
   the only side effect and remain on the remote host; delete them there if needed. A code-level
   rollback is a git revert of the workspace commits.
-- **Backups:** none needed for termina state; no data files or databases exist. Config is
-  read-only to termina and can be backed up like any user file.
+- **Backups:** none needed for sodium state; no data files or databases exist. Config is
+  read-only to sodium and can be backed up like any user file.
 - **Destructive commands:** `cargo clean` deletes `target/` only. Credentials are never stored.
-  Upload temp files use `.termina-upload-<random>` inside `upload.remote_dir` and are removed on
+  Upload temp files use `.sodium-upload-<random>` inside `upload.remote_dir` and are removed on
   failure/abort and after the final file is placed; a crash can leave a temp behind, which is safe
-  to delete manually. `termina session kill` and closing panes terminate pane processes/process
+  to delete manually. `sodium session kill` and closing panes terminate pane processes/process
   groups where supported; descendants that daemonized into a new session/process group may
   survive. Killing the daemon ends every session it holds.

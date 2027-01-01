@@ -1,9 +1,0 @@
-[package]
-name = "termina-tui"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-termina-core = { path = "../termina-core" }
-termina-proto = { path = "../termina-proto" }
-tokio = { workspace = true, features = ["rt", "macros", "io-util", "io-std", "sync", "time", "signal"] }

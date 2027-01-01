@@ -1,0 +1,9 @@
+[package]
+name = "sodium-tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sodium-core = { path = "../sodium-core" }
+sodium-proto = { path = "../sodium-proto" }
+tokio = { workspace = true, features = ["rt", "macros", "io-util", "io-std", "sync", "time", "signal"] }

@@ -1,0 +1,24 @@
+[package]
+name = "sodium-cli"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "sodium_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sodium"
+path = "src/main.rs"
+
+[[bin]]
+name = "sodiumd"
+path = "src/bin/sodiumd.rs"
+
+[dependencies]
+sodium-core = { path = "../sodium-core" }
+sodium-proto = { path = "../sodium-proto" }
+sodium-ghostty-sys = { path = "../sodium-ghostty-sys" }
+sodium-tui = { path = "../sodium-tui" }
+sodium-gui = { path = "../sodium-gui" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal", "io-std"] }

@@ -1,0 +1,75 @@
+# sodium starter configuration.
+#
+# Copy to the config directory (see README.md) and edit:
+#   Windows  %APPDATA%\sodium\config.toml
+#   Linux    $XDG_CONFIG_HOME/sodium/config.toml (else ~/.config/sodium/config.toml)
+#   macOS    ~/Library/Application Support/sodium/config.toml
+#
+# With no file all defaults apply. Validation is strict: an unknown key or bad value
+# prints `config error: <detail>` and exits 2 before anything starts.
+# Most values below are the defaults; the [status] templates are examples (both default to "").
+# Full schema: docs/operations.md#configuration
+#
+# Client-side keys (chrome.*, font.*, colors.*, background.*, tabs.position, keys.*) are read by
+# sodium itself; daemon-side keys (shell, status.*, upload.*, lua.*) are read by sodiumd.
+
+[font]
+# Installed family name; Nerd Fonts often install abbreviated on Windows GDI
+# (e.g. "CaskaydiaCove NFM", not "CaskaydiaCove Nerd Font Mono").
+family = "monospace"
+size = 13.0
+# fallback = ["Cascadia Mono", "Consolas"]
+
+[colors]
+foreground = "#e5e5e5"
+background = "#000000"
+cursor = "#ffffff"
+selection = "#44475a"
+# How far unfocused panes fade toward colors.background: 0.0 off, 1.0 fully background.
+unfocused_dim = 0.45
+# palette = ["#000000", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5", "#666666", "#f14c4c", "#23d18b", "#f5f543", "#3b8eea", "#d670d6", "#29b8db", "#ffffff"]
+
+[background]
+opacity = 1.0
+
+# Native window (Windows client): false hides the title bar, border and window controls.
+[chrome]
+enabled = true
+# Inner padding in pixels around the native Windows client's grid (TUI ignores it).
+padding = 0
+
+[tabs]
+position = "top"    # "top" or "bottom"
+
+[upload]
+remote_dir = "/tmp/sodium-uploads"
+max_mb = 20
+
+# Shell for new panes. Absent picks $SHELL / sh / bash / zsh / fish on Unix and
+# pwsh / powershell / cmd on Windows. A missing shell warns and falls back.
+# shell = "pwsh"
+
+[keys]
+leader = "ctrl+b"
+
+# Override only the actions you want; the rest keep defaults
+# (new-tab leader c, new-pane leader s, next-tab leader n, prev-tab leader p,
+#  select-tab-1..9 leader 1..9, close-tab leader x, next-pane leader o,
+#  close-pane leader k, detach leader d, command-prompt leader :).
+# Directional pane focus actions focus-left/focus-right/focus-up/focus-down are
+# unbound by default: bind e.g. focus-left = "leader h" or "alt+left".
+[keys.bind]
+new-tab = "leader c"
+new-pane = "leader s"
+
+# Single status row. #{...} tokens: session, tab, tab_index, tab_title, user, host, cwd,
+# git_branch, git_status, git_dirty, widget:<name>.
+[status]
+left = "#{session} #{user}@#{host}"
+right = "#{git_branch}#{git_dirty} #{git_status}"
+
+# Lua next to this file loads automatically: init.lua (sodium.set overrides) and
+# plugins/*.lua (sodium.command / sodium.widget). Keep init/plugins_dir unset to use
+# those defaults; setting them explicitly requires the path to exist.
+[lua]
+enabled = true

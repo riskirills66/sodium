@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/termina-core", "crates/termina-proto", "crates/termina-ghostty-sys", "crates/termina-tui", "crates/termina-gui", "crates/termina-cli"]
+members = ["crates/sodium-core", "crates/sodium-proto", "crates/sodium-ghostty-sys", "crates/sodium-tui", "crates/sodium-gui", "crates/sodium-cli"]
 
 [workspace.dependencies]
 tokio = "1"

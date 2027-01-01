@@ -606,6 +606,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "sodium-cli"
+version = "0.1.0"
+dependencies = [
+ "sodium-core",
+ "sodium-ghostty-sys",
+ "sodium-gui",
+ "sodium-proto",
+ "sodium-tui",
+ "tokio",
+]
+
+[[package]]
+name = "sodium-core"
+version = "0.1.0"
+dependencies = [
+ "mlua",
+ "nix 0.32.0",
+ "portable-pty",
+ "sha2",
+ "sodium-ghostty-sys",
+ "sodium-proto",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "sodium-ghostty-sys"
+version = "0.1.0"
+dependencies = [
+ "png",
+]
+
+[[package]]
+name = "sodium-gui"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "sodium-core",
+ "sodium-ghostty-sys",
+ "sodium-proto",
+ "tokio",
+ "windows",
+]
+
+[[package]]
+name = "sodium-proto"
+version = "0.1.0"
+
+[[package]]
+name = "sodium-tui"
+version = "0.1.0"
+dependencies = [
+ "sodium-core",
+ "sodium-proto",
+ "tokio",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -625,64 +683,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "termina-cli"
-version = "0.1.0"
-dependencies = [
- "termina-core",
- "termina-ghostty-sys",
- "termina-gui",
- "termina-proto",
- "termina-tui",
- "tokio",
-]
-
-[[package]]
-name = "termina-core"
-version = "0.1.0"
-dependencies = [
- "mlua",
- "nix 0.32.0",
- "portable-pty",
- "sha2",
- "termina-ghostty-sys",
- "termina-proto",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "termina-ghostty-sys"
-version = "0.1.0"
-dependencies = [
- "png",
-]
-
-[[package]]
-name = "termina-gui"
-version = "0.1.0"
-dependencies = [
- "png",
- "termina-core",
- "termina-ghostty-sys",
- "termina-proto",
- "tokio",
- "windows",
-]
-
-[[package]]
-name = "termina-proto"
-version = "0.1.0"
-
-[[package]]
-name = "termina-tui"
-version = "0.1.0"
-dependencies = [
- "termina-core",
- "termina-proto",
- "tokio",
 ]
 
 [[package]]

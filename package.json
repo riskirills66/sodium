@@ -1,5 +1,5 @@
 {
-	"name": "termina",
+	"name": "sodium",
 	"private": true,
 	"scripts": {
 		"memwrite": "bun scripts/memory/mem.ts write",

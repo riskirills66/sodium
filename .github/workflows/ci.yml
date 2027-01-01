@@ -21,17 +21,17 @@ jobs:
           components: rustfmt, clippy
       - name: Normalize line endings
         shell: bash
-        run: sed -i 's/\r$//' scripts/*.sh crates/termina-ghostty-sys/LIBGHOSTTY_PIN
+        run: sed -i 's/\r$//' scripts/*.sh crates/sodium-ghostty-sys/LIBGHOSTTY_PIN
       - name: Read pinned Zig version
         shell: bash
-        run: echo "ZIG_VERSION=$(sed -n 's/^zig_version=//p' crates/termina-ghostty-sys/LIBGHOSTTY_PIN)" >> "$GITHUB_ENV"
+        run: echo "ZIG_VERSION=$(sed -n 's/^zig_version=//p' crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)" >> "$GITHUB_ENV"
       - uses: mlugg/setup-zig@v1
         with:
           version: ${{ env.ZIG_VERSION }}
       - uses: oven-sh/setup-bun@v2
       - name: Build pinned libghostty
         shell: bash
-        run: cargo build -p termina-ghostty-sys
+        run: cargo build -p sodium-ghostty-sys
       - name: Check gate
         shell: bash
         run: bash scripts/check_gate.sh

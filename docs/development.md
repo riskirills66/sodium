@@ -26,34 +26,34 @@ which one to load. Facts that can go stale carry the date they were recorded.
 ## Workspace
 
 Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.1.0` for
-the v0.1 release. Binaries `termina` and `terminad` are built from `crates/termina-cli` (`src/main.rs`
-and `src/bin/terminad.rs`).
+the v0.1 release. Binaries `sodium` and `sodiumd` are built from `crates/sodium-cli` (`src/main.rs`
+and `src/bin/sodiumd.rs`).
 
 |Crate|Owns|
 |---|---|
-|`crates/termina-ghostty-sys`|Pinned libghostty-vt build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. The only crate that calls libghostty.|
-|`crates/termina-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
-|`crates/termina-core`|Config (plus Lua overrides/plugins), shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, status row, command dispatch, compositor, keymap, Kitty store, upload sink, headless control, coalescing server and transports.|
-|`crates/termina-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
-|`crates/termina-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, selection/copy, drop and clipboard upload capture.|
-|`crates/termina-cli`|Bins `termina` and `terminad`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, client mode selection (terminal TUI default, `--tui`/`--gui`, in-GUI switch request), headless `session`/`tab`/`pane` control and plain output.|
+|`crates/sodium-ghostty-sys`|Pinned libghostty-vt build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. The only crate that calls libghostty.|
+|`crates/sodium-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
+|`crates/sodium-core`|Config (plus Lua overrides/plugins), shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, status row, command dispatch, compositor, keymap, Kitty store, upload sink, headless control, coalescing server and transports.|
+|`crates/sodium-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
+|`crates/sodium-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, selection/copy, drop and clipboard upload capture.|
+|`crates/sodium-cli`|Bins `sodium` and `sodiumd`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, client mode selection (terminal TUI default, `--tui`/`--gui`, in-GUI switch request), headless `session`/`tab`/`pane` control and plain output.|
 
-`termina-proto` stays std-only so every client and the daemon share one codec. `termina-core` never
-imports a GUI toolkit, and only `termina-ghostty-sys` calls libghostty.
+`sodium-proto` stays std-only so every client and the daemon share one codec. `sodium-core` never
+imports a GUI toolkit, and only `sodium-ghostty-sys` calls libghostty.
 
 ## Toolchain and commands
 
 - **Rust:** `cargo` / `rustc` 1.99, edition 2024. Common workspace commands from the repository
   root:
-  - `cargo build` / `cargo build --release` (release binaries in `target/release/termina` and
-    `target/release/terminad`, `.exe` on Windows)
-  - `cargo test --workspace` (or `cargo test -p termina-core` for one crate)
+  - `cargo build` / `cargo build --release` (release binaries in `target/release/sodium` and
+    `target/release/sodiumd`, `.exe` on Windows)
+  - `cargo test --workspace` (or `cargo test -p sodium-core` for one crate)
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo fmt --check` (apply with `cargo fmt`)
-  - `cargo build -p termina-ghostty-sys` to build only the pinned C library
+  - `cargo build -p sodium-ghostty-sys` to build only the pinned C library
 - **Pinned Zig and libghostty build:** libghostty is mandatory, pinned and built from the vendored
-  Ghostty submodule at `crates/termina-ghostty-sys/vendor/ghostty`. Initialize it once with
-  `git submodule update --init --recursive`. `crates/termina-ghostty-sys/LIBGHOSTTY_PIN` records
+  Ghostty submodule at `crates/sodium-ghostty-sys/vendor/ghostty`. Initialize it once with
+  `git submodule update --init --recursive`. `crates/sodium-ghostty-sys/LIBGHOSTTY_PIN` records
   `zig_version=0.17.0`, `ghostty_tag=v1.4.0`, `ghostty_commit=83fb95624b0439ee660c2679b43b38c8b63769cd`
   and `library=libghostty-vt`. `build.rs` verifies the vendored commit (when the checkout has
   `.git`), requires Zig to report exactly the pinned version, runs
@@ -64,7 +64,7 @@ imports a GUI toolkit, and only `termina-ghostty-sys` calls libghostty.
   build blocks the workspace build with no fallback.
   `ZIG=C:/Users/riski/toolchains/zig-x86_64-windows-0.17.0/zig.exe cargo build` is the local
   Windows form when Zig is not on `PATH`.
-- **Bindings:** `crates/termina-ghostty-sys/src/bindings.rs` is generated from the pinned
+- **Bindings:** `crates/sodium-ghostty-sys/src/bindings.rs` is generated from the pinned
   libghostty header (bindgen header comment: `rust-bindgen 0.73.2`) and checked in. Upgrade the pin
   and regenerate the bindings in one deliberate commit; never hand-edit the ABI.
 - **Loop tooling:** `bun` 1.4 with `package.json` scripts only — memory and live claims. Run
@@ -82,17 +82,17 @@ imports a GUI toolkit, and only `termina-ghostty-sys` calls libghostty.
 
 The root `[workspace.dependencies]` table and per-crate manifests are the complete list:
 
-- `tokio` — async IPC, PTY/process IO, signals and timers (`termina-core`, `termina-tui`,
-  `termina-gui`, `termina-cli`), with per-crate feature subsets.
+- `tokio` — async IPC, PTY/process IO, signals and timers (`sodium-core`, `sodium-tui`,
+  `sodium-gui`, `sodium-cli`), with per-crate feature subsets.
 - `toml`, `sha2` and `mlua` (`lua54`, `vendored`, `send`) — hand-validated config parsing,
   SHA-256 upload integrity, and embedded Lua config overrides/plugin commands and status widgets in
-  `termina-core`.
-- `png` — libghostty's `GHOSTTY_SYS_OPT_DECODE_PNG` callback in `termina-ghostty-sys` and
-  clipboard bitmap encoding in `termina-gui`.
-- `portable-pty` — Unix PTY and Windows ConPTY creation/resize/child handling in `termina-core`.
-- `nix` — Unix-only (`signal`, `process`, `user`) process-group signalling in `termina-core`.
+  `sodium-core`.
+- `png` — libghostty's `GHOSTTY_SYS_OPT_DECODE_PNG` callback in `sodium-ghostty-sys` and
+  clipboard bitmap encoding in `sodium-gui`.
+- `portable-pty` — Unix PTY and Windows ConPTY creation/resize/child handling in `sodium-core`.
+- `nix` — Unix-only (`signal`, `process`, `user`) process-group signalling in `sodium-core`.
 - `windows` — Windows-only Win32 window, GDI, keyboard, clipboard, drop and shell APIs in
-  `termina-gui`.
+  `sodium-gui`.
 - `gtk4` — declared in `[workspace.dependencies]` for the later Linux native client; no v0.1
   crate links it.
 - `libghostty-vt` — not a crates.io dependency; built from the pinned vendored Ghostty source as
@@ -106,8 +106,8 @@ known limits with `shortcut: <limit>, <when to upgrade>`.
 ## Tests
 
 - `cargo test` runs the workspace unit tests in each crate's `#[cfg(test)]` modules plus the CLI
-  end-to-end lifecycle tests in `crates/termina-cli/tests/lifecycle.rs` against the real `termina`
-  and `terminad` binaries. Coverage includes the protocol codec, config validation, keymap,
+  end-to-end lifecycle tests in `crates/sodium-cli/tests/lifecycle.rs` against the real `sodium`
+  and `sodiumd` binaries. Coverage includes the protocol codec, config validation, keymap,
   shell resolution, BSP layout/compositor, Kitty store and clipping, upload sanitization/caps,
   headless control and tmux-like command dispatch, config Lua overrides/plugins, status row
   templates/git widgets, server lifecycle on temp sockets/named pipes, the stdio bridge without a
@@ -125,10 +125,10 @@ known limits with `shortcut: <limit>, <when to upgrade>`.
 
 1. Checks out the repo with `submodules: recursive` so the pinned Ghostty source is present.
 2. Installs Rust `1.99` with `rustfmt` and `clippy`.
-3. Normalizes CRLF in `scripts/*.sh` and `crates/termina-ghostty-sys/LIBGHOSTTY_PIN`, reads
+3. Normalizes CRLF in `scripts/*.sh` and `crates/sodium-ghostty-sys/LIBGHOSTTY_PIN`, reads
    `zig_version` from the pin and installs it with `mlugg/setup-zig@v1`.
 4. Installs bun (`oven-sh/setup-bun@v2`).
-5. Builds the pinned library with `cargo build -p termina-ghostty-sys`.
+5. Builds the pinned library with `cargo build -p sodium-ghostty-sys`.
 6. Runs `bash scripts/check_gate.sh`.
 
 The Windows job exercises the native GUI code; the Linux job builds the workspace without a native
