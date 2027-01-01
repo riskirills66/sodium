@@ -350,6 +350,54 @@ struct GlyphBitmap {
 const GLYPH_CACHE_LIMIT: usize = 4096;
 const GLYPH_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+struct DibTarget {
+    bits: *mut u32,
+    width: usize,
+    height: usize,
+}
+
+impl DibTarget {
+    /// Fill a rectangle, clipping to the backbuffer. Safe when a resize paint
+    /// still has a grid from the previous client size.
+    fn fill_rect(&self, x: usize, y: usize, width: usize, height: usize, color: u32) {
+        let x0 = x.min(self.width);
+        let y0 = y.min(self.height);
+        let x1 = x.saturating_add(width).min(self.width);
+        let y1 = y.saturating_add(height).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let len = x1 - x0;
+        for row in y0..y1 {
+            let start = row * self.width + x0;
+            // SAFETY: clipped coordinates stay inside the DIB allocation.
+            unsafe {
+                std::slice::from_raw_parts_mut(self.bits.add(start), len).fill(color);
+            }
+        }
+    }
+
+    /// Copy a glyph bitmap, clipping to the backbuffer. Safe when a resize paint
+    /// still has a grid from the previous client size.
+    fn copy_glyph(&self, x: usize, y: usize, glyph: &GlyphBitmap) {
+        if x >= self.width || y >= self.height || glyph.width == 0 || glyph.height == 0 {
+            return;
+        }
+        let copy_w = glyph.width.min(self.width - x);
+        let copy_h = glyph.height.min(self.height - y);
+        for row in 0..copy_h {
+            let source = &glyph.pixels[row * glyph.width..row * glyph.width + copy_w];
+            let start = (y + row) * self.width + x;
+            // SAFETY: clipped coordinates stay inside the DIB allocation.
+            unsafe {
+                std::slice::from_raw_parts_mut(self.bits.add(start), copy_w)
+                    .copy_from_slice(source);
+            }
+        }
+    }
+}
+
 impl Drop for BackBuffer {
     fn drop(&mut self) {
         // SAFETY: handles were created by CreateCompatibleDC/CreateDIBSection.
@@ -1514,21 +1562,24 @@ fn paint_window(hwnd: Hwnd) {
             return;
         };
         if state.ensure_backbuffer(hdc, width, height) {
-            let (memory, bits, pitch) = match state.backbuffer.as_ref() {
+            let (memory, dib) = match state.backbuffer.as_ref() {
                 Some(backbuffer) => (
                     backbuffer.dc,
-                    backbuffer.bits,
-                    backbuffer.width.max(1) as usize,
+                    Some(DibTarget {
+                        bits: backbuffer.bits,
+                        width: backbuffer.width.max(1) as usize,
+                        height: backbuffer.height.max(1) as usize,
+                    }),
                 ),
-                None => (hdc, std::ptr::null_mut(), 0),
+                None => (hdc, None),
             };
-            paint_state(memory, hwnd, state, bits, pitch);
+            paint_state(memory, hwnd, state, dib);
             // SAFETY: both DCs and client dimensions are valid for this paint cycle.
             unsafe {
                 let _ = BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
             }
         } else {
-            paint_state(hdc, hwnd, state, std::ptr::null_mut(), 0);
+            paint_state(hdc, hwnd, state, None);
         }
     });
     unsafe {
@@ -1580,35 +1631,6 @@ fn glyph_font(
 
 fn rgb_dib(color: Rgb) -> u32 {
     u32::from(color.b) | (u32::from(color.g) << 8) | (u32::from(color.r) << 16)
-}
-
-fn fill_dib_rect(
-    bits: *mut u32,
-    pitch_pixels: usize,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    color: u32,
-) {
-    // SAFETY: callers keep each rectangle inside the backbuffer bounds.
-    unsafe {
-        for row in y..y + height {
-            let start = row * pitch_pixels + x;
-            std::slice::from_raw_parts_mut(bits.add(start), width).fill(color);
-        }
-    }
-}
-
-fn copy_glyph_bitmap(bits: *mut u32, pitch_pixels: usize, x: usize, y: usize, glyph: &GlyphBitmap) {
-    // SAFETY: callers keep the glyph rectangle inside the backbuffer bounds.
-    unsafe {
-        for row in 0..glyph.height {
-            let source = &glyph.pixels[row * glyph.width..(row + 1) * glyph.width];
-            let start = (y + row) * pitch_pixels + x;
-            std::slice::from_raw_parts_mut(bits.add(start), glyph.width).copy_from_slice(source);
-        }
-    }
 }
 
 fn render_glyph_bitmap(
@@ -1705,13 +1727,7 @@ fn render_glyph_bitmap(
     })
 }
 
-fn paint_state(
-    hdc: Hdc,
-    hwnd: Hwnd,
-    state: &mut WindowState,
-    dib_bits: *mut u32,
-    dib_pitch_pixels: usize,
-) {
+fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTarget>) {
     let background = rgb_ref(state.theme.background);
     let cursor_color = rgb_ref(state.theme.cursor);
     let mut client = Rect::default();
@@ -1722,7 +1738,7 @@ fn paint_state(
         FillRect(hdc, &client, brush);
         DeleteObject(brush);
         SetBkMode(hdc, TRANSPARENT);
-        if !dib_bits.is_null() {
+        if dib.is_some() {
             GdiFlush();
         }
     }
@@ -1731,6 +1747,8 @@ fn paint_state(
     let cell_h = state.cell_h.max(1);
     let cols = state.grid.cols;
     let rows = state.grid.rows;
+    let paint_cols = drawable_cells(dib, cols, cell_w, false);
+    let paint_rows = drawable_cells(dib, rows, cell_h, true);
     {
         let WindowState {
             grid,
@@ -1741,12 +1759,11 @@ fn paint_state(
             glyph_cache_bytes,
             ..
         } = state;
-        let has_dib = !dib_bits.is_null();
         let mut selected_font: Hfont = std::ptr::null_mut();
         let mut previous_font: Hfont = std::ptr::null_mut();
         let mut last_color = u32::MAX;
-        for row in 0..rows {
-            for col in 0..cols {
+        for row in 0..paint_rows {
+            for col in 0..paint_cols {
                 let Some(cell) = grid.cell(row, col) else {
                     continue;
                 };
@@ -1766,10 +1783,8 @@ fn paint_state(
                 let x = i32::from(col) * cell_w;
                 let y = i32::from(row) * cell_h;
                 if selected || bg_color != theme.background {
-                    if has_dib {
-                        fill_dib_rect(
-                            dib_bits,
-                            dib_pitch_pixels,
+                    if let Some(dib) = dib {
+                        dib.fill_rect(
                             x as usize,
                             y as usize,
                             cell_w as usize * usize::from(cell.width.max(1)),
@@ -1797,7 +1812,7 @@ fn paint_state(
                 let mut chars = cell.text.chars();
                 let first_char = chars.next();
                 let single = first_char.is_some() && chars.next().is_none();
-                if has_dib && single {
+                if dib.is_some() && single {
                     let ch = first_char.expect("checked above");
                     let mut encoded = [0u16; 2];
                     let units = ch.encode_utf16(&mut encoded);
@@ -1813,13 +1828,9 @@ fn paint_state(
                             width: u16::from(cell.width),
                         };
                         if let Some(glyph) = glyph_cache.get(&key) {
-                            copy_glyph_bitmap(
-                                dib_bits,
-                                dib_pitch_pixels,
-                                x as usize,
-                                y as usize,
-                                glyph,
-                            );
+                            if let Some(dib) = dib {
+                                dib.copy_glyph(x as usize, y as usize, glyph);
+                            }
                             continue;
                         }
                         let bytes = usize::from(cell.width.max(1))
@@ -1838,13 +1849,9 @@ fn paint_state(
                                 bg_ref,
                             )
                         {
-                            copy_glyph_bitmap(
-                                dib_bits,
-                                dib_pitch_pixels,
-                                x as usize,
-                                y as usize,
-                                &glyph,
-                            );
+                            if let Some(dib) = dib {
+                                dib.copy_glyph(x as usize, y as usize, &glyph);
+                            }
                             *glyph_cache_bytes += glyph.pixels.len() * 4;
                             glyph_cache.insert(key, glyph);
                             continue;
@@ -1972,6 +1979,14 @@ fn paint_state(
     paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
 }
 
+fn drawable_cells(dib: Option<DibTarget>, cells: u16, cell_px: i32, vertical: bool) -> u16 {
+    let Some(dib) = dib else {
+        return cells;
+    };
+    let limit = if vertical { dib.height } else { dib.width };
+    (limit / cell_px.max(1) as usize).min(usize::from(cells)) as u16
+}
+
 fn paint_cursor(
     hdc: Hdc,
     state: &WindowState,
@@ -2057,6 +2072,36 @@ mod tests {
         let (width, height) = measure_cell_px(&theme).expect("GDI font measurement");
         assert!(width > 0);
         assert!(height >= theme.font_px());
+    }
+
+    #[test]
+    fn dib_writes_clip_to_backbuffer_when_grid_is_stale() {
+        let mut pixels = vec![0u32; 4 * 3 + 16];
+        let guard_start = 4 * 3;
+        let dib = DibTarget {
+            bits: pixels.as_mut_ptr(),
+            width: 4,
+            height: 3,
+        };
+        assert_eq!(drawable_cells(Some(dib), 20, 10, false), 0);
+        let larger = DibTarget {
+            bits: pixels.as_mut_ptr(),
+            width: 100,
+            height: 50,
+        };
+        assert_eq!(drawable_cells(Some(larger), 200, 10, false), 10);
+        assert_eq!(drawable_cells(Some(larger), 100, 22, true), 2);
+        dib.fill_rect(2, 2, 100, 100, 0x00ff_00ff);
+        assert_eq!(pixels[2 * 4 + 2], 0x00ff_00ff);
+        assert_eq!(pixels[2 * 4 + 3], 0x00ff_00ff);
+        let glyph = GlyphBitmap {
+            width: 4,
+            height: 2,
+            pixels: vec![0x00aa_0000; 8],
+        };
+        dib.copy_glyph(3, 2, &glyph);
+        assert_eq!(pixels[2 * 4 + 3], 0x00aa_0000);
+        assert!(pixels[guard_start..].iter().all(|pixel| *pixel == 0));
     }
 
     #[test]
