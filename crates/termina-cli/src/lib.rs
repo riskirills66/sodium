@@ -6,10 +6,11 @@ pub mod client;
 pub mod output;
 
 use std::fmt;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 
 use termina_core::config::{Config, ConfigError};
 use termina_core::transport;
+use termina_gui::{ConnectionSpec, SwitchOutcome};
 
 pub use args::CommandLine;
 
@@ -65,13 +66,50 @@ pub enum FrontendPlan {
     GuiThenTui,
 }
 
-/// Choose GUI-then-TUI only when the native backend exists and `--tui` was not requested (R13, R14).
-pub fn plan_frontend(force_tui: bool, gui_available: bool) -> FrontendPlan {
+/// Choose the client mode from explicit flags, native backend availability and whether the
+/// process was launched inside an existing terminal window.
+pub fn plan_frontend(
+    force_tui: bool,
+    force_gui: bool,
+    gui_available: bool,
+    existing_terminal: bool,
+) -> FrontendPlan {
     if force_tui || !gui_available {
         FrontendPlan::Tui
-    } else {
+    } else if force_gui || !existing_terminal {
         FrontendPlan::GuiThenTui
+    } else {
+        FrontendPlan::Tui
     }
+}
+
+/// True when stdio is attached to a terminal the user was already working in (not a fresh
+/// console created for a double-clicked binary).
+pub fn launched_from_terminal() -> bool {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+        }
+        let mut processes = [0u32; 2];
+        // SAFETY: processes is a valid buffer of two entries.
+        let count =
+            unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
+        count > 1
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn termina_host_session(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get("TERMINA")?;
+    get("TERMINA_SESSION").filter(|session| !session.is_empty())
 }
 
 /// Execute one CLI invocation after loading config first (R28–R30).
@@ -86,8 +124,9 @@ pub async fn run(
         CommandLine::Attach {
             session,
             force_tui,
+            force_gui,
             ssh,
-        } => run_attach(&session, force_tui, ssh.as_deref(), &config).await,
+        } => run_attach(&session, force_tui, force_gui, ssh.as_deref(), &config).await,
         CommandLine::Control { action, ssh } => run_control(action, ssh.as_deref()).await,
     }
 }
@@ -103,13 +142,33 @@ async fn run_bridge() -> Result<(), CliError> {
 async fn run_attach(
     session: &str,
     force_tui: bool,
+    force_gui: bool,
     ssh: Option<&str>,
     config: &Config,
 ) -> Result<(), CliError> {
-    let plan = plan_frontend(force_tui, termina_gui::available());
+    if !force_tui
+        && !force_gui
+        && let Some(host_session) = termina_host_session(|key| std::env::var(key).ok())
+    {
+        let target = ConnectionSpec {
+            session: session.to_string(),
+            ssh: ssh.map(str::to_owned),
+        };
+        match termina_gui::request_switch(&host_session, &target).await {
+            SwitchOutcome::Accepted => return Ok(()),
+            SwitchOutcome::Rejected(message) => return Err(CliError::target(message)),
+            SwitchOutcome::Unavailable => {}
+        }
+    }
+    let plan = plan_frontend(
+        force_tui,
+        force_gui,
+        termina_gui::available(),
+        launched_from_terminal(),
+    );
     if plan == FrontendPlan::GuiThenTui {
         let stream = client::open_stream(ssh).await?;
-        match termina_gui::attach(stream, session, config, ssh.is_some()).await {
+        match termina_gui::attach(stream, session, config, ssh).await {
             Ok(()) => return Ok(()),
             Err(error) if error.is_unavailable() => {}
             Err(error) => return Err(CliError::target(error.to_string())),
@@ -140,10 +199,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gui_then_tui_fallback_plan() {
-        assert_eq!(plan_frontend(true, true), FrontendPlan::Tui);
-        assert_eq!(plan_frontend(false, false), FrontendPlan::Tui);
-        assert_eq!(plan_frontend(false, true), FrontendPlan::GuiThenTui);
+    fn frontend_plan_selects_tui_in_existing_terminals_and_gui_without_one() {
+        assert_eq!(plan_frontend(true, false, true, true), FrontendPlan::Tui);
+        assert_eq!(plan_frontend(false, false, false, true), FrontendPlan::Tui);
+        assert_eq!(
+            plan_frontend(false, true, true, true),
+            FrontendPlan::GuiThenTui
+        );
+        assert_eq!(plan_frontend(false, false, true, true), FrontendPlan::Tui);
+        assert_eq!(
+            plan_frontend(false, false, true, false),
+            FrontendPlan::GuiThenTui
+        );
+    }
+
+    #[test]
+    fn detects_termina_host_session_markers() {
+        let get = |key: &str| match key {
+            "TERMINA" => Some("1".to_string()),
+            "TERMINA_SESSION" => Some("work".to_string()),
+            _ => None,
+        };
+        assert_eq!(termina_host_session(get), Some("work".to_string()));
+        assert_eq!(termina_host_session(|_| None), None);
+        assert_eq!(
+            termina_host_session(|key| (key == "TERMINA").then(|| "1".to_string())),
+            None
+        );
     }
 
     #[tokio::test]

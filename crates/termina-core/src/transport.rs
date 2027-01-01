@@ -3,10 +3,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// Default local endpoint: Unix socket path or Windows named pipe path.
 pub fn default_endpoint() -> PathBuf {
@@ -33,6 +35,105 @@ pub fn default_endpoint() -> PathBuf {
 #[cfg(unix)]
 fn current_uid() -> u32 {
     nix::unistd::geteuid().as_raw()
+}
+
+/// Arguments passed to `ssh` for both remote attach and remote control.
+pub fn ssh_argv(target: &str) -> Vec<String> {
+    vec![
+        "-T".to_string(),
+        target.to_string(),
+        "termina".to_string(),
+        "bridge".to_string(),
+    ]
+}
+
+/// Program and arguments used for an SSH bridge child.
+pub fn ssh_command(target: &str) -> (String, Vec<String>) {
+    ("ssh".to_string(), ssh_argv(target))
+}
+
+/// A client byte stream: local socket/named pipe or an SSH stdio bridge child.
+pub enum ClientStream {
+    Local(Stream),
+    Ssh(Box<SshStream>),
+}
+
+/// Duplex stream over an `ssh -T <target> termina bridge` child process.
+pub struct SshStream {
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    child: Child,
+}
+
+impl Drop for SshStream {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Local(stream) => Pin::new(stream).poll_read(cx, buf),
+            ClientStream::Ssh(stream) => Pin::new(&mut stream.stdout).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            ClientStream::Local(stream) => Pin::new(stream).poll_write(cx, buf),
+            ClientStream::Ssh(stream) => Pin::new(&mut stream.stdin).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Local(stream) => Pin::new(stream).poll_flush(cx),
+            ClientStream::Ssh(stream) => Pin::new(&mut stream.stdin).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Local(stream) => Pin::new(stream).poll_shutdown(cx),
+            ClientStream::Ssh(stream) => Pin::new(&mut stream.stdin).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Spawn the SSH bridge child for `target`.
+pub fn spawn_ssh(target: &str) -> io::Result<SshStream> {
+    let (program, args) = ssh_command(target);
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("ssh connection failed: missing stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("ssh connection failed: missing stdout"))?;
+    Ok(SshStream {
+        stdin,
+        stdout,
+        child,
+    })
 }
 
 /// One accepted or connecting client byte stream.

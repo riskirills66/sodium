@@ -57,7 +57,7 @@ Versioning is `0.1.0` across the workspace crates for v0.1. Version lives in eac
 |Command|What it does|
 |---|---|
 |`terminad`|Run the daemon in the foreground. Loads and validates config first, binds the local endpoint, serves sessions, and exits when the last session closes (removing its socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
-|`termina [attach] [--tui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. On Windows without `--tui` it tries the native client first; if no native backend exists or the window fails to start it falls back to TUI. `--tui` forces TUI. Config is loaded before parsing/spawning anything. Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
+|`termina [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI on Windows. `--tui` forces TUI (nested inside a termina pane); `--gui` forces the native GUI. Config is loaded before parsing/spawning anything. Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
 |`termina bridge`|Internal hidden subcommand used as the remote side of `ssh -T <target> termina bridge`: ensures the local daemon is running and copies stdin/stdout to/from the daemon socket byte-for-byte. Takes no arguments.|
 
 `termina` auto-starts `terminad` when no local listener can be connected (attach and headless
@@ -73,16 +73,39 @@ Local endpoint:
   mode `0700`, socket mode `0600`.
 - Windows: named pipe `\\.\pipe\termina-<user>` with a DACL granting only the current user.
 
+### Client mode and session switching
+
+- **Launch mode:** from an existing terminal outside termina, `termina [attach]` defaults to TUI on
+  every OS (including Windows). `--gui` forces the native Windows GUI; launching without an
+  existing terminal (Explorer/shortcut) also opens the native GUI. `--tui` and `--gui` are mutually
+  exclusive.
+- **Inside a native GUI:** every pane shell receives `TERMINA=1`, `TERMINA_SESSION=<session>` and
+  `TERMINA_PANE=<pane-id>`. Running `termina [attach] [--ssh <target>] [<session>]` in that pane
+  from the same machine sends a local switch request to the GUI attached to `TERMINA_SESSION`;
+  the GUI attaches the target session in the same window and the command exits immediately. If
+  the target is the current session the command is a successful no-op; if it is busy or fails,
+  the error goes to the pane and the current GUI attachment is untouched. `--tui` inside a pane
+  starts a nested TUI client instead; `--gui` opens a new GUI window.
+- **Return stack:** switching pushes the previous connection spec. Detaching (`ctrl+b d`) or the
+  target session ending/exiting/connection closing reattaches the previous session in the same
+  window; closing the window exits the GUI and does not return.
+- **Local IPC:** the native GUI listens on a per-session user-local endpoint
+  (`\\.\pipe\termina-gui-<user>-<session>` on Windows, `<runtime-dir>/gui-<session>.sock` on Unix)
+  only while attached to a local session; requests carry the optional SSH target and session name.
+  Environment-based detection is intentional; terminals launched from inside a termina pane
+  inherit the markers.
+
 ### Remote SSH transport
 
 `--ssh <target>` (also `--ssh=<target>`) works for attach and every headless control command. The
 client spawns `ssh -T <target> termina bridge`; the remote daemon runs on the remote host and is
 auto-started by the remote `termina bridge`. The handshake completes before the client enters raw
-mode or opens a window, so SSH password/passphrase prompts stay usable. On Windows without
-`--tui`, the native GUI opens locally and renders the remote session; `--tui` forces terminal
-attach. A failed spawn prints `ssh connection failed: <detail>` and exits non-zero; a lost
-connection prints `connection lost: <detail>`, restores the TUI/terminal or closes the GUI, and
-leaves the remote session running.
+mode or opens a window, so SSH password/passphrase prompts stay usable. From any other terminal
+the default is TUI; `--gui` opens the native GUI locally on Windows. When run inside the current
+native GUI pane, the GUI itself opens the SSH bridge and switches to the remote session in the
+same window (returning to the previous session on detach/exit). A failed spawn prints `ssh
+connection failed: <detail>` and exits non-zero; a lost connection prints `connection lost:
+<detail>`, restores the TUI/terminal or closes the GUI, and leaves the remote session running.
 
 On Windows, local connects retry `ERROR_PIPE_BUSY` briefly while the daemon creates its next
 named-pipe listener instance. This covers `termina bridge`'s two consecutive connects (probe then
@@ -419,20 +442,26 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
    termina session kill smoke                 # prints nothing; daemon exits
    ```
 
-3. **TUI:** `termina --tui` (or `termina` on Linux) attaches in a terminal; verify tab bar row,
-   `ctrl+b s` splits right/below per BSP rule, `ctrl+b o` cycles focus, `ctrl+b d` detaches and
-   restores terminal modes/cursor, and attaching again resumes the same tabs and panes.
-4. **Native (Windows):** `termina` opens the minimal Win32 window with standard title bar;
-   `chrome.enabled = false` hides decorations; verify configured colours/font/opacity, drag
-   selection with `ctrl+shift+c`/`ctrl+insert`, click-to-focus between panes, wheel scrollback,
-   mouse reporting to an app that enables mode 1002/1006, `ctrl+v`/`shift+insert` bracketed paste,
-   local file drop/file-list paste inserting quoted paths, Kitty image alignment while scrolling,
-   and remote drop/paste upload over `--ssh`.
+3. **TUI:** `termina` in an existing terminal outside termina (and `termina --tui` anywhere)
+   attaches in the host terminal; verify tab bar row, `ctrl+b s` splits right/below per BSP rule,
+   `ctrl+b o` cycles focus, `ctrl+b d` detaches and restores terminal modes/cursor, and attaching
+   again resumes the same tabs and panes. `termina --gui` still opens the native window on Windows.
+4. **Native (Windows):** `termina --gui` (or launching `termina.exe` from Explorer) opens the
+   minimal Win32 window with standard title bar; `chrome.enabled = false` hides decorations;
+   verify configured colours/font/opacity, drag selection with `ctrl+shift+c`/`ctrl+insert`,
+   click-to-focus between panes, wheel scrollback, mouse reporting to an app that enables mode
+   1002/1006, `ctrl+v`/`shift+insert` bracketed paste, local file drop/file-list paste inserting
+   quoted paths, Kitty image alignment while scrolling, and remote drop/paste upload over
+   `--ssh`. In a pane run `termina <other-session>`: the same window switches to that session and
+   the command exits; exiting/detaching it returns to the first session. `termina --tui <session>`
+   in a pane runs a nested TUI instead.
 5. **Remote SSH:** with a reachable host that has `termina` on `PATH` and the submodule built,
-   `termina --ssh <target>` opens the native GUI locally (on Windows) attached to the remote
-   daemon; `termina --ssh <target> --tui` attaches in the terminal; `termina --ssh <target>
-   session list` prints remote sessions. A wrong host prints `ssh connection failed: ...`;
-   killing the connection prints `connection lost: ...` and leaves the remote session running.
+   from another terminal `termina --ssh <target>` attaches as TUI and `termina --ssh <target>
+   --gui` opens the native GUI locally (on Windows); inside the current GUI pane `termina --ssh
+   <target>` switches that window to the remote session and returns to the previous session when
+   it detaches/exits; `termina --ssh <target> session list` prints remote sessions. A wrong host
+   prints `ssh connection failed: ...`; killing the connection prints `connection lost: ...` and
+   leaves the remote session running.
 
 ## Rollback, backups and destructive commands
 

@@ -12,13 +12,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use termina_core::config::{Config, Rgb, TabsPosition};
 use termina_core::keymap::{KeyChord, KeyMapper, Keymap, MapperState};
 use termina_core::server::{read_client_message, write_client_message};
+use termina_core::transport::{ClientStream, Listener};
 use termina_proto::{
     Command, KeyCode, Message, Mods, MouseAction, MouseButton, MouseTracking, Resize, UploadResult,
+    error_code,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{Receiver, UnboundedSender, channel, unbounded_channel};
+use tokio::io::{ReadHalf, WriteHalf};
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
+use tokio::task::JoinHandle;
 
 use crate::chrome::{self, layered_alpha};
+use crate::control::{self, ConnectionSpec};
 use crate::render::{CellRect, GraphicsState, Grid, Theme, pane_rects, resolve_color};
 use crate::selection::{self, Selection};
 use crate::upload::{self, UploadCandidate};
@@ -330,8 +334,58 @@ unsafe extern "system" {
 
 #[derive(Debug)]
 enum ModelUpdate {
-    Message(Message),
-    Closed(Result<(), String>),
+    Message {
+        id: u64,
+        message: Message,
+    },
+    Closed {
+        id: u64,
+        result: Result<(), String>,
+    },
+    Switched {
+        id: u64,
+        spec: ConnectionSpec,
+        return_mode: bool,
+    },
+    SwitchFailed {
+        return_mode: bool,
+        error: String,
+    },
+}
+
+enum ConnectionCommand {
+    Switch {
+        spec: ConnectionSpec,
+        return_mode: bool,
+        reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    },
+}
+
+struct ConnectionState {
+    id: u64,
+    spec: ConnectionSpec,
+    writer: WriteHalf<ClientStream>,
+    reader_task: JoinHandle<()>,
+}
+
+impl Drop for ConnectionState {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+#[derive(Default)]
+struct IpcHandle {
+    session: Option<String>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for IpcHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 struct BackBuffer {
@@ -430,7 +484,12 @@ struct WindowState {
     keymap: Keymap,
     mapper: KeyMapper,
     remote_ssh: bool,
-    writer_tx: UnboundedSender<Message>,
+    current_spec: ConnectionSpec,
+    current_id: u64,
+    return_stack: Vec<ConnectionSpec>,
+    awaiting_switch: bool,
+    switch_tx: UnboundedSender<ConnectionCommand>,
+    writer_tx: UnboundedSender<(u64, Message)>,
     updates_rx: Receiver<ModelUpdate>,
     selection: Option<Selection>,
     dragging: bool,
@@ -459,12 +518,14 @@ impl WindowState {
     fn new(
         config: Config,
         keymap: Keymap,
-        remote_ssh: bool,
-        writer_tx: UnboundedSender<Message>,
+        spec: ConnectionSpec,
+        writer_tx: UnboundedSender<(u64, Message)>,
+        switch_tx: UnboundedSender<ConnectionCommand>,
         updates_rx: Receiver<ModelUpdate>,
     ) -> Self {
         let theme = Theme::from_config(&config);
         let (cw, ch) = measure_cell_px(&theme).unwrap_or_else(|| theme.cell_size_px());
+        let remote_ssh = spec.ssh.is_some();
         Self {
             grid: Grid::default(),
             graphics: GraphicsState::default(),
@@ -473,6 +534,11 @@ impl WindowState {
             keymap,
             mapper: KeyMapper::new(),
             remote_ssh,
+            current_spec: spec,
+            current_id: 1,
+            return_stack: Vec::new(),
+            awaiting_switch: false,
+            switch_tx,
             writer_tx,
             updates_rx,
             selection: None,
@@ -633,7 +699,47 @@ impl WindowState {
     }
 
     fn send(&self, message: Message) {
-        let _ = self.writer_tx.send(message);
+        let _ = self.writer_tx.send((self.current_id, message));
+    }
+
+    fn begin_return(&mut self) {
+        let Some(previous) = self.return_stack.pop() else {
+            return;
+        };
+        self.awaiting_switch = true;
+        if self
+            .switch_tx
+            .send(ConnectionCommand::Switch {
+                spec: previous,
+                return_mode: true,
+                reply: None,
+            })
+            .is_err()
+        {
+            self.awaiting_switch = false;
+            self.error = Some("connection lost: GUI supervisor stopped".to_string());
+            self.should_quit = true;
+        }
+    }
+
+    fn reset_for_switch(&mut self) {
+        self.grid = Grid::default();
+        self.graphics = GraphicsState::default();
+        self.selection = None;
+        self.dragging = false;
+        self.mouse_tracking = MouseTracking::default();
+        self.app_mouse_button = None;
+        self.last_mouse_cell = None;
+        self.wheel_remainder = 0;
+        self.pending_high_surrogate = None;
+        self.mapper = KeyMapper::new();
+        self.pending_dialog = None;
+        self.error = None;
+        self.should_quit = false;
+        self.next_upload_id = 1;
+        self.suppress_char = false;
+        self.last_update = None;
+        self.dirty = true;
     }
 
     fn resize_client(&mut self, hwnd: Hwnd) {
@@ -964,82 +1070,292 @@ fn rgb_ref(color: termina_core::config::Rgb) -> u32 {
     u32::from(color.r) | (u32::from(color.g) << 8) | (u32::from(color.b) << 16)
 }
 
-/// Run the native client window over an already-handshaken connection.
-pub async fn run<R, W>(
-    mut reader: R,
-    mut writer: W,
-    config: Config,
-    remote_ssh: bool,
-) -> Result<(), GuiError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let keymap =
-        Keymap::from_config(&config.keys).map_err(|error| GuiError::Failed(error.to_string()))?;
-    let (update_tx, update_rx) = channel::<ModelUpdate>(64);
-    let (writer_tx, mut writer_rx) = unbounded_channel::<Message>();
+struct PendingSwitch {
+    spec: ConnectionSpec,
+    return_mode: bool,
+    reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
 
-    let reader_tx = update_tx.clone();
-    let reader_task = tokio::spawn(async move {
+fn spawn_reader(
+    mut reader: ReadHalf<ClientStream>,
+    id: u64,
+    updates_tx: tokio::sync::mpsc::Sender<ModelUpdate>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
         loop {
-            match read_client_message(&mut reader).await {
-                Ok(Some(message)) => {
-                    if reader_tx.send(ModelUpdate::Message(message)).await.is_err() {
-                        break;
-                    }
-                    wake_window();
-                }
-                Ok(None) => {
-                    let _ = reader_tx
-                        .send(ModelUpdate::Closed(Err(
-                            "connection lost: server closed the connection".to_string(),
-                        )))
-                        .await;
-                    wake_window();
-                    break;
-                }
-                Err(error) => {
-                    let _ = reader_tx
-                        .send(ModelUpdate::Closed(Err(format!(
-                            "connection lost: {error}"
-                        ))))
-                        .await;
-                    wake_window();
-                    break;
-                }
+            let (update, closed) = match read_client_message(&mut reader).await {
+                Ok(Some(message)) => (ModelUpdate::Message { id, message }, false),
+                Ok(None) => (
+                    ModelUpdate::Closed {
+                        id,
+                        result: Err("connection lost: server closed the connection".to_string()),
+                    },
+                    true,
+                ),
+                Err(error) => (
+                    ModelUpdate::Closed {
+                        id,
+                        result: Err(format!("connection lost: {error}")),
+                    },
+                    true,
+                ),
+            };
+            if updates_tx.send(update).await.is_err() {
+                break;
             }
-        }
-    });
-    let writer_update_tx = update_tx;
-    let writer_task = tokio::spawn(async move {
-        while let Some(message) = writer_rx.recv().await {
-            if let Err(error) = write_client_message(&mut writer, &message).await {
-                let _ = writer_update_tx
-                    .send(ModelUpdate::Closed(Err(format!(
-                        "connection lost: {error}"
-                    ))))
-                    .await;
-                wake_window();
+            wake_window();
+            if closed {
                 break;
             }
         }
-    });
+    })
+}
 
-    let result = run_window_loop(config, keymap, remote_ssh, writer_tx, update_rx);
-    reader_task.abort();
-    writer_task.abort();
+async fn wait_open(
+    receiver: &mut Option<UnboundedReceiver<Result<ClientStream, String>>>,
+) -> Result<ClientStream, String> {
+    match receiver.as_mut() {
+        Some(receiver) => receiver
+            .recv()
+            .await
+            .unwrap_or_else(|| Err("connection task failed".to_string())),
+        None => Err("no pending connection".to_string()),
+    }
+}
+
+async fn sync_ipc(
+    ipc: &mut IpcHandle,
+    spec: &ConnectionSpec,
+    cmd_tx: &UnboundedSender<ConnectionCommand>,
+) {
+    let desired = spec.ssh.is_none().then(|| spec.session.clone());
+    if ipc.session == desired {
+        return;
+    }
+    if let Some(task) = ipc.task.take() {
+        task.abort();
+        let _ = task.await;
+    }
+    ipc.session = desired.clone();
+    let Some(session) = desired else {
+        return;
+    };
+    let endpoint = control::control_endpoint(&session);
+    match Listener::bind(&endpoint) {
+        Ok(listener) => {
+            ipc.task = Some(tokio::spawn(accept_control(listener, cmd_tx.clone())));
+        }
+        Err(_) => {
+            ipc.session = None;
+        }
+    }
+}
+
+async fn accept_control(listener: Listener, cmd_tx: UnboundedSender<ConnectionCommand>) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok(stream) => stream,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+        };
+        let tx = cmd_tx.clone();
+        tokio::spawn(async move {
+            let mut stream = stream;
+            let Ok(target) = control::read_request(&mut stream).await else {
+                return;
+            };
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if tx
+                .send(ConnectionCommand::Switch {
+                    spec: target,
+                    return_mode: false,
+                    reply: Some(reply_tx),
+                })
+                .is_err()
+            {
+                return;
+            }
+            let result = match reply_rx.await {
+                Ok(result) => result,
+                Err(_) => Err("GUI control channel closed".to_string()),
+            };
+            let _ = control::write_response(&mut stream, &result).await;
+        });
+    }
+}
+
+async fn run_connections(
+    mut current: ConnectionState,
+    mut out_rx: UnboundedReceiver<(u64, Message)>,
+    mut cmd_rx: UnboundedReceiver<ConnectionCommand>,
+    updates_tx: tokio::sync::mpsc::Sender<ModelUpdate>,
+    config: Config,
+    cmd_tx: UnboundedSender<ConnectionCommand>,
+) {
+    let mut ipc = IpcHandle::default();
+    sync_ipc(&mut ipc, &current.spec, &cmd_tx).await;
+    let mut open_rx: Option<UnboundedReceiver<Result<ClientStream, String>>> = None;
+    let mut pending: Option<PendingSwitch> = None;
+    loop {
+        tokio::select! {
+            message = out_rx.recv() => {
+                let Some((id, message)) = message else {
+                    break;
+                };
+                if id != current.id {
+                    continue;
+                }
+                if let Err(error) = write_client_message(&mut current.writer, &message).await {
+                    let _ = updates_tx
+                        .send(ModelUpdate::Closed {
+                            id: current.id,
+                            result: Err(format!("connection lost: {error}")),
+                        })
+                        .await;
+                    wake_window();
+                }
+            }
+            command = cmd_rx.recv() => {
+                let Some(command) = command else {
+                    break;
+                };
+                let ConnectionCommand::Switch {
+                    spec,
+                    return_mode,
+                    reply,
+                } = command;
+                if pending.is_some() {
+                    let error = "switch already in progress".to_string();
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error.clone()));
+                    }
+                    if return_mode {
+                        let _ = updates_tx
+                            .send(ModelUpdate::SwitchFailed { return_mode: true, error })
+                            .await;
+                        wake_window();
+                    }
+                    continue;
+                }
+                if !return_mode && spec == current.spec {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                    continue;
+                }
+                let (tx, rx) = unbounded_channel();
+                let target = spec.clone();
+                let cfg = config.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(crate::open_connection(&target, &cfg).await);
+                });
+                open_rx = Some(rx);
+                pending = Some(PendingSwitch {
+                    spec,
+                    return_mode,
+                    reply,
+                });
+            }
+            result = wait_open(&mut open_rx), if pending.is_some() => {
+                let pending = pending.take().expect("pending switch");
+                open_rx = None;
+                match result {
+                    Ok(new_stream) => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            write_client_message(
+                                &mut current.writer,
+                                &Message::Command(Command::Detach),
+                            ),
+                        )
+                        .await;
+                        current.reader_task.abort();
+                        let next_id = current.id + 1;
+                        let (read_half, writer) = tokio::io::split(new_stream);
+                        let _ = updates_tx
+                            .send(ModelUpdate::Switched {
+                                id: next_id,
+                                spec: pending.spec.clone(),
+                                return_mode: pending.return_mode,
+                            })
+                            .await;
+                        let reader_task =
+                            spawn_reader(read_half, next_id, updates_tx.clone());
+                        current = ConnectionState {
+                            id: next_id,
+                            spec: pending.spec,
+                            writer,
+                            reader_task,
+                        };
+                        sync_ipc(&mut ipc, &current.spec, &cmd_tx).await;
+                        if let Some(reply) = pending.reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                        wake_window();
+                    }
+                    Err(error) => {
+                        if let Some(reply) = pending.reply {
+                            let _ = reply.send(Err(error.clone()));
+                        }
+                        if pending.return_mode {
+                            let _ = updates_tx
+                                .send(ModelUpdate::SwitchFailed {
+                                    return_mode: true,
+                                    error,
+                                })
+                                .await;
+                            wake_window();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Run the native client window over an already-handshaken connection.
+pub async fn run(
+    stream: ClientStream,
+    config: Config,
+    spec: ConnectionSpec,
+) -> Result<(), GuiError> {
+    let keymap =
+        Keymap::from_config(&config.keys).map_err(|error| GuiError::Failed(error.to_string()))?;
+    let (update_tx, update_rx) = channel::<ModelUpdate>(64);
+    let (out_tx, out_rx) = unbounded_channel::<(u64, Message)>();
+    let (cmd_tx, cmd_rx) = unbounded_channel::<ConnectionCommand>();
+    let (read_half, writer) = tokio::io::split(stream);
+    let reader_task = spawn_reader(read_half, 1, update_tx.clone());
+    let initial = ConnectionState {
+        id: 1,
+        spec: spec.clone(),
+        writer,
+        reader_task,
+    };
+    let supervisor = tokio::spawn(run_connections(
+        initial,
+        out_rx,
+        cmd_rx,
+        update_tx,
+        config.clone(),
+        cmd_tx.clone(),
+    ));
+    let result = run_window_loop(config, keymap, spec, out_tx, cmd_tx, update_rx);
+    supervisor.abort();
     result
 }
 
 fn run_window_loop(
     config: Config,
     keymap: Keymap,
-    remote_ssh: bool,
-    writer_tx: UnboundedSender<Message>,
+    spec: ConnectionSpec,
+    writer_tx: UnboundedSender<(u64, Message)>,
+    switch_tx: UnboundedSender<ConnectionCommand>,
     updates_rx: Receiver<ModelUpdate>,
 ) -> Result<(), GuiError> {
-    let state = WindowState::new(config, keymap, remote_ssh, writer_tx, updates_rx);
+    let state = WindowState::new(config, keymap, spec, writer_tx, switch_tx, updates_rx);
     let (cw, ch) = (state.cell_w, state.cell_h);
     WINDOW_STATE.with(|cell| *cell.borrow_mut() = Some(state));
 
@@ -1170,6 +1486,7 @@ fn apply_pending_updates(hwnd: Hwnd) -> Option<String> {
     UPDATE_POSTED.store(false, Ordering::Release);
     let mut show_dialog = None;
     let mut should_quit = false;
+    let mut needs_resize = false;
     WINDOW_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(state) = borrow.as_mut() else {
@@ -1177,10 +1494,49 @@ fn apply_pending_updates(hwnd: Hwnd) -> Option<String> {
         };
         while let Ok(update) = state.updates_rx.try_recv() {
             match update {
-                ModelUpdate::Message(message) => state.apply_message(message),
-                ModelUpdate::Closed(result) => {
-                    if let Err(detail) = result {
+                ModelUpdate::Message { id, message } => {
+                    if id != state.current_id || state.awaiting_switch {
+                        continue;
+                    }
+                    if let Message::Error(error) = &message
+                        && error.code == error_code::SESSION_ENDED
+                        && !state.return_stack.is_empty()
+                    {
+                        state.begin_return();
+                        continue;
+                    }
+                    state.apply_message(message);
+                }
+                ModelUpdate::Closed { id, result } => {
+                    if id != state.current_id || state.awaiting_switch {
+                        continue;
+                    }
+                    if !state.return_stack.is_empty() {
+                        state.begin_return();
+                    } else if let Err(detail) = result {
                         state.error = Some(detail);
+                        state.should_quit = true;
+                    }
+                }
+                ModelUpdate::Switched {
+                    id,
+                    spec,
+                    return_mode,
+                } => {
+                    let previous = std::mem::replace(&mut state.current_spec, spec);
+                    if !return_mode {
+                        state.return_stack.push(previous);
+                    }
+                    state.current_id = id;
+                    state.awaiting_switch = false;
+                    state.remote_ssh = state.current_spec.ssh.is_some();
+                    state.reset_for_switch();
+                    needs_resize = true;
+                }
+                ModelUpdate::SwitchFailed { return_mode, error } => {
+                    if return_mode {
+                        state.awaiting_switch = false;
+                        state.error = Some(error);
                         state.should_quit = true;
                     }
                 }
@@ -1199,6 +1555,9 @@ fn apply_pending_updates(hwnd: Hwnd) -> Option<String> {
             }
         }
     });
+    if needs_resize {
+        resize_and_send(hwnd);
+    }
     if should_quit {
         // SAFETY: hwnd is valid while the window procedure runs.
         unsafe {
@@ -1648,9 +2007,13 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
             }
             match handle_key_chord(&state.keymap, &mut state.mapper, chord) {
                 KeyAction::Command(command) => {
-                    state.send(Message::Command(command));
-                    if command == Command::Detach {
-                        detach = true;
+                    if command == Command::Detach && !state.return_stack.is_empty() {
+                        state.begin_return();
+                    } else {
+                        state.send(Message::Command(command));
+                        if command == Command::Detach {
+                            detach = true;
+                        }
                     }
                 }
                 KeyAction::Key(chord) => {

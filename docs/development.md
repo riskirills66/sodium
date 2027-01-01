@@ -36,7 +36,7 @@ and `src/bin/terminad.rs`).
 |`crates/termina-core`|Config, shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, compositor, keymap, Kitty store, upload sink, headless control, coalescing server and transports.|
 |`crates/termina-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
 |`crates/termina-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, selection/copy, drop and clipboard upload capture.|
-|`crates/termina-cli`|Bins `termina` and `terminad`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, headless `session`/`tab`/`pane` control and plain output.|
+|`crates/termina-cli`|Bins `termina` and `terminad`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, client mode selection (terminal TUI default, `--tui`/`--gui`, in-GUI switch request), headless `session`/`tab`/`pane` control and plain output.|
 
 `termina-proto` stays std-only so every client and the daemon share one codec. `termina-core` never
 imports a GUI toolkit, and only `termina-ghostty-sys` calls libghostty.

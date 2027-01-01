@@ -295,7 +295,7 @@ slot. A session starts with one tab/one pane unless the shell cannot start (R39)
 
 | Command | Contract |
 |---|---|
-| `termina [attach] [--tui] [--ssh <target>] [<session>]` | Attach to `<session>` (default `default`, created if absent) locally, or on `<target>` when `--ssh` is given (R1, R2, R26). `--tui` forces TUI (R13); otherwise try native GUI and fall back to TUI (R14). Invalid config exits non-zero before starting anything (R28–R30). |
+| `termina [attach] [--tui\|--gui] [--ssh <target>] [<session>]` | Attach to `<session>` (default `default`, created if absent) locally, or on `<target>` when `--ssh` is given (R1, R2, R26). Inside a pane of the current native GUI it switches that GUI in place and exits immediately after acceptance; outside termina an existing terminal defaults to TUI, while `--gui` or launching without an existing terminal opens the native GUI on Windows; `--tui` forces TUI (R13), including nested inside a termina pane; invalid config exits non-zero before starting anything (R28–R30). |
 | `terminad` | Run the daemon in the foreground; loads config, then serves the local socket/named pipe. |
 | `termina bridge` | Internal hidden subcommand for remote use: ensure the local daemon is running and copy stdin/stdout to/from the daemon socket byte-for-byte. |
 
@@ -343,14 +343,23 @@ the current user, otherwise startup fails without touching it (R76). The daemon 
 last session closes and removes its socket (R77). Failure prints `daemon did not start: <detail>`.
 The same `--ssh <target>` bridge serves remote attach and remote control (R62).
 Remote attach and control run `ssh -T <target> termina bridge` as a child; handshake completes
-before the client enters raw mode or opens a window so SSH/password prompts stay usable. The
-native client uses the same remote stream (`ssh -T` stdio) and renders the remote session in its
-local window; `--tui` forces the terminal client. A failed SSH spawn/connect prints `ssh
+before the client enters raw mode or opens a window so SSH/password prompts stay usable. Outside
+termina an existing terminal defaults to TUI, `--gui` opens the native client, and `--tui` forces
+the terminal client. Inside a native GUI pane, the shell environment carries `TERMINA=1`,
+`TERMINA_SESSION` and `TERMINA_PANE`; the CLI sends a local switch request on the per-session
+user-only endpoint (`\\.\pipe\termina-gui-<user>-<session>` or
+`<runtime-dir>/gui-<session>.sock`) to the attached GUI, which opens the target connection itself
+(local or SSH), swaps streams only after its handshake succeeds, pushes the old spec onto a
+return stack, and replies so the CLI exits immediately. Intentional env-based detection is
+per-pane: a terminal launched inside a termina pane inherits the markers. Target busy/SSH failure
+leaves the current GUI attachment untouched; target session exit, connection loss or `ctrl+b d`
+returns to the previous session; closing the window exits. A failed SSH spawn/connect prints `ssh
 connection failed: <detail>` and exits non-zero; a lost connection prints `connection lost:
 <detail>`, restores the TUI or closes the GUI, and leaves the remote session running (R27). On
 Windows, local named-pipe connects retry `ERROR_PIPE_BUSY` while the daemon rotates its single
 listening instance, so the bridge's probe-then-connect sequence and concurrent clients do not
-fail with `All pipe instances are busy`.
+fail with `All pipe instances are busy`; GUI-side connects share the same `transport::ClientStream`
+and SSH spawn in `termina-core`.
 
 ### Wire protocol
 

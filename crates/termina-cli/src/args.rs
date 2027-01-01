@@ -14,6 +14,7 @@ pub enum CommandLine {
     Attach {
         session: String,
         force_tui: bool,
+        force_gui: bool,
         ssh: Option<String>,
     },
     Control {
@@ -29,6 +30,7 @@ pub fn parse(args: &[String]) -> Result<CommandLine, CliError> {
         return Ok(CommandLine::Attach {
             session: DEFAULT_SESSION.to_string(),
             force_tui: false,
+            force_gui: false,
             ssh,
         });
     }
@@ -99,6 +101,7 @@ fn extract_ssh(args: &[String]) -> Result<(Vec<String>, Option<String>), CliErro
 
 fn parse_attach(args: &[String], ssh: Option<String>) -> Result<CommandLine, CliError> {
     let mut force_tui = false;
+    let mut force_gui = false;
     let mut session: Option<String> = None;
     let mut index = 0;
     let mut saw_attach = false;
@@ -110,6 +113,13 @@ fn parse_attach(args: &[String], ssh: Option<String>) -> Result<CommandLine, Cli
                 return Err(usage("--tui given more than once"));
             }
             force_tui = true;
+            continue;
+        }
+        if arg == "--gui" {
+            if force_gui {
+                return Err(usage("--gui given more than once"));
+            }
+            force_gui = true;
             continue;
         }
         if arg == "attach" && !saw_attach && session.is_none() {
@@ -124,9 +134,13 @@ fn parse_attach(args: &[String], ssh: Option<String>) -> Result<CommandLine, Cli
         }
         session = Some(validate_session(arg)?);
     }
+    if force_tui && force_gui {
+        return Err(usage("--tui and --gui cannot be combined"));
+    }
     Ok(CommandLine::Attach {
         session: session.unwrap_or_else(|| DEFAULT_SESSION.to_string()),
         force_tui,
+        force_gui,
         ssh,
     })
 }
@@ -436,6 +450,7 @@ mod tests {
             CommandLine::Attach {
                 session: "default".to_string(),
                 force_tui: false,
+                force_gui: false,
                 ssh: None
             }
         );
@@ -444,6 +459,7 @@ mod tests {
             CommandLine::Attach {
                 session: "my-session".to_string(),
                 force_tui: true,
+                force_gui: false,
                 ssh: Some("me@box".to_string())
             }
         );
@@ -452,6 +468,7 @@ mod tests {
             CommandLine::Attach {
                 session: "named".to_string(),
                 force_tui: false,
+                force_gui: false,
                 ssh: Some("box".to_string())
             }
         );
@@ -462,6 +479,21 @@ mod tests {
         let error = parse_err(&["bad/name"]);
         assert_eq!(error.code, 2);
         assert_eq!(error.message, "session name 'bad/name' is invalid");
+        assert_eq!(
+            parse_ok(&["work", "--gui"]),
+            CommandLine::Attach {
+                session: "work".to_string(),
+                force_tui: false,
+                force_gui: true,
+                ssh: None
+            }
+        );
+        let error = parse_err(&["--gui", "--tui"]);
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains("cannot be combined"));
+        let error = parse_err(&["--gui", "--gui"]);
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains("--gui given more than once"));
     }
 
     #[test]

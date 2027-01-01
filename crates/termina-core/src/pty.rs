@@ -57,6 +57,16 @@ pub struct PtyProcess {
 impl PtyProcess {
     /// Spawn `shell` with no arguments in a new PTY of `cols` x `rows` cells.
     pub fn spawn_shell(shell: &Path, cols: u16, rows: u16) -> Result<Self, PtyError> {
+        Self::spawn_shell_env(shell, cols, rows, &[])
+    }
+
+    /// Spawn `shell` with additional environment variables in a new PTY.
+    pub fn spawn_shell_env(
+        shell: &Path,
+        cols: u16,
+        rows: u16,
+        envs: &[(&str, &str)],
+    ) -> Result<Self, PtyError> {
         if cols == 0 || rows == 0 {
             return Err(PtyError::new("terminal dimensions must be non-zero"));
         }
@@ -79,6 +89,9 @@ impl PtyProcess {
         }
         if command.get_env("COLORTERM").is_none() {
             command.env("COLORTERM", "truecolor");
+        }
+        for (key, value) in envs {
+            command.env(key, value);
         }
         let mut child = slave
             .spawn_command(command)

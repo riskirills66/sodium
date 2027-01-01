@@ -2,14 +2,17 @@
 //! (R15–R18, R21, R31–R33, R40, R41–R46, R64).
 
 pub mod chrome;
+pub mod control;
 pub mod render;
 pub mod selection;
 pub mod upload;
 
 use std::fmt;
 
+pub use control::{ConnectionSpec, SwitchOutcome, request_switch};
 use termina_core::config::{Config, TabsPosition};
 use termina_core::keymap::{KeyChord, KeyMapper, KeyOutcome, Keymap};
+use termina_core::transport::{ClientStream, default_endpoint, spawn_ssh};
 use termina_proto::{Command, Hello, Message, PROTOCOL_VERSION};
 
 /// Why the native GUI could not be used.
@@ -67,48 +70,46 @@ pub fn handle_key_chord(keymap: &Keymap, mapper: &mut KeyMapper, chord: KeyChord
 ///
 /// On non-Windows targets this immediately reports [`GuiError::Unavailable`] without touching the
 /// stream, so callers fall back to the TUI (R14).
-pub async fn attach<S>(
-    stream: S,
+pub async fn attach(
+    stream: ClientStream,
     session: &str,
     config: &Config,
-    remote_ssh: bool,
-) -> Result<(), GuiError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
+    ssh: Option<&str>,
+) -> Result<(), GuiError> {
+    let spec = ConnectionSpec {
+        session: session.to_string(),
+        ssh: ssh.map(str::to_owned),
+    };
     #[cfg(not(windows))]
     {
-        let _ = (stream, session, config, remote_ssh);
+        let _ = (stream, spec, config);
         Err(GuiError::Unavailable(
             "native GUI backend is not available on this platform".to_string(),
         ))
     }
     #[cfg(windows)]
     {
-        attach_windows(stream, session, config, remote_ssh).await
+        let mut stream = stream;
+        handshake(&mut stream, &spec, config).await?;
+        chrome::windows::run(stream, config.clone(), spec).await
     }
 }
 
 #[cfg(windows)]
-async fn attach_windows<S>(
-    stream: S,
-    session: &str,
+async fn handshake(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    spec: &ConnectionSpec,
     config: &Config,
-    remote_ssh: bool,
-) -> Result<(), GuiError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<(), GuiError> {
     use termina_core::server::{read_client_message, write_client_message};
 
     let tabs_position = match config.tabs.position {
         TabsPosition::Top => termina_proto::tabs_position::TOP,
         TabsPosition::Bottom => termina_proto::tabs_position::BOTTOM,
     };
-    let (mut reader, mut writer) = tokio::io::split(stream);
     let hello = Message::Hello(Hello {
         version: PROTOCOL_VERSION,
-        session: session.to_string(),
+        session: spec.session.clone(),
         cols: 80,
         rows: 24,
         cell_w_px: 0,
@@ -116,25 +117,43 @@ where
         tabs_position,
         kitty_graphics: true,
     });
-    write_client_message(&mut writer, &hello)
+    write_client_message(stream, &hello)
         .await
         .map_err(|error| GuiError::Failed(format!("connection lost: {error}")))?;
-    let reply = read_client_message(&mut reader)
+    let reply = read_client_message(stream)
         .await
         .map_err(|error| GuiError::Failed(format!("connection lost: {error}")))?
         .ok_or_else(|| {
             GuiError::Failed("connection lost: server closed the connection".to_string())
         })?;
     match reply {
-        Message::HelloOk(_) => {}
-        Message::Error(error) => return Err(GuiError::Failed(error.message)),
-        other => {
-            return Err(GuiError::Failed(format!(
-                "protocol error: unexpected handshake response: {other:?}"
-            )));
-        }
+        Message::HelloOk(_) => Ok(()),
+        Message::Error(error) => Err(GuiError::Failed(error.message)),
+        other => Err(GuiError::Failed(format!(
+            "protocol error: unexpected handshake response: {other:?}"
+        ))),
     }
-    chrome::windows::run(reader, writer, config.clone(), remote_ssh).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn open_connection(
+    spec: &ConnectionSpec,
+    config: &Config,
+) -> Result<ClientStream, String> {
+    let mut stream = match &spec.ssh {
+        Some(target) => ClientStream::Ssh(Box::new(
+            spawn_ssh(target).map_err(|error| format!("ssh connection failed: {error}"))?,
+        )),
+        None => ClientStream::Local(
+            termina_core::transport::connect(&default_endpoint())
+                .await
+                .map_err(|error| format!("connection lost: {error}"))?,
+        ),
+    };
+    handshake(&mut stream, spec, config)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(stream)
 }
 
 #[cfg(test)]

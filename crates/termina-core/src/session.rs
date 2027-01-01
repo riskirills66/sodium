@@ -295,6 +295,7 @@ impl PaneFactory {
 
     fn create_pane(
         &self,
+        session_name: &str,
         id: u32,
         cols: u16,
         rows: u16,
@@ -312,7 +313,13 @@ impl PaneFactory {
         }
         let mut terminal = TerminalState::new(cols, rows)?;
         terminal.resize(cols, rows, cell_w_px, cell_h_px)?;
-        let pty = PtyProcess::spawn_shell(&resolved.path, cols, rows)?;
+        let pane_id = id.to_string();
+        let envs = [
+            ("TERMINA", "1"),
+            ("TERMINA_SESSION", session_name),
+            ("TERMINA_PANE", pane_id.as_str()),
+        ];
+        let pty = PtyProcess::spawn_shell_env(&resolved.path, cols, rows, &envs)?;
         Ok(Pane {
             id,
             terminal,
@@ -701,6 +708,7 @@ impl Session {
         }
         let pane_id = self.factory.allocate_pane_id()?;
         let pane = self.factory.create_pane(
+            &self.name,
             pane_id,
             area.width,
             area.height,
@@ -732,6 +740,7 @@ impl Session {
         }
         let pane_id = self.factory.allocate_pane_id()?;
         let pane = self.factory.create_pane(
+            &self.name,
             pane_id,
             new_rect.width,
             new_rect.height,
@@ -968,7 +977,7 @@ impl SessionManager {
         let pane_id = self.factory.allocate_pane_id()?;
         let pane = self
             .factory
-            .create_pane(pane_id, pane_cols, pane_rows, 0, 0)?;
+            .create_pane(name, pane_id, pane_cols, pane_rows, 0, 0)?;
         let session = Session {
             name: name.to_string(),
             tabs: vec![Tab::new(pane_id)],
@@ -1577,6 +1586,24 @@ mod tests {
         assert_eq!(session.graphics().image_count(), 0);
         assert!(session.graphics().placements().is_empty());
         manager.close_session("work").expect("close");
+    }
+
+    #[tokio::test]
+    async fn spawn_shell_receives_termina_environment_markers() {
+        let mut manager = SessionManager::new(None);
+        let info = manager.attach("marker", 200, 24).expect("attach");
+        let session = manager.session_mut("marker").unwrap();
+        #[cfg(windows)]
+        let command =
+            "echo \"M=$($env:TERMINA) S=$($env:TERMINA_SESSION) P=$($env:TERMINA_PANE)\"\r\n";
+        #[cfg(not(windows))]
+        let command = "echo \"M=$TERMINA S=$TERMINA_SESSION P=$TERMINA_PANE\"\r\n";
+        session
+            .write_input(command.as_bytes())
+            .await
+            .expect("write");
+        wait_for_text(session, &format!("M=1 S=marker P={}", info.pane_id)).await;
+        manager.close_session("marker").expect("close");
     }
 
     #[tokio::test]

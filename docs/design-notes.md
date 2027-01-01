@@ -482,6 +482,26 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Trap** — client-side shell quoting, pasting local path text without bracketed framing, or
   uploading local paths when the user dropped a file into a local shell.
 
+### Client mode selection and in-GUI session switching
+
+- **Decision** — a CLI launched from an existing terminal outside termina defaults to TUI;
+  launching without an existing terminal or with `--gui` opens the native GUI; `--tui` forces the
+  terminal client. Pane shells get `TERMINA=1`, `TERMINA_SESSION` and `TERMINA_PANE`. Running
+  `termina [attach] [--ssh <target>] [<session>]` inside a native GUI pane sends a local switch
+  request over a per-session user pipe/socket; the GUI attaches the target in the same window,
+  pushes the old connection onto a return stack, and the CLI exits immediately. `--tui` inside a
+  pane starts a nested TUI; `--gui` opens a new window. Target failure leaves the current
+  attachment untouched; session exit, connection close or `ctrl+b d` returns to the previous
+  session.
+- **Why** — running the multiplexer inside another terminal should stay in that terminal by
+  default, while an existing termina window should switch sessions (including over SSH) instead
+  of spawning surprise windows. Keeping the return stack in the GUI preserves the local session
+  and its pane shells, and the local switch endpoint is scoped to the user's runtime directory.
+- **Trap** — defaulting to GUI inside an ordinary terminal, spawning a second window for nested
+  `termina`, detaching before proving the target handshake succeeds, losing the previous session
+  when the target exits, or letting a target handle remote/file-drop uploads while locally
+  attached.
+
 ### Backpressure and frame coalescing
 
 - **Decision** — each attached client has one pending frame built from the latest composed state.
