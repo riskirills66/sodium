@@ -255,6 +255,18 @@ unsafe extern "system" {
     ) -> Hfont;
     fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
     fn DeleteDC(hdc: Hdc) -> i32;
+    fn CreateCompatibleBitmap(hdc: Hdc, width: i32, height: i32) -> Hgdiobj;
+    fn BitBlt(
+        dest: Hdc,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        source: Hdc,
+        x_src: i32,
+        y_src: i32,
+        rop: u32,
+    ) -> i32;
     fn SelectObject(hdc: Hdc, object: Hgdiobj) -> Hgdiobj;
     fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
     fn SetTextColor(hdc: Hdc, color: u32) -> u32;
@@ -299,6 +311,27 @@ enum ModelUpdate {
     Closed(Result<(), String>),
 }
 
+struct BackBuffer {
+    dc: Hdc,
+    bitmap: Hgdiobj,
+    previous: Hgdiobj,
+    width: i32,
+    height: i32,
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        // SAFETY: handles were created by CreateCompatibleDC/CreateCompatibleBitmap.
+        unsafe {
+            if !self.previous.is_null() {
+                SelectObject(self.dc, self.previous);
+            }
+            DeleteDC(self.dc);
+            DeleteObject(self.bitmap);
+        }
+    }
+}
+
 struct WindowState {
     grid: Grid,
     graphics: GraphicsState,
@@ -314,6 +347,8 @@ struct WindowState {
     cell_w: i32,
     cell_h: i32,
     fonts: BTreeMap<String, Hfont>,
+    glyph_fonts: BTreeMap<u16, Hfont>,
+    backbuffer: Option<BackBuffer>,
     pending_dialog: Option<String>,
     error: Option<String>,
     should_quit: bool,
@@ -346,6 +381,8 @@ impl WindowState {
             cell_w: i32::from(cw).max(1),
             cell_h: i32::from(ch).max(1),
             fonts: BTreeMap::new(),
+            glyph_fonts: BTreeMap::new(),
+            backbuffer: None,
             pending_dialog: None,
             error: None,
             should_quit: false,
@@ -457,10 +494,13 @@ impl WindowState {
     }
 
     fn font_for(&mut self, hdc: Hdc, text: &str) -> Hfont {
+        let first = text.encode_utf16().next().unwrap_or(b' ' as u16);
+        if let Some(&font) = self.glyph_fonts.get(&first) {
+            return font;
+        }
         let families = effective_font_families(&self.theme);
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let first = utf16.first().copied().unwrap_or(b' ' as u16);
         let font_height = -i32::from(self.theme.font_px());
+        let mut resolved: Hfont = std::ptr::null_mut();
         for family in &families {
             let font = *self
                 .fonts
@@ -480,17 +520,52 @@ impl WindowState {
                 };
                 SelectObject(hdc, previous);
                 if result != u32::MAX && glyph != 0xFFFF {
-                    return font;
+                    resolved = font;
+                    break;
                 }
             }
         }
-        *self
-            .fonts
-            .entry(families[0].clone())
-            .or_insert(std::ptr::null_mut())
+        self.glyph_fonts.insert(first, resolved);
+        resolved
+    }
+
+    fn ensure_backbuffer(&mut self, reference: Hdc, width: i32, height: i32) -> bool {
+        if self
+            .backbuffer
+            .as_ref()
+            .is_some_and(|backbuffer| backbuffer.width == width && backbuffer.height == height)
+        {
+            return true;
+        }
+        self.backbuffer = None;
+        // SAFETY: reference is a valid DC for the paint cycle.
+        let dc = unsafe { CreateCompatibleDC(reference) };
+        if dc.is_null() {
+            return false;
+        }
+        // SAFETY: reference is a valid DC and dimensions are positive.
+        let bitmap = unsafe { CreateCompatibleBitmap(reference, width, height) };
+        if bitmap.is_null() {
+            // SAFETY: dc was created above.
+            unsafe {
+                DeleteDC(dc);
+            }
+            return false;
+        }
+        // SAFETY: dc and bitmap are valid GDI handles.
+        let previous = unsafe { SelectObject(dc, bitmap) };
+        self.backbuffer = Some(BackBuffer {
+            dc,
+            bitmap,
+            previous,
+            width,
+            height,
+        });
+        true
     }
 
     fn clear_fonts(&mut self) {
+        self.glyph_fonts.clear();
         for font in self.fonts.values().copied() {
             if !font.is_null() {
                 // SAFETY: every cached font handle came from CreateFontW and is not selected.
@@ -1275,9 +1350,33 @@ fn paint_window(hwnd: Hwnd) {
     if hdc.is_null() {
         return;
     }
+    let mut client = Rect::default();
+    // SAFETY: client is a valid out pointer.
+    let (width, height) = if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
+        (
+            (client.right - client.left).max(1),
+            (client.bottom - client.top).max(1),
+        )
+    } else {
+        (1, 1)
+    };
     WINDOW_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        if let Some(state) = borrow.as_mut() {
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        if state.ensure_backbuffer(hdc, width, height) {
+            let memory = state
+                .backbuffer
+                .as_ref()
+                .map(|backbuffer| backbuffer.dc)
+                .unwrap_or(hdc);
+            paint_state(memory, hwnd, state);
+            // SAFETY: both DCs and client dimensions are valid for this paint cycle.
+            unsafe {
+                let _ = BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+            }
+        } else {
             paint_state(hdc, hwnd, state);
         }
     });
@@ -1328,11 +1427,16 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState) {
                 right: x + cell_w,
                 bottom: y + cell_h,
             };
-            // SAFETY: GDI handles and rect are valid for the paint cycle.
+            if selected || bg_color != state.theme.background {
+                // SAFETY: GDI handles and rect are valid for the paint cycle.
+                unsafe {
+                    let brush = CreateSolidBrush(rgb_ref(bg_color));
+                    FillRect(hdc, &rect, brush);
+                    DeleteObject(brush);
+                }
+            }
+            // SAFETY: hdc is valid for the paint cycle.
             unsafe {
-                let brush = CreateSolidBrush(rgb_ref(bg_color));
-                FillRect(hdc, &rect, brush);
-                DeleteObject(brush);
                 SetTextColor(hdc, rgb_ref(fg));
             }
             if !cell.text.is_empty() && cell.text != " " {
