@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use termina_core::config::{Config, TabsPosition};
@@ -14,7 +13,7 @@ use termina_core::keymap::{KeyChord, KeyMapper, Keymap};
 use termina_core::server::{read_client_message, write_client_message};
 use termina_proto::{Command, KeyCode, Message, Mods, Resize, UploadResult};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, UnboundedSender, channel, unbounded_channel};
 
 use crate::chrome::{self, layered_alpha};
 use crate::render::{CellRect, GraphicsState, Grid, Theme, pane_rects, resolve_color};
@@ -790,7 +789,7 @@ where
 {
     let keymap =
         Keymap::from_config(&config.keys).map_err(|error| GuiError::Failed(error.to_string()))?;
-    let (update_tx, update_rx) = channel::<ModelUpdate>();
+    let (update_tx, update_rx) = channel::<ModelUpdate>(64);
     let (writer_tx, mut writer_rx) = unbounded_channel::<Message>();
 
     let reader_tx = update_tx.clone();
@@ -798,20 +797,24 @@ where
         loop {
             match read_client_message(&mut reader).await {
                 Ok(Some(message)) => {
-                    if reader_tx.send(ModelUpdate::Message(message)).is_err() {
+                    if reader_tx.send(ModelUpdate::Message(message)).await.is_err() {
                         break;
                     }
                 }
                 Ok(None) => {
-                    let _ = reader_tx.send(ModelUpdate::Closed(Err(
-                        "connection lost: server closed the connection".to_string(),
-                    )));
+                    let _ = reader_tx
+                        .send(ModelUpdate::Closed(Err(
+                            "connection lost: server closed the connection".to_string(),
+                        )))
+                        .await;
                     break;
                 }
                 Err(error) => {
-                    let _ = reader_tx.send(ModelUpdate::Closed(Err(format!(
-                        "connection lost: {error}"
-                    ))));
+                    let _ = reader_tx
+                        .send(ModelUpdate::Closed(Err(format!(
+                            "connection lost: {error}"
+                        ))))
+                        .await;
                     break;
                 }
             }
@@ -821,9 +824,11 @@ where
     let writer_task = tokio::spawn(async move {
         while let Some(message) = writer_rx.recv().await {
             if let Err(error) = write_client_message(&mut writer, &message).await {
-                let _ = writer_update_tx.send(ModelUpdate::Closed(Err(format!(
-                    "connection lost: {error}"
-                ))));
+                let _ = writer_update_tx
+                    .send(ModelUpdate::Closed(Err(format!(
+                        "connection lost: {error}"
+                    ))))
+                    .await;
                 break;
             }
         }

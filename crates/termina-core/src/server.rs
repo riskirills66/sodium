@@ -26,6 +26,7 @@ use crate::upload::{self, UploadError, UploadSink};
 
 const MAX_GRID_CELLS: u32 = 500_000;
 const VIEW_FULL_ROW_FALLBACK: usize = 4096;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 type SharedWriter = Arc<Mutex<WriteHalf<Stream>>>;
 
@@ -279,6 +280,7 @@ struct ClientState {
     last_cursor: Option<Cursor>,
     last_places: Vec<GraphicsPlace>,
     uploads: UploadSink,
+    last_frame: tokio::time::Instant,
 }
 
 impl ClientState {
@@ -296,6 +298,7 @@ impl ClientState {
             last_cursor: None,
             last_places: Vec::new(),
             uploads: UploadSink::new(upload),
+            last_frame: tokio::time::Instant::now(),
         }
     }
 
@@ -811,10 +814,20 @@ async fn handle_attach(
                 if wake.stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                if wake.dirty.swap(false, Ordering::SeqCst)
-                    && !refresh_attached(&mut state, &shared).await
-                {
-                    break;
+                if wake.dirty.swap(false, Ordering::SeqCst) {
+                    let next_frame = state.last_frame + FRAME_INTERVAL;
+                    if tokio::time::Instant::now() < next_frame {
+                        tokio::time::sleep_until(next_frame).await;
+                    }
+                    if wake.stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // Coalesce every pump tick that landed during the pacing wait.
+                    let _ = wake.dirty.swap(false, Ordering::SeqCst);
+                    state.last_frame = tokio::time::Instant::now();
+                    if !refresh_attached(&mut state, &shared).await {
+                        break;
+                    }
                 }
             }
         }

@@ -21,6 +21,8 @@ pub use crate::tabs::{MAX_PANES_PER_SESSION, MAX_TABS};
 
 pub const DEFAULT_SESSION: &str = "default";
 pub const MAX_SESSION_NAME_LEN: usize = 64;
+const MAX_PUMP_BYTES_PER_CYCLE: usize = 64 * 1024;
+const MAX_PUMP_CHUNKS_PER_CYCLE: usize = 64;
 
 /// A session operation failed with a user-visible message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,13 +169,29 @@ impl Pane {
     }
 
     /// Drain already-buffered PTY output into the terminal without awaiting.
+    ///
+    /// A continuous writer can keep the PTY channel non-empty forever; cap each
+    /// cycle so the daemon yields, sends a frame and remains controllable.
     pub fn pump_available(&mut self) -> PanePump {
         let mut changed = false;
+        let mut bytes_pumped = 0usize;
+        let mut chunks_pumped = 0usize;
         loop {
             match self.pty.try_read() {
                 PtyPoll::Data(bytes) => {
+                    bytes_pumped = bytes_pumped.saturating_add(bytes.len());
+                    chunks_pumped += 1;
                     self.terminal.feed(&bytes);
                     changed = true;
+                    if bytes_pumped >= MAX_PUMP_BYTES_PER_CYCLE
+                        || chunks_pumped >= MAX_PUMP_CHUNKS_PER_CYCLE
+                    {
+                        let responses = self.terminal.take_responses();
+                        if !responses.is_empty() {
+                            let _ = self.pty.write_blocking(&responses);
+                        }
+                        return PanePump::Output;
+                    }
                 }
                 PtyPoll::Empty => {
                     let responses = self.terminal.take_responses();
