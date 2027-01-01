@@ -217,7 +217,6 @@ pub struct GraphicsStore {
     order: VecDeque<u32>,
     placements: Vec<MappedPlacement>,
     image_bytes: usize,
-    sent: HashSet<u32>,
 }
 
 impl GraphicsStore {
@@ -274,7 +273,6 @@ impl GraphicsStore {
         self.image_bytes += new_bytes;
         self.images.insert(id, image);
         self.order.push_back(id);
-        self.sent.remove(&id);
 
         let mut removes = Vec::new();
         while self.images.len() > MAX_IMAGES_PER_SESSION
@@ -287,7 +285,6 @@ impl GraphicsStore {
                 continue;
             };
             self.image_bytes = self.image_bytes.saturating_sub(removed.rgba.len());
-            self.sent.remove(&oldest_id);
             self.placements
                 .retain(|placement| placement.image_id != oldest_id);
             removes.push(proto::GraphicsRemove {
@@ -304,7 +301,6 @@ impl GraphicsStore {
         let removed = self.images.remove(&image_id)?;
         self.image_bytes = self.image_bytes.saturating_sub(removed.rgba.len());
         self.order.retain(|entry| *entry != image_id);
-        self.sent.remove(&image_id);
         self.placements
             .retain(|placement| placement.image_id != image_id);
         Some(proto::GraphicsRemove {
@@ -376,17 +372,15 @@ impl GraphicsStore {
         removes
     }
 
-    /// Mark a new client attach so image data is sent once for that attach.
-    pub fn reset_attach(&mut self) {
-        self.sent.clear();
-    }
-
-    /// Chunked `GraphicsImage` messages for images not yet sent to the current attach.
-    pub fn pending_image_frames(&mut self) -> Vec<proto::GraphicsImage> {
+    /// Chunked `GraphicsImage` messages for images not yet sent to this viewer.
+    pub fn pending_image_frames(
+        &mut self,
+        sent: &mut HashSet<u32>,
+    ) -> Vec<proto::GraphicsImage> {
         let ids: Vec<u32> = self.images.keys().copied().collect();
         let mut frames = Vec::new();
         for id in ids {
-            if !self.sent.insert(id) {
+            if !sent.insert(id) {
                 continue;
             }
             if let Some(image) = self.images.get(&id) {
@@ -657,7 +651,8 @@ mod tests {
         let mut store = GraphicsStore::new();
         let image = stored(5, 1, 150_000);
         assert!(store.insert_image(image.clone()).is_empty());
-        let frames = store.pending_image_frames();
+        let mut sent = HashSet::new();
+        let frames = store.pending_image_frames(&mut sent);
         assert_eq!(frames.len(), 3);
         assert!(
             frames
@@ -669,32 +664,38 @@ mod tests {
         assert_eq!(frames[2].offset, 131_072);
         assert_eq!(frames[0].total_len, 150_000);
         assert!(!frames[0].done && !frames[1].done && frames[2].done);
-        assert!(store.pending_image_frames().is_empty());
+        assert!(store.pending_image_frames(&mut sent).is_empty());
 
         // Same image repeated keeps dedupe.
         assert!(store.insert_image(image).is_empty());
-        assert!(store.pending_image_frames().is_empty());
+        assert!(store.pending_image_frames(&mut sent).is_empty());
 
-        // A new generation is resent.
+        // A new generation is delivered to viewers that have not received the image id yet.
         let mut changed = stored(5, 1, 150_000);
         changed.generation = 2;
         changed.rgba[0] = 9;
         assert!(store.insert_image(changed).is_empty());
-        let resent = store.pending_image_frames();
+        let mut fresh = HashSet::new();
+        let resent = store.pending_image_frames(&mut fresh);
         assert_eq!(resent.len(), 3);
+        assert!(store.pending_image_frames(&mut fresh).is_empty());
+        assert!(store.pending_image_frames(&mut sent).is_empty());
 
-        // A new attach sends the image data once again.
-        store.reset_attach();
-        assert_eq!(store.pending_image_frames().len(), 3);
-        assert!(store.pending_image_frames().is_empty());
+        // A new viewer's empty sent set receives the image data once again.
+        let mut viewer2 = HashSet::new();
+        assert_eq!(store.pending_image_frames(&mut viewer2).len(), 3);
+        assert!(store.pending_image_frames(&mut viewer2).is_empty());
 
         // A newly stored empty image sends one done chunk; already-sent images stay deduped.
         let empty = stored(6, 1, 0);
         store.insert_image(empty);
-        let frames = store.pending_image_frames();
+        let frames = store.pending_image_frames(&mut sent);
         assert_eq!(frames.len(), 1);
         assert!(frames[0].done);
         assert!(frames[0].bytes.is_empty());
+        assert_eq!(store.pending_image_frames(&mut sent).len(), 0);
+        let mut fresh_all = HashSet::new();
+        assert!(!store.pending_image_frames(&mut fresh_all).is_empty());
     }
 
     #[test]

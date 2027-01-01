@@ -420,7 +420,8 @@ pub struct Session {
     border_lines: BorderLines,
     pane_active_border: Option<Rgb>,
     graphics: GraphicsStore,
-    graphics_removes: Vec<sodium_proto::GraphicsRemove>,
+    graphics_removes: Vec<(u64, sodium_proto::GraphicsRemove)>,
+    graphics_removes_seq: u64,
 }
 
 impl Session {
@@ -572,9 +573,35 @@ impl Session {
         &mut self.graphics
     }
 
-    /// Drain graphics removal events produced by compose, pane closes and tab closes.
-    pub fn take_graphics_removes(&mut self) -> Vec<sodium_proto::GraphicsRemove> {
-        std::mem::take(&mut self.graphics_removes)
+    /// Graphics removal events after `seq`, with the session's latest sequence number.
+    pub fn graphics_removes_since(
+        &self,
+        seq: u64,
+    ) -> (Vec<sodium_proto::GraphicsRemove>, u64) {
+        let removes = self
+            .graphics_removes
+            .iter()
+            .filter(|(at, _)| *at > seq)
+            .map(|(_, remove)| remove.clone())
+            .collect();
+        (removes, self.graphics_removes_seq)
+    }
+
+    /// Latest graphics removal sequence number.
+    pub fn graphics_removes_latest(&self) -> u64 {
+        self.graphics_removes_seq
+    }
+
+    /// Drop removal events that every attached viewer has already seen.
+    pub fn prune_graphics_removes(&mut self, below_seq: u64) {
+        self.graphics_removes.retain(|(seq, _)| *seq > below_seq);
+    }
+
+    fn push_graphics_removes(&mut self, removes: Vec<sodium_proto::GraphicsRemove>) {
+        for remove in removes {
+            self.graphics_removes_seq += 1;
+            self.graphics_removes.push((self.graphics_removes_seq, remove));
+        }
     }
 
     pub fn pane_ids(&self) -> Vec<u32> {
@@ -902,7 +929,7 @@ impl Session {
                 let removes = self
                     .graphics
                     .sync_pane(pane_rect.pane_id, pane_rect.rect, snapshot);
-                self.graphics_removes.extend(removes);
+                self.push_graphics_removes(removes);
             }
         }
         let tab = &self.tabs[self.active_tab];
@@ -1140,7 +1167,7 @@ impl Session {
         for pane_id in tab.pane_ids() {
             self.panes.remove(&pane_id);
             let removes = self.graphics.remove_pane(pane_id);
-            self.graphics_removes.extend(removes);
+            self.push_graphics_removes(removes);
         }
         if self.tabs.is_empty() {
             self.active_tab = 0;
@@ -1178,7 +1205,7 @@ impl Session {
             .map_err(SessionError::Layout)?;
         self.panes.remove(&pane_id);
         let removes = self.graphics.remove_pane(pane_id);
-        self.graphics_removes.extend(removes);
+        self.push_graphics_removes(removes);
         match remaining {
             Some(focused_pane) => {
                 if tab_index == self.active_tab {
@@ -1416,6 +1443,7 @@ impl SessionManager {
             pane_active_border: self.pane_active_border,
             graphics: GraphicsStore::default(),
             graphics_removes: Vec::new(),
+            graphics_removes_seq: 0,
         };
         session.refresh_status();
         self.sessions.insert(name.to_string(), session);
@@ -2913,6 +2941,7 @@ mod tests {
             pane_active_border: None,
             graphics: GraphicsStore::default(),
             graphics_removes: Vec::new(),
+            graphics_removes_seq: 0,
         };
         let error = session.new_tab().unwrap_err();
         assert_eq!(error, SessionError::Limit(MAX_TABS));

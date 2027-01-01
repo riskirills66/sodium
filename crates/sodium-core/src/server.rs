@@ -162,6 +162,7 @@ struct Viewer {
     wake: Arc<ClientWake>,
     size: std::sync::Mutex<ViewerSize>,
     activity: u64,
+    removes_seq: AtomicU64,
 }
 
 struct UnregisteredViewer {
@@ -182,7 +183,13 @@ struct Shared {
 }
 
 impl Shared {
-    fn register_attached(&self, name: String, wake: Arc<ClientWake>, size: ViewerSize) -> u64 {
+    fn register_attached(
+        &self,
+        name: String,
+        wake: Arc<ClientWake>,
+        size: ViewerSize,
+        removes_seq: u64,
+    ) -> u64 {
         wake.set_session_name(&name);
         let seq = NEXT_VIEWER_ID.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut map) = self.attached.lock() {
@@ -191,9 +198,28 @@ impl Shared {
                 wake,
                 size: std::sync::Mutex::new(size),
                 activity: seq,
+                removes_seq: AtomicU64::new(removes_seq),
             });
         }
         seq
+    }
+
+    /// Record a viewer's graphics sequence and return the minimum across the session's viewers.
+    fn advance_removes_seq(&self, name: &str, viewer_id: u64, seq: u64) -> u64 {
+        let Ok(mut map) = self.attached.lock() else {
+            return seq;
+        };
+        let Some(viewers) = map.get_mut(name) else {
+            return seq;
+        };
+        if let Some(viewer) = viewers.iter().find(|viewer| viewer.id == viewer_id) {
+            viewer.removes_seq.store(seq, Ordering::SeqCst);
+        }
+        viewers
+            .iter()
+            .map(|viewer| viewer.removes_seq.load(Ordering::SeqCst))
+            .min()
+            .unwrap_or(seq)
     }
 
     async fn rename_attached(&self, old: &str, new: &str) {
@@ -514,6 +540,8 @@ struct ClientState {
     viewer_id: u64,
     size: ViewerSize,
     kitty_graphics: bool,
+    image_sent: HashSet<u32>,
+    removes_seq: u64,
     last_grid: Option<ComposedGrid>,
     last_cursor: Option<Cursor>,
     last_places: Vec<GraphicsPlace>,
@@ -522,28 +550,6 @@ struct ClientState {
 }
 
 impl ClientState {
-    fn new(
-        name: String,
-        wake: Arc<ClientWake>,
-        viewer_id: u64,
-        size: ViewerSize,
-        kitty_graphics: bool,
-        upload: &UploadConfig,
-    ) -> Self {
-        Self {
-            name,
-            wake,
-            viewer_id,
-            size,
-            kitty_graphics,
-            last_grid: None,
-            last_cursor: None,
-            last_places: Vec::new(),
-            last_mouse_tracking: None,
-            uploads: UploadSink::new(upload),
-        }
-    }
-
     fn build_messages(
         &self,
         grid: &ComposedGrid,
@@ -728,16 +734,24 @@ type ComposedForClient = (
     Vec<GraphicsImage>,
     Vec<GraphicsPlace>,
     MouseTracking,
+    u64,
 );
 
 fn compose_for_client(
     session: &mut Session,
     kitty_graphics: bool,
+    image_sent: &mut HashSet<u32>,
+    removes_seq: u64,
 ) -> Result<ComposedForClient, SessionError> {
     let grid = session.compose()?;
-    let removes = session.take_graphics_removes();
+    let (removes, next_removes_seq) = session.graphics_removes_since(removes_seq);
+    for remove in &removes {
+        if remove.remove_image {
+            image_sent.remove(&remove.image_id);
+        }
+    }
     let images = if kitty_graphics {
-        session.graphics_mut().pending_image_frames()
+        session.graphics_mut().pending_image_frames(image_sent)
     } else {
         Vec::new()
     };
@@ -747,7 +761,14 @@ fn compose_for_client(
         Vec::new()
     };
     let mouse_tracking = session.mouse_tracking();
-    Ok((grid, removes, images, places, mouse_tracking))
+    Ok((
+        grid,
+        removes,
+        images,
+        places,
+        mouse_tracking,
+        next_removes_seq,
+    ))
 }
 
 fn session_error_to_proto(error: &SessionError) -> (u16, String) {
@@ -969,6 +990,7 @@ async fn handle_attach(
         cell_metrics: hello.cell_metrics,
         viewport: hello.viewport,
     };
+    let mut image_sent = HashSet::new();
     let initial = {
         let mut manager = shared.sessions.manager().lock().await;
         let attached = manager.attach(&hello.session, hello.cols, hello.rows);
@@ -978,6 +1000,7 @@ async fn handle_attach(
                     let session = manager
                         .session_mut(&hello.session)
                         .expect("attached session must exist");
+                    let removes_seq = session.graphics_removes_latest();
                     session
                         .resize_client_metrics(
                             hello.cols,
@@ -988,19 +1011,28 @@ async fn handle_attach(
                         .and_then(|_| session.set_tabs_position(tabs_position))
                         .and_then(|_| {
                             session.refresh_status();
-                            session.graphics_mut().reset_attach();
-                            compose_for_client(session, hello.kitty_graphics)
+                            compose_for_client(
+                                session,
+                                hello.kitty_graphics,
+                                &mut image_sent,
+                                removes_seq,
+                            )
                         })
                 };
                 match prepared {
-                    Ok((grid, removes, images, places, mouse_tracking)) => {
-                        let viewer_id =
-                            shared.register_attached(hello.session.clone(), wake.clone(), viewer_size);
+                    Ok((grid, removes, images, places, mouse_tracking, removes_seq)) => {
+                        let viewer_id = shared.register_attached(
+                            hello.session.clone(),
+                            wake.clone(),
+                            viewer_size,
+                            removes_seq,
+                        );
                         shared.notify_session(&hello.session);
                         shared.had_session.store(true, Ordering::SeqCst);
                         Ok((
                             info.created,
                             viewer_id,
+                            removes_seq,
                             grid,
                             removes,
                             images,
@@ -1021,7 +1053,8 @@ async fn handle_attach(
             Err(error) => Err(error),
         }
     };
-    let (created, viewer_id, grid, removes, images, places, mouse_tracking) = match initial {
+    let (created, viewer_id, removes_seq, grid, removes, images, places, mouse_tracking) = match initial
+    {
         Ok(value) => value,
         Err(error) => {
             let (code, message) = session_error_to_proto(&error);
@@ -1036,14 +1069,20 @@ async fn handle_attach(
         .lock()
         .map(|config| config.clone())
         .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-    let mut state = ClientState::new(
-        hello.session.clone(),
-        wake.clone(),
+    let mut state = ClientState {
+        name: hello.session.clone(),
+        wake: wake.clone(),
         viewer_id,
-        viewer_size,
-        hello.kitty_graphics,
-        &upload,
-    );
+        size: viewer_size,
+        kitty_graphics: hello.kitty_graphics,
+        image_sent,
+        removes_seq,
+        last_grid: None,
+        last_cursor: None,
+        last_places: Vec::new(),
+        last_mouse_tracking: None,
+        uploads: UploadSink::new(&upload),
+    };
     let mut messages = vec![Message::HelloOk(HelloOk {
         tab_bar_rows: 1,
         warning: None,
@@ -1204,16 +1243,27 @@ async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
         let Some(session) = manager.session_mut(&state.name) else {
             return false;
         };
-        match compose_for_client(session, state.kitty_graphics) {
-            Ok(value) => value,
+        let result = compose_for_client(
+            session,
+            state.kitty_graphics,
+            &mut state.image_sent,
+            state.removes_seq,
+        );
+        match result {
+            Ok((grid, removes, images, places, mouse_tracking, next_seq)) => {
+                let min_seq = shared.advance_removes_seq(&state.name, state.viewer_id, next_seq);
+                session.prune_graphics_removes(min_seq);
+                (grid, removes, images, places, mouse_tracking, next_seq)
+            }
             Err(_) => return false,
         }
     };
-    let (grid, removes, images, places, mouse_tracking) = composed;
+    let (grid, removes, images, places, mouse_tracking, next_seq) = composed;
     let messages = state.build_messages(&grid, removes, images, places.clone(), mouse_tracking);
     match state.wake.write_messages(&messages).await {
         Ok(true) => {
             state.apply_state(grid, places, mouse_tracking);
+            state.removes_seq = next_seq;
             true
         }
         Ok(false) | Err(_) => false,
@@ -2246,6 +2296,14 @@ mod tests {
                 }
             }
         }
+
+        fn drain(&mut self) -> Vec<Message> {
+            let mut messages = Vec::new();
+            while let Ok(message) = self.rx.try_recv() {
+                messages.push(message);
+            }
+            messages
+        }
     }
 
     impl Drop for ViewerClient {
@@ -2830,6 +2888,120 @@ mod tests {
         )
         .await;
         drop(b);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_viewer_graphics_fanout_pruning_and_late_attach() {
+        use crate::graphics::StoredImage;
+
+        let endpoint = unique_endpoint("viewer-graphics");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+
+        let mut a = ViewerClient::connect(&endpoint, "gfx", 40, 10, true).await;
+        let mut b = ViewerClient::connect(&endpoint, "gfx", 40, 10, true).await;
+
+        let pane2 = {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("gfx").expect("session");
+            let pane2 = session.new_pane().expect("second pane");
+            assert!(
+                session
+                    .graphics_mut()
+                    .insert_image(StoredImage {
+                        id: 7,
+                        generation: 1,
+                        width_px: 2,
+                        height_px: 2,
+                        pane_id: pane2,
+                        rgba: vec![1, 2, 3, 4],
+                    })
+                    .is_empty()
+            );
+            pane2
+        };
+        shared.notify_session("gfx");
+
+        a.recv_until(|m| matches!(m, Message::GraphicsImage(image) if image.id == 7))
+            .await;
+        b.recv_until(|m| matches!(m, Message::GraphicsImage(image) if image.id == 7))
+            .await;
+
+        // Late viewer receives stored images.
+        let mut c = ViewerClient::connect(&endpoint, "gfx", 40, 10, true).await;
+        c.recv_until(|m| matches!(m, Message::GraphicsImage(image) if image.id == 7))
+            .await;
+
+        // Non-graphics viewer advances its sequence without receiving graphics messages.
+        let mut d = ViewerClient::connect(&endpoint, "gfx", 40, 10, false).await;
+        let _ = d.drain();
+
+        // Removing the owning pane logs a removal received by every graphics viewer.
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("gfx").expect("session");
+            session.close_pane(pane2).expect("close pane");
+        }
+        shared.notify_session("gfx");
+        for viewer in [&mut a, &mut b, &mut c] {
+            viewer
+                .recv_until(|m| {
+                    matches!(
+                        m,
+                        Message::GraphicsRemove(remove)
+                            if remove.image_id == 7 && remove.remove_image
+                    )
+                })
+                .await;
+        }
+        d.recv_until(|m| matches!(m, Message::Cells(_) | Message::Full(_)))
+            .await;
+        assert!(
+            d.drain().iter().all(|m| !matches!(
+                m,
+                Message::GraphicsImage(_)
+                    | Message::GraphicsPlace(_)
+                    | Message::GraphicsRemove(_)
+            )),
+            "non-graphics viewer received graphics messages"
+        );
+
+        // Every viewer advanced its sequence, so the removal log is pruned.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let empty = shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("gfx")
+                .expect("session")
+                .graphics_removes_since(0)
+                .0
+                .is_empty();
+            if empty {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "removal log was not pruned while a non-graphics viewer was attached"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "gfx".to_string(),
+            },
+        )
+        .await;
+        drop((a, b, c, d));
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("daemon exits")
