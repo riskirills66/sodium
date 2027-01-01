@@ -408,6 +408,7 @@ pub struct Session {
     panes: HashMap<u32, Pane>,
     active_tab: usize,
     viewers: u32,
+    view_epoch: u64,
     grid_cols: u16,
     grid_rows: u16,
     cell_metrics: CellMetrics,
@@ -431,6 +432,15 @@ impl Session {
 
     pub fn is_attached(&self) -> bool {
         self.viewers > 0
+    }
+
+    /// Monotonic epoch bumped whenever the viewed tab/pane/layout/size changes.
+    pub fn view_epoch(&self) -> u64 {
+        self.view_epoch
+    }
+
+    fn bump_view(&mut self) {
+        self.view_epoch = self.view_epoch.wrapping_add(1);
     }
 
     pub fn tab_count(&self) -> usize {
@@ -702,15 +712,25 @@ impl Session {
                 "terminal dimensions must be non-zero".to_string(),
             ));
         }
+        let changed = self.grid_cols != cols
+            || self.grid_rows != rows
+            || self.cell_metrics != cell_metrics
+            || self.viewport != viewport;
         self.grid_cols = cols;
         self.grid_rows = rows;
         self.cell_metrics = cell_metrics;
         self.viewport = viewport;
+        if changed {
+            self.bump_view();
+        }
         self.sync_active_tab_sizes()
     }
 
     pub fn set_tabs_position(&mut self, position: TabsPosition) -> Result<(), SessionError> {
-        self.tabs_position = position;
+        if self.tabs_position != position {
+            self.tabs_position = position;
+            self.bump_view();
+        }
         self.sync_active_tab_sizes()
     }
 
@@ -726,7 +746,6 @@ impl Session {
     /// requested that mode.
     pub async fn paste_text(&mut self, text: &str) -> Result<(), SessionError> {
         let pane = self.active_pane_mut();
-        pane.terminal.scroll_to_bottom();
         let bytes = crate::keymap::bypass_paste(text.as_bytes(), pane.terminal.bracketed_paste());
         pane.write_input(&bytes).await
     }
@@ -737,7 +756,6 @@ impl Session {
             return Ok(());
         }
         let pane = self.active_pane_mut();
-        pane.terminal.scroll_to_bottom();
         let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
         let bytes = upload::injection_paths_bytes(
             pane.shell_family,
@@ -873,7 +891,6 @@ impl Session {
                 cell_h_px,
             },
         );
-        pane.terminal.scroll_to_bottom();
         if !bytes.is_empty() {
             pane.write_input(&bytes).await?;
         }
@@ -906,6 +923,36 @@ impl Session {
             .await
             .map_err(|error| UploadError::Failed(error.to_string()))?;
         Ok(())
+    }
+
+    /// Compose the active tab at a viewer's absolute scroll top, restoring the shared
+    /// terminal to the live bottom afterwards.
+    pub fn compose_at_scroll(
+        &mut self,
+        scroll_top: Option<usize>,
+    ) -> Result<ComposedGrid, SessionError> {
+        let Some(top) = scroll_top else {
+            return self.compose();
+        };
+        let focused = self.active_pane_id();
+        let (scrollback_rows, _) = self
+            .active_pane_mut()
+            .terminal_mut()
+            .scroll_metrics()
+            .map_err(|error| SessionError::Backend(error.to_string()))?;
+        let top = top.min(scrollback_rows);
+        let delta = scrollback_rows.saturating_sub(top).min(i32::MAX as usize) as i32;
+        if let Some(pane) = self.panes.get_mut(&focused) {
+            pane.terminal.scroll_to_bottom();
+            if delta > 0 {
+                pane.terminal.scroll_viewport(delta);
+            }
+        }
+        let result = self.compose();
+        if let Some(pane) = self.panes.get_mut(&focused) {
+            pane.terminal.scroll_to_bottom();
+        }
+        result
     }
 
     /// Compose the active tab into a cell grid (R9, R35, R66, R67).
@@ -998,6 +1045,7 @@ impl Session {
         self.active_tab = self.tabs.len() - 1;
         self.sync_active_tab_sizes()?;
         self.refresh_status();
+        self.bump_view();
         Ok(NewTabInfo {
             tab_index: self.active_tab as u16 + 1,
             pane_id,
@@ -1033,6 +1081,7 @@ impl Session {
         self.panes.insert(pane_id, pane);
         self.sync_active_tab_sizes()?;
         self.refresh_status();
+        self.bump_view();
         Ok(pane_id)
     }
 
@@ -1064,6 +1113,7 @@ impl Session {
         self.panes.insert(pane_id, pane);
         self.sync_active_tab_sizes()?;
         self.refresh_status();
+        self.bump_view();
         Ok(pane_id)
     }
 
@@ -1094,6 +1144,7 @@ impl Session {
             .map_err(SessionError::Layout)?;
         self.sync_active_tab_sizes()?;
         self.refresh_status();
+        self.bump_view();
         Ok(zoomed)
     }
 
@@ -1117,6 +1168,7 @@ impl Session {
             .map_err(SessionError::Layout)?;
         if changed {
             self.sync_active_tab_sizes()?;
+            self.bump_view();
         }
         Ok(changed)
     }
@@ -1139,6 +1191,7 @@ impl Session {
             .map_err(SessionError::Layout)?;
         if changed {
             self.sync_active_tab_sizes()?;
+            self.bump_view();
         }
         Ok(changed)
     }
@@ -1146,9 +1199,13 @@ impl Session {
     /// Select a 1-based tab index, resizing its panes to the current grid (R6, R68).
     pub fn select_tab(&mut self, index: u16) -> Result<u32, SessionError> {
         let index = self.validate_tab_index(index)?;
+        let changed = index != self.active_tab;
         self.active_tab = index;
         self.sync_active_tab_sizes()?;
         self.refresh_status();
+        if changed {
+            self.bump_view();
+        }
         Ok(self.active_pane_id())
     }
 
@@ -1169,6 +1226,7 @@ impl Session {
             let removes = self.graphics.remove_pane(pane_id);
             self.push_graphics_removes(removes);
         }
+        self.bump_view();
         if self.tabs.is_empty() {
             self.active_tab = 0;
             return CloseOutcome::SessionEnded;
@@ -1212,6 +1270,7 @@ impl Session {
                     self.sync_active_tab_sizes()?;
                 }
                 self.refresh_status();
+                self.bump_view();
                 Ok(CloseOutcome::PaneClosed { focused_pane })
             }
             None => {
@@ -1233,19 +1292,28 @@ impl Session {
                 session: self.name.clone(),
             });
         };
+        let before_tab = self.active_tab;
+        let before_pane = self.active_pane_id();
         self.tabs[tab_index].focus(pane_id);
         self.active_tab = tab_index;
         self.sync_active_tab_sizes()?;
         self.refresh_status();
+        if before_tab != self.active_tab || before_pane != pane_id {
+            self.bump_view();
+        }
         Ok((self.active_tab as u16 + 1, pane_id))
     }
 
     /// Cycle focus in the active tab in depth-first layout order (R67).
     pub fn next_pane(&mut self) -> Result<u32, SessionError> {
+        let before = self.active_pane_id();
         let was_zoomed = self.tabs[self.active_tab].zoomed_pane_id().is_some();
         let focused = self.tabs[self.active_tab].next_pane();
         if was_zoomed && self.tabs[self.active_tab].zoomed_pane_id().is_none() {
             self.sync_active_tab_sizes()?;
+        }
+        if focused != before {
+            self.bump_view();
         }
         Ok(focused)
     }
@@ -1261,7 +1329,11 @@ impl Session {
         let area = self.content_rect();
         let geometry = tab.geometry(area);
         let target = directional_neighbor(&geometry.panes, current_id, direction, floating)?;
-        self.tabs[self.active_tab].focus(target).then_some(target)
+        let changed = self.tabs[self.active_tab].focus(target);
+        if changed {
+            self.bump_view();
+        }
+        changed.then_some(target)
     }
 
     /// 1-based tab list information for control output (R70).
@@ -1444,6 +1516,7 @@ impl SessionManager {
             graphics: GraphicsStore::default(),
             graphics_removes: Vec::new(),
             graphics_removes_seq: 0,
+            view_epoch: 0,
         };
         session.refresh_status();
         self.sessions.insert(name.to_string(), session);
@@ -2902,6 +2975,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_scroll_pins_rows_clamps_and_restores_bottom() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("scroll", 30, 8).expect("attach");
+        let session = manager.session_mut("scroll").unwrap();
+        let pane = session.active_pane_id();
+        for index in 0..60 {
+            session
+                .pane_mut(pane)
+                .unwrap()
+                .terminal_mut()
+                .feed(format!("scroll-line-{index:02}\r\n").as_bytes());
+        }
+        let (scrollback_rows, _) = session
+            .active_pane_mut()
+            .terminal_mut()
+            .scroll_metrics()
+            .expect("scroll metrics");
+        assert!(scrollback_rows > 10, "expected scrollback, got {scrollback_rows}");
+
+        let grid_text = |grid: &ComposedGrid| {
+            (0..grid.rows)
+                .map(|row| grid.row_text(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let bottom = grid_text(&session.compose_at_scroll(None).expect("bottom compose"));
+        let top_row = scrollback_rows / 2;
+        let pinned = grid_text(
+            &session
+                .compose_at_scroll(Some(top_row))
+                .expect("scrolled compose"),
+        );
+        assert_ne!(pinned, bottom);
+        // The shared terminal is restored to the live bottom after composing a scrolled view.
+        let (_, offset) = session
+            .active_pane_mut()
+            .terminal_mut()
+            .scroll_metrics()
+            .expect("scroll metrics");
+        assert_eq!(
+            offset, scrollback_rows,
+            "compose must restore the shared terminal to the bottom"
+        );
+
+        // New output does not move an absolute top line (R14).
+        session
+            .pane_mut(pane)
+            .unwrap()
+            .terminal_mut()
+            .feed(b"scroll-line-60\r\nscroll-line-61\r\n");
+        let pinned_again = grid_text(
+            &session
+                .compose_at_scroll(Some(top_row))
+                .expect("scrolled compose after output"),
+        );
+        assert_eq!(pinned, pinned_again, "pinned rows must not move on new output");
+        let new_bottom = grid_text(&session.compose_at_scroll(None).expect("bottom compose"));
+        assert!(new_bottom.contains("scroll-line-61"), "{new_bottom}");
+
+        // A top line beyond the scrollback clamps to the bottom view (R17).
+        let (scrollback_rows, _) = session
+            .active_pane_mut()
+            .terminal_mut()
+            .scroll_metrics()
+            .expect("scroll metrics");
+        let clamped = grid_text(
+            &session
+                .compose_at_scroll(Some(scrollback_rows + 100))
+                .expect("clamped compose"),
+        );
+        assert_eq!(clamped, new_bottom);
+
+        // View changes bump the epoch; a same-size resize does not (R16).
+        let epoch = session.view_epoch();
+        session
+            .resize_client_metrics(30, 8, CellMetrics::default(), ViewportMetrics::default())
+            .expect("same-size resize");
+        assert_eq!(session.view_epoch(), epoch);
+        session
+            .resize_client_metrics(40, 10, CellMetrics::default(), ViewportMetrics::default())
+            .expect("resize");
+        assert!(session.view_epoch() > epoch);
+        let epoch = session.view_epoch();
+        session
+            .set_tabs_position(TabsPosition::Bottom)
+            .expect("tabs bottom");
+        assert!(session.view_epoch() > epoch);
+        let epoch = session.view_epoch();
+        let second = session.new_tab().expect("new tab");
+        assert!(session.view_epoch() > epoch);
+        let epoch = session.view_epoch();
+        session.select_tab(1).expect("select tab 1");
+        assert!(session.view_epoch() > epoch);
+        let epoch = session.view_epoch();
+        session.select_tab(second.tab_index).expect("select new tab");
+        assert!(session.view_epoch() > epoch);
+        manager.close_session("scroll").expect("close");
+    }
+
+    #[tokio::test]
     async fn spawn_shell_receives_sodium_environment_markers() {
         let mut manager = SessionManager::new(None);
         let info = manager.attach("marker", 200, 24).expect("attach");
@@ -2942,6 +3115,7 @@ mod tests {
             graphics: GraphicsStore::default(),
             graphics_removes: Vec::new(),
             graphics_removes_seq: 0,
+            view_epoch: 0,
         };
         let error = session.new_tab().unwrap_err();
         assert_eq!(error, SessionError::Limit(MAX_TABS));

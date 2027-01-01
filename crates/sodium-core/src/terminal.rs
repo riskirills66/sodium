@@ -142,6 +142,12 @@ impl TerminalState {
         self.inner.scroll_to_bottom();
     }
 
+    /// Current viewport scroll metrics as `(scrollback_rows, scrollbar_offset)`.
+    pub fn scroll_metrics(&mut self) -> Result<(usize, usize), CaptureError> {
+        let snapshot = self.inner.snapshot()?;
+        Ok((snapshot.scrollback_rows, snapshot.scrollbar_offset))
+    }
+
     /// Capture the pane's visible viewport or the last `lines` output lines including
     /// scrollback, without changing the current scroll offset (R60, R79).
     pub fn capture_text(&mut self, lines: Option<u32>) -> Result<String, CaptureError> {

@@ -542,6 +542,8 @@ struct ClientState {
     kitty_graphics: bool,
     image_sent: HashSet<u32>,
     removes_seq: u64,
+    scroll_top: Option<usize>,
+    view_epoch: u64,
     last_grid: Option<ComposedGrid>,
     last_cursor: Option<Cursor>,
     last_places: Vec<GraphicsPlace>,
@@ -741,9 +743,10 @@ fn compose_for_client(
     session: &mut Session,
     kitty_graphics: bool,
     image_sent: &mut HashSet<u32>,
+    scroll_top: Option<usize>,
     removes_seq: u64,
 ) -> Result<ComposedForClient, SessionError> {
-    let grid = session.compose()?;
+    let grid = session.compose_at_scroll(scroll_top)?;
     let (removes, next_removes_seq) = session.graphics_removes_since(removes_seq);
     for remove in &removes {
         if remove.remove_image {
@@ -1015,6 +1018,7 @@ async fn handle_attach(
                                 session,
                                 hello.kitty_graphics,
                                 &mut image_sent,
+                                None,
                                 removes_seq,
                             )
                         })
@@ -1077,6 +1081,8 @@ async fn handle_attach(
         kitty_graphics: hello.kitty_graphics,
         image_sent,
         removes_seq,
+        scroll_top: None,
+        view_epoch: 0,
         last_grid: None,
         last_cursor: None,
         last_places: Vec::new(),
@@ -1243,10 +1249,24 @@ async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
         let Some(session) = manager.session_mut(&state.name) else {
             return false;
         };
+        let epoch = session.view_epoch();
+        if state.view_epoch != epoch {
+            state.scroll_top = None;
+            state.view_epoch = epoch;
+        }
+        if state
+            .last_grid
+            .as_ref()
+            .is_some_and(|grid| (grid.cols, grid.rows) != session.grid_size())
+        {
+            state.scroll_top = None;
+        }
+        let scroll_top = state.scroll_top;
         let result = compose_for_client(
             session,
             state.kitty_graphics,
             &mut state.image_sent,
+            scroll_top,
             state.removes_seq,
         );
         match result {
@@ -1292,15 +1312,23 @@ async fn process_attached(
             return AttachedAction::Error(code, message);
         }
     }
+    if matches!(
+        &message,
+        Message::Input { .. }
+            | Message::Key { .. }
+            | Message::Paste { .. }
+            | Message::PastePaths { .. }
+            | Message::Mouse { .. }
+            | Message::FocusPane { .. }
+    ) {
+        state.scroll_top = None;
+    }
     match message {
         Message::Input { bytes } => {
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => {
-                        session.active_pane_mut().terminal_mut().scroll_to_bottom();
-                        session.write_input(&bytes).await
-                    }
+                    Some(session) => session.write_input(&bytes).await,
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,
@@ -1327,7 +1355,6 @@ async fn process_attached(
                     Some(session) => {
                         let pane = session.active_pane_mut();
                         let application = pane.terminal().application_cursor_keys();
-                        pane.terminal_mut().scroll_to_bottom();
                         let bytes = terminal::encode_key(mods, key, application);
                         pane.write_input(&bytes).await
                     }
@@ -1434,10 +1461,22 @@ async fn process_attached(
                     "session ended".to_string(),
                 );
             };
-            session
-                .active_pane_mut()
-                .terminal_mut()
-                .scroll_viewport(delta_lines);
+            let (scrollback_rows, scrollbar_offset) =
+                match session.active_pane_mut().terminal_mut().scroll_metrics() {
+                    Ok(metrics) => metrics,
+                    Err(error) => {
+                        let message = SessionError::Backend(error.to_string());
+                        let (code, message) = session_error_to_proto(&message);
+                        return AttachedAction::Error(code, message);
+                    }
+                };
+            let current_top = state
+                .scroll_top
+                .unwrap_or(scrollbar_offset)
+                .min(scrollback_rows);
+            let next_top = (current_top as i64 - i64::from(delta_lines))
+                .clamp(0, scrollback_rows as i64) as usize;
+            state.scroll_top = (next_top < scrollback_rows).then_some(next_top);
             drop(manager);
             state.wake.wake();
             AttachedAction::Continue
@@ -2244,9 +2283,64 @@ mod tests {
         assert!(matches!(full, Message::Full(_)));
     }
 
+    #[derive(Default)]
+    struct Screen {
+        cols: u16,
+        rows: u16,
+        cells: Vec<Cell>,
+    }
+
+    impl Screen {
+        fn apply(&mut self, message: &Message) {
+            match message {
+                Message::Full(full) => {
+                    self.cols = full.cols;
+                    self.rows = full.rows;
+                    self.cells = full.cells.clone();
+                }
+                Message::Cells(cells) => {
+                    if self.cols == 0 || self.rows == 0 {
+                        return;
+                    }
+                    for update in &cells.updates {
+                        for (offset, cell) in update.cells.iter().enumerate() {
+                            let col = u32::from(update.col) as usize + offset;
+                            let row = u32::from(update.row) as usize;
+                            if row < self.rows as usize && col < self.cols as usize {
+                                let index = row * self.cols as usize + col;
+                                if let Some(slot) = self.cells.get_mut(index) {
+                                    *slot = cell.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn text(&self) -> String {
+            let cols = self.cols as usize;
+            let mut lines = Vec::with_capacity(self.rows as usize);
+            for row in 0..self.rows as usize {
+                let mut line = String::new();
+                for col in 0..cols {
+                    if let Some(cell) = self.cells.get(row * cols + col)
+                        && cell.width != 0
+                    {
+                        line.push_str(&cell.text);
+                    }
+                }
+                lines.push(line.trim_end().to_string());
+            }
+            lines.join("\n")
+        }
+    }
+
     struct ViewerClient {
         writer: tokio::io::WriteHalf<Stream>,
         rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        screen: Screen,
         _task: tokio::task::JoinHandle<()>,
     }
 
@@ -2259,7 +2353,36 @@ mod tests {
             kitty_graphics: bool,
         ) -> Self {
             let mut stream = connect(endpoint).await;
-            attach(&mut stream, session, cols, rows, kitty_graphics).await;
+            send(
+                &mut stream,
+                Message::Hello(Hello {
+                    version: PROTOCOL_VERSION,
+                    session: session.to_string(),
+                    cols,
+                    rows,
+                    cell_metrics: CellMetrics::default(),
+                    viewport: ViewportMetrics::default(),
+                    tabs_position: tabs_position::TOP,
+                    kitty_graphics,
+                }),
+            )
+            .await;
+            match recv(&mut stream).await.expect("hello reply") {
+                Message::HelloOk(_) => {}
+                Message::Error(error) => panic!("attach failed: {error:?}"),
+                other => panic!("unexpected hello reply: {other:?}"),
+            }
+            let mut screen = Screen::default();
+            loop {
+                let message = recv(&mut stream).await.expect("initial view");
+                match message {
+                    Message::Full(_) | Message::Cells(_) => {
+                        screen.apply(&message);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             let (mut read_half, write_half) = tokio::io::split(stream);
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let task = tokio::spawn(async move {
@@ -2272,7 +2395,21 @@ mod tests {
             Self {
                 writer: write_half,
                 rx,
+                screen,
                 _task: task,
+            }
+        }
+
+        async fn recv_view(&mut self) -> String {
+            loop {
+                let message = self.recv().await.expect("connection closed");
+                match message {
+                    Message::Full(_) | Message::Cells(_) => {
+                        self.screen.apply(&message);
+                        return self.screen.text();
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -2657,35 +2794,6 @@ mod tests {
         }
     }
 
-    async fn wait_capture_change(stream: &mut Stream, session: &str, before: &str) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let mut last = String::new();
-        loop {
-            if let ControlValue::Text(text) = control_ok(
-                stream,
-                902,
-                ControlAction::PaneCapture {
-                    session: session.to_string(),
-                    pane: None,
-                    lines: None,
-                },
-            )
-            .await
-            {
-                if text != before {
-                    return text;
-                }
-                last = text;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!(
-                    "timed out waiting for capture change in session '{session}'; before={before:?} last={last:?}"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
     async fn wait_text(shared: &Shared, session: &str, pane: Option<u32>, needle: &str) -> String {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -2888,6 +2996,162 @@ mod tests {
         )
         .await;
         drop(b);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_viewer_scroll_isolation_pinning_limits_and_reset() {
+        let endpoint = unique_endpoint("viewer-scroll");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+
+        let mut a = ViewerClient::connect(&endpoint, "scroll", 30, 8, false).await;
+        let mut b = ViewerClient::connect(&endpoint, "scroll", 30, 8, false).await;
+
+        // Let the shell finish its startup prompt before feeding deterministic output.
+        let pane = {
+            let manager = shared.sessions.manager().lock().await;
+            let session = manager.session("scroll").expect("session");
+            session.active_pane_id()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let session = manager.session_mut("scroll").expect("session");
+                pane_text(session, pane)
+            };
+            if !text.trim().is_empty() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "shell prompt timeout");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        a.drain();
+        b.drain();
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("scroll").expect("session");
+            let terminal = session.pane_mut(pane).unwrap().terminal_mut();
+            for index in 0..80 {
+                terminal.feed(format!("scroll-line-{index:02}\r\n").as_bytes());
+            }
+        }
+        shared.notify_session("scroll");
+        let bottom_a = a.recv_view().await;
+        let bottom_b = b.recv_view().await;
+        assert!(bottom_a.contains("scroll-line-79"), "{bottom_a}");
+        assert_eq!(bottom_a, bottom_b);
+
+        // One viewer scrolls; the other viewer's view is untouched (R13).
+        a.send(Message::Scroll { delta_lines: 5 }).await;
+        let scrolled_a = a.recv_view().await;
+        assert_ne!(scrolled_a, bottom_a);
+        assert!(!scrolled_a.contains("scroll-line-79"), "{scrolled_a}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            b.drain()
+                .iter()
+                .all(|m| !matches!(m, Message::Cells(_) | Message::Full(_))),
+            "scrolling one viewer moved another viewer"
+        );
+
+        // Another viewer scrolls to its own offset independently.
+        b.send(Message::Scroll { delta_lines: 2 }).await;
+        let scrolled_b = b.recv_view().await;
+        assert_ne!(scrolled_b, scrolled_a);
+        assert_ne!(scrolled_b, bottom_a);
+
+        // New output does not move a scrolled viewer; the pinned rows stay (R14).
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("scroll").expect("session");
+            let pane = session.active_pane_id();
+            session
+                .pane_mut(pane)
+                .unwrap()
+                .terminal_mut()
+                .feed(b"new-output-80\r\n");
+        }
+        shared.notify_session("scroll");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            a.drain()
+                .iter()
+                .all(|m| !matches!(m, Message::Cells(_) | Message::Full(_))),
+            "new output moved a scrolled viewer"
+        );
+
+        // Input returns only the sender to the live bottom (R15).
+        a.send(Message::Scroll { delta_lines: -100 }).await;
+        let bottom_after = a.recv_view().await;
+        assert!(bottom_after.contains("new-output-80"), "{bottom_after}");
+        a.send(Message::Scroll { delta_lines: 3 }).await;
+        let scrolled_again = a.recv_view().await;
+        assert_ne!(scrolled_again, bottom_after);
+        a.send(Message::Input { bytes: Vec::new() }).await;
+        let live = a.recv_view().await;
+        assert!(live.contains("new-output-80"), "{live}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            b.drain()
+                .iter()
+                .all(|m| !matches!(m, Message::Cells(_) | Message::Full(_))),
+            "sender input reset another viewer's scroll"
+        );
+
+        // Scroll is clamped to the available scrollback (R17).
+        a.send(Message::Scroll { delta_lines: 100_000 }).await;
+        let top = a.recv_view().await;
+        assert_ne!(top, live);
+        a.send(Message::Scroll { delta_lines: 1 }).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            a.drain()
+                .iter()
+                .all(|m| !matches!(m, Message::Cells(_) | Message::Full(_))),
+            "scroll beyond the top must clamp"
+        );
+        a.send(Message::Scroll { delta_lines: -100_000 }).await;
+        let bottom = a.recv_view().await;
+        assert!(bottom.contains("new-output-80"), "{bottom}");
+        a.send(Message::Scroll { delta_lines: -1 }).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            a.drain()
+                .iter()
+                .all(|m| !matches!(m, Message::Cells(_) | Message::Full(_))),
+            "scroll below the bottom must clamp"
+        );
+
+        // Resize resets every viewer to the live bottom (R16).
+        a.send(Message::Scroll { delta_lines: 4 }).await;
+        let _ = a.recv_view().await;
+        a.send(Message::Resize(sodium_proto::Resize {
+            cols: 34,
+            rows: 10,
+            cell_metrics: CellMetrics::default(),
+            viewport: ViewportMetrics::default(),
+        }))
+        .await;
+        let resized_a = a.recv_view().await;
+        let resized_b = b.recv_view().await;
+        assert!(resized_a.contains("new-output-80"), "{resized_a}");
+        assert!(resized_b.contains("new-output-80"), "{resized_b}");
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "scroll".to_string(),
+            },
+        )
+        .await;
+        drop((a, b));
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("daemon exits")
@@ -3891,8 +4155,21 @@ mod tests {
             other => panic!("unexpected capture: {other:?}"),
         };
         send(&mut stream, Message::Scroll { delta_lines: 3 }).await;
-        let after = wait_capture_change(&mut control_stream, "cmd", &before).await;
-        assert_ne!(before, after, "scroll must move the viewed rows");
+        let after = control_ok(
+            &mut control_stream,
+            31,
+            ControlAction::PaneCapture {
+                session: "cmd".to_string(),
+                pane: Some(active_pane),
+                lines: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            after,
+            ControlValue::Text(before),
+            "per-viewer scroll must leave the shared terminal at the bottom"
+        );
         let frame = tokio::time::timeout(
             Duration::from_secs(5),
             recv_until(&mut stream, |m| {
