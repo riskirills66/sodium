@@ -78,9 +78,15 @@ Local endpoint:
 `--ssh <target>` (also `--ssh=<target>`) works for attach and every headless control command. The
 client spawns `ssh -T <target> termina bridge`; the remote daemon runs on the remote host and is
 auto-started by the remote `termina bridge`. The handshake completes before the client enters raw
-mode or opens a window, so SSH password/passphrase prompts stay usable. A failed spawn prints
-`ssh connection failed: <detail>` and exits non-zero; a lost connection prints
-`connection lost: <detail>`, restores the TUI/terminal, and leaves the remote session running.
+mode or opens a window, so SSH password/passphrase prompts stay usable. On Windows without
+`--tui`, the native GUI opens locally and renders the remote session; `--tui` forces terminal
+attach. A failed spawn prints `ssh connection failed: <detail>` and exits non-zero; a lost
+connection prints `connection lost: <detail>`, restores the TUI/terminal or closes the GUI, and
+leaves the remote session running.
+
+On Windows, local connects retry `ERROR_PIPE_BUSY` briefly while the daemon creates its next
+named-pipe listener instance. This covers `termina bridge`'s two consecutive connects (probe then
+bridge) and clients starting together.
 
 `--ssh` may appear before or after the subcommand (it is extracted globally before `--`); giving
 it twice or without a target is a usage error. Issuing the remote command requires `termina` on
@@ -423,9 +429,10 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
    local file drop/file-list paste inserting quoted paths, Kitty image alignment while scrolling,
    and remote drop/paste upload over `--ssh`.
 5. **Remote SSH:** with a reachable host that has `termina` on `PATH` and the submodule built,
-   `termina --ssh <target> --tui` attaches; `termina --ssh <target> session list` prints remote
-   sessions. A wrong host prints `ssh connection failed: ...`; killing the connection prints
-   `connection lost: ...` and leaves the remote session running.
+   `termina --ssh <target>` opens the native GUI locally (on Windows) attached to the remote
+   daemon; `termina --ssh <target> --tui` attaches in the terminal; `termina --ssh <target>
+   session list` prints remote sessions. A wrong host prints `ssh connection failed: ...`;
+   killing the connection prints `connection lost: ...` and leaves the remote session running.
 
 ## Rollback, backups and destructive commands
 

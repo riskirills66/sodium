@@ -343,9 +343,14 @@ the current user, otherwise startup fails without touching it (R76). The daemon 
 last session closes and removes its socket (R77). Failure prints `daemon did not start: <detail>`.
 The same `--ssh <target>` bridge serves remote attach and remote control (R62).
 Remote attach and control run `ssh -T <target> termina bridge` as a child; handshake completes
-before the client enters raw mode or opens a window so SSH/password prompts stay usable. A failed
-SSH spawn/connect prints `ssh connection failed: <detail>` and exits non-zero; a lost connection
-prints `connection lost: <detail>`, restores the TUI, and leaves the remote session running (R27).
+before the client enters raw mode or opens a window so SSH/password prompts stay usable. The
+native client uses the same remote stream (`ssh -T` stdio) and renders the remote session in its
+local window; `--tui` forces the terminal client. A failed SSH spawn/connect prints `ssh
+connection failed: <detail>` and exits non-zero; a lost connection prints `connection lost:
+<detail>`, restores the TUI or closes the GUI, and leaves the remote session running (R27). On
+Windows, local named-pipe connects retry `ERROR_PIPE_BUSY` while the daemon rotates its single
+listening instance, so the bridge's probe-then-connect sequence and concurrent clients do not
+fail with `All pipe instances are busy`.
 
 ### Wire protocol
 

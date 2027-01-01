@@ -195,8 +195,23 @@ pub async fn connect(endpoint: &Path) -> io::Result<Stream> {
     }
     #[cfg(windows)]
     {
-        let client = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
-        Ok(Stream::PipeClient(client))
+        // The daemon keeps a single listening pipe instance and creates the next one only after
+        // accepting a client. Consecutive connects (`termina bridge` probes then connects, or
+        // several clients starting together) can see ERROR_PIPE_BUSY for that brief window.
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint) {
+                Ok(client) => return Ok(Stream::PipeClient(client)),
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -553,6 +568,25 @@ mod tests {
         );
         assert_eq!(std::fs::read(&endpoint).expect("unchanged"), b"keep");
         let _ = std::fs::remove_file(&endpoint);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_connect_retries_while_listener_creates_next_instance() {
+        let endpoint = unique_endpoint("burst");
+        let listener = Listener::bind(&endpoint).expect("bind");
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let _stream = listener.accept().await.expect("accept");
+            }
+        });
+        // Back-to-back connects hit the window where the listener has accepted the previous
+        // client but has not yet created its replacement pipe instance.
+        let first = connect(&endpoint).await.expect("first connect");
+        let second = connect(&endpoint).await.expect("second connect");
+        let third = connect(&endpoint).await.expect("third connect");
+        drop((first, second, third));
+        accept_task.await.expect("accept task");
     }
 
     #[tokio::test]
