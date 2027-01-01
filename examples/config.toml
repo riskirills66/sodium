@@ -40,6 +40,8 @@ padding = 0
 
 [tabs]
 position = "top"    # "top" or "bottom"
+# Maximum rendered tab title width in cells including trailing "...", 4..=128 (default 24).
+# max_title_width = 24
 # Optional tmux-like styled tab formats; unset keeps the default `N:title` labels.
 # format = "#[fg=#31748f] #{index}#[fg=#6e6a86] #{title|head5}"
 # current_format = "#[fg=#31748f]#{index}:#{title}"

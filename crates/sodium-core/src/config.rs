@@ -76,6 +76,9 @@ pub enum TabsPosition {
     Bottom,
 }
 
+/// Maximum rendered width of a tab title in cells, including any trailing `...`.
+pub const DEFAULT_TITLE_MAX_WIDTH: usize = 24;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabsConfig {
     pub position: TabsPosition,
@@ -83,6 +86,8 @@ pub struct TabsConfig {
     pub format: Option<String>,
     /// Optional styled tmux-like format for the active tab.
     pub current_format: Option<String>,
+    /// Maximum rendered title width in cells (`4..=128`, including `...`).
+    pub max_title_width: usize,
 }
 
 /// Box-drawing line style for tiled pane dividers and the floating-pane border.
@@ -212,6 +217,7 @@ impl Default for TabsConfig {
             position: TabsPosition::Top,
             format: None,
             current_format: None,
+            max_title_width: DEFAULT_TITLE_MAX_WIDTH,
         }
     }
 }
@@ -483,6 +489,18 @@ impl Config {
                 validate_status_format(&format, "tabs.current_format")?;
                 config.tabs.current_format = Some(format);
             }
+            if let Some(value) = section.take("max_title_width") {
+                let width = match value {
+                    toml::Value::Integer(number) => number,
+                    _ => return Err(wrong_type("tabs.max_title_width", "integer")),
+                };
+                if !(4..=128).contains(&width) {
+                    return Err(ConfigError::new(
+                        "'tabs.max_title_width' must be between 4 and 128",
+                    ));
+                }
+                config.tabs.max_title_width = width as usize;
+            }
             section.finish()?;
         }
 
@@ -687,6 +705,10 @@ impl Config {
                 toml::Value::String(format.clone()),
             );
         }
+        tabs.insert(
+            "max_title_width".to_string(),
+            toml::Value::Integer(self.tabs.max_title_width as i64),
+        );
         root.insert("tabs".to_string(), toml::Value::Table(tabs));
 
         let mut panes = toml::Table::new();
@@ -1310,6 +1332,21 @@ mod tests {
         assert!(parse_err("[status]\nright = \"#[fg=#ffffff\"\n").contains("style directive"));
         assert!(parse_err("[tabs]\nformat = \"#[bg=#000000] x\"\n").contains("tabs.format"));
         assert!(parse_err("[tabs]\ncurrent_format = 1\n").contains("tabs.current_format"));
+    }
+
+    #[test]
+    fn config_validates_tab_title_max_width() {
+        assert_eq!(
+            Config::default().tabs.max_title_width,
+            DEFAULT_TITLE_MAX_WIDTH
+        );
+        let config = Config::parse("[tabs]\nmax_title_width = 16\n").expect("title width");
+        assert_eq!(config.tabs.max_title_width, 16);
+        let serialized = toml::to_string(&config.to_table()).expect("serialize config table");
+        assert_eq!(Config::parse(&serialized).unwrap().tabs.max_title_width, 16);
+        assert!(parse_err("[tabs]\nmax_title_width = 3\n").contains("tabs.max_title_width"));
+        assert!(parse_err("[tabs]\nmax_title_width = 129\n").contains("tabs.max_title_width"));
+        assert!(parse_err("[tabs]\nmax_title_width = \"16\"\n").contains("tabs.max_title_width"));
     }
 
     #[test]

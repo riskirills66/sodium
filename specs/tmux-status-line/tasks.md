@@ -24,6 +24,13 @@
 - Verify: `cargo test -p sodium-core layout_status_bar_hit_tests_custom_and_legacy_tabs click_grid_at_selects_tab_from_status_row` → pass
 - Notes: `status_bar_tab_at` mirrors custom/legacy overflow layout; native GUI left-click on the status row sends `FocusPane`, daemon selects the tab under the column; active tab/status text/separators/blanks are no-ops.
 
+### T1.4 — Bound tab title width
+- Requirement: R6
+- Files: `crates/sodium-core/src/config.rs`, `crates/sodium-core/src/status.rs`, `crates/sodium-core/src/compositor.rs`
+- Depends on: T1.3
+- Verify: `cargo test -p sodium-core` → pass
+- Notes: `tabs.max_title_width` default 24 (`4..=128`), truncates `#{title}`/`#{tab_title}` after filters and legacy `N:title` title part with `...` counted in width.
+
 ## Lane B — user mapping and docs
 > Files: `docs/operations.md`, `docs/design-notes.md`, `specs/sodium/design.md`, `specs/sodium/requirements.md`, `examples/config.toml`, `README.md`
 
@@ -42,6 +49,10 @@
 - T1.2 done: compositor writes styled left/right cells and custom `status.tabs` segments without an
   implicit separator while keeping the active-tab overflow window and legacy `N:title` fallback;
   session refreshes status with all tab titles; compositor test added.
+- T1.4 done: 2027-01-01 `tabs.max_title_width` (default 24, `4..=128`) caps
+  `#{title}`/`#{tab_title}` after filters and legacy `N:title` title text with `...` included;
+  `StatusLine` carries the limit to compositor and hit testing; config/status/compositor tests
+  added; user config sets 16.
 - T1.3 done: 2027-01-01 mouse clicks on visible tab labels select that tab in the native GUI
   (custom and legacy overflow layouts share `visible_tab_window`; `status_bar_tab_at` hit-tests
   columns; `Session::click_grid_at` routes status-row `FocusPane` clicks to `select_tab` and pane

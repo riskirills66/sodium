@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use sodium_proto as proto;
 
-use crate::config::{Config, StatusConfig, TabsConfig};
+use crate::config::{Config, DEFAULT_TITLE_MAX_WIDTH, StatusConfig, TabsConfig};
 use crate::lua::LuaHost;
 
 const GIT_CACHE_TTL: Duration = Duration::from_secs(1);
@@ -84,12 +84,25 @@ impl StyledText {
 }
 
 /// One cell-rendered status row's resolved left/right text and custom tab segments.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusLine {
     pub left: StyledText,
     pub right: StyledText,
     /// Styled tab segments; empty keeps the legacy `N:title` tab renderer.
     pub tabs: Vec<StyledText>,
+    /// Maximum rendered title width in cells, including trailing `...`.
+    pub max_title_width: usize,
+}
+
+impl Default for StatusLine {
+    fn default() -> Self {
+        Self {
+            left: StyledText::default(),
+            right: StyledText::default(),
+            tabs: Vec::new(),
+            max_title_width: DEFAULT_TITLE_MAX_WIDTH,
+        }
+    }
 }
 
 /// Inputs available to status tokens and Lua widgets for the focused pane.
@@ -176,7 +189,12 @@ impl StatusEngine {
         let left = self.expand(&self.config.left, ctx);
         let right = self.expand(&self.config.right, ctx);
         let tabs = self.render_tab_segments(ctx, titles);
-        StatusLine { left, right, tabs }
+        StatusLine {
+            left,
+            right,
+            tabs,
+            max_title_width: self.tabs.max_title_width,
+        }
     }
 
     fn render_tab_segments(&self, ctx: &StatusContext, titles: &[String]) -> Vec<StyledText> {
@@ -285,7 +303,12 @@ impl StatusEngine {
                 }
             }
         };
-        apply_filter(raw, filter)
+        let value = apply_filter(raw, filter);
+        if matches!(token, "tab_title" | "title") && !ctx.tab_title.is_empty() {
+            truncate_title(&value, self.tabs.max_title_width)
+        } else {
+            value
+        }
     }
 
     fn widget(&self, name: &str, ctx: &StatusContext) -> String {
@@ -385,6 +408,20 @@ fn parse_branch(header: &str) -> Option<String> {
     } else {
         Some(branch.to_string())
     }
+}
+
+/// Bound a rendered title to at most `max_chars` cells, adding `...` when truncated.
+pub(crate) fn truncate_title(value: &str, max_chars: usize) -> String {
+    if max_chars <= 3 {
+        return value.chars().take(max_chars).collect();
+    }
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let keep = max_chars - 3;
+    let mut out: String = value.chars().take(keep).collect();
+    out.push_str("...");
+    out
 }
 
 fn apply_filter(value: String, filter: Option<&str>) -> String {
@@ -602,6 +639,7 @@ mod tests {
                 current_format: Some(
                     "#[fg=#31748f]  #[fg=#ea9a97]#[fg=#ebbcba] #{title}".to_string(),
                 ),
+                max_title_width: DEFAULT_TITLE_MAX_WIDTH,
             },
             lua: None,
             git_cache: Mutex::new(HashMap::new()),
@@ -647,6 +685,44 @@ mod tests {
             color_text(&line.tabs[1], proto::Color::Rgb(0xea, 0x9a, 0x97)),
             ""
         );
+    }
+
+    #[test]
+    fn caps_tab_title_width_with_ellipsis() {
+        let tabs = TabsConfig {
+            max_title_width: 12,
+            format: Some("#{title|head5}".to_string()),
+            current_format: Some("#{title}".to_string()),
+            ..TabsConfig::default()
+        };
+        let engine = StatusEngine {
+            config: StatusConfig::default(),
+            tabs: tabs.clone(),
+            lua: None,
+            git_cache: Mutex::new(HashMap::new()),
+        };
+        let mut ctx = context();
+        ctx.tab_index = 1;
+        ctx.tab_title = "Microsoft.PowerShell_profile.ps1".to_string();
+        let titles = vec![
+            "Microsoft.PowerShell_profile.ps1".to_string(),
+            "abcdefghijklmnop".to_string(),
+        ];
+        let line = engine.render_with_tabs(&ctx, &titles);
+        assert_eq!(line.tabs[0], "Microsoft...");
+        assert_eq!(line.tabs[1], "abcde...");
+
+        let engine = StatusEngine {
+            config: StatusConfig::default(),
+            tabs: TabsConfig {
+                max_title_width: 6,
+                ..tabs
+            },
+            lua: None,
+            git_cache: Mutex::new(HashMap::new()),
+        };
+        let line = engine.render_with_tabs(&ctx, &titles);
+        assert_eq!(line.tabs[1], "abc...");
     }
 
     #[test]

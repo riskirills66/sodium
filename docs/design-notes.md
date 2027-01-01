@@ -358,7 +358,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   Templates also support `#[fg=#rrggbb]`/`#[fg=default]` directives, `|headN`/`|tailN` filters,
   and `#{index}`/`#{title}` aliases; optional `tabs.format` / `tabs.current_format` replace the
   legacy `N:title` labels with styled per-tab segments (template-owned spacing, no implicit
-  separator) while preserving the active-tab overflow window.
+  separator) while preserving the active-tab overflow window. `tabs.max_title_width` (default
+  24 cells, configurable `4..=128`) bounds rendered title text including trailing `...`, so a
+  long terminal title cannot consume the whole row; explicit filters are bounded by the same
+  limit.
   The daemon refreshes status tokens from the focused pane (live OS process cwd where exposed,
   else initial daemon cwd, with OSC 7/OSC 9;9 from the shell overriding) and git status at most
   twice per second; Lua widgets run in the same refresh. The row is still

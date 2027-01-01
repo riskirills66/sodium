@@ -1,8 +1,8 @@
 # tmux status line — design
 
-Requirement map: R1/R3 in `status.rs`; R2/R1 layout in `compositor.rs`; R5 tab hit testing in
-`compositor.rs`/`session.rs` and native GUI click forwarding; config schema in `config.rs`;
-R4 user mapping in `config.toml` and docs.
+Requirement map: R1/R3/R6 in `status.rs`; R2/R1/R6 layout in `compositor.rs`; R5 tab hit
+testing in `compositor.rs`/`session.rs` and native GUI click forwarding; config schema in
+`config.rs`; R4 user mapping in `config.toml` and docs.
 
 ## Placement
 
@@ -38,7 +38,11 @@ fg (`Default` or `Rgb`). Format parsing scans left to right:
 
 Tab segments: when either format is set, each tab is rendered with `current_format` for the
 active tab and `format` for the rest (falling back to the set one if only one exists), with a
-per-tab context (`tab_index`, `tab_title`) and the current user/host/cwd context.
+per-tab context (`tab_index`, `tab_title`) and the current user/host/cwd context. After token
+filtering, `#{title}`/`#{tab_title}` output is bounded by `tabs.max_title_width`: when longer,
+the leading width−3 characters plus `...` are kept (including `...` in the limit); legacy
+`N:title` labels apply the same cap to the title part, and `StatusLine` carries the limit so
+compositor rendering and tab hit testing stay identical.
 
 ## Config and tmux mapping
 
@@ -46,11 +50,13 @@ per-tab context (`tab_index`, `tab_title`) and the current user/host/cwd context
 |---|---|---|---|
 | `tabs.format` | string optional | absent | ≤1024 chars, no controls, valid style directives |
 | `tabs.current_format` | string optional | absent | same |
+| `tabs.max_title_width` | integer | `24` | `4..=128` cells including trailing `...` |
 
 User config mapping:
 
 ```toml
 [tabs]
+max_title_width = 16
 format = "#[fg=#31748f]  #[fg=#c4a7e7]#{index}#[fg=#6e6a86] #{title|head5}"
 current_format = "#[fg=#31748f]  #[fg=#ea9a97]#[fg=#ebbcba] #{title}"
 

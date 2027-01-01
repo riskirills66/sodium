@@ -138,6 +138,7 @@ are case-insensitive hex. Numbers must be finite.
 | `tabs.position` | string | `"top"` | `top` or `bottom` |
 | `tabs.format` | string, optional | absent | inactive tab styled template (`#{index}`, `#{title}`, filters, `#[fg=…]`) |
 | `tabs.current_format` | string, optional | absent | active tab styled template |
+| `tabs.max_title_width` | integer | `24` | `4..=128` cells; caps `#{title}`/`#{tab_title}` and legacy `N:title` title text including trailing `...` |
 | `panes.border_lines` | string | `"single"` | `single` or `double`; divider/floating border glyph style |
 | `panes.active_border_color` | string, optional | absent | `#rrggbb`; active-pane border foreground |
 | `upload.remote_dir` | string | `"/tmp/sodium-uploads"` | non-empty, no NUL, absolute POSIX (`/…`) or Windows (`C:\…`, `\\…`) path |

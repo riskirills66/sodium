@@ -49,6 +49,13 @@ WHEN the user left-clicks a visible tab label in the status row of the native cl
 THE SYSTEM SHALL select that tab; clicks on the active tab, left/right status text, separators,
 or blanks SHALL do nothing.
 
+### R6 — Bounded tab title width
+
+THE SYSTEM SHALL bound rendered tab title text to `tabs.max_title_width` cells (default 24,
+range `4..=128`, with `...` included in the width) for `#{title}`/`#{tab_title}` tokens, including
+explicit filter output, and for legacy `N:title` labels; shorter titles remain unchanged and
+non-title tab template text is not truncated.
+
 ## Non-goals
 
 | Not doing | Because |

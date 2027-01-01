@@ -4,7 +4,7 @@ use sodium_proto as proto;
 
 use crate::config::{BorderLines, Rgb, TabsPosition};
 use crate::layout::{DividerOrientation, Layout, Rect, floating_rects, tab_geometry};
-use crate::status::{StatusLine, StyledChar};
+use crate::status::{StatusLine, StyledChar, truncate_title};
 use crate::terminal::{Color as TermColor, CursorShape as TermCursorShape, Snapshot};
 
 pub const TAB_BAR_ROWS: u16 = 1;
@@ -569,7 +569,7 @@ pub(crate) fn status_bar_tab_at(
         return None;
     }
     let active = active_index.min(tab_count - 1);
-    let labels = legacy_tab_labels(tab_count, titles);
+    let labels = legacy_tab_labels(tab_count, titles, status.max_title_width);
     let (start, end) = visible_tab_window(tab_count, active, available, 1, |i| {
         labels[i].chars().count()
     });
@@ -651,7 +651,7 @@ fn visible_tab_window(
     (start, end)
 }
 
-fn legacy_tab_labels(tab_count: usize, titles: &[String]) -> Vec<String> {
+fn legacy_tab_labels(tab_count: usize, titles: &[String], max_title_width: usize) -> Vec<String> {
     (0..tab_count)
         .map(|index| {
             let ordinal = index + 1;
@@ -659,7 +659,7 @@ fn legacy_tab_labels(tab_count: usize, titles: &[String]) -> Vec<String> {
             if title.is_empty() {
                 ordinal.to_string()
             } else {
-                format!("{ordinal}:{title}")
+                format!("{ordinal}:{}", truncate_title(title, max_title_width))
             }
         })
         .collect()
@@ -725,7 +725,7 @@ fn status_bar_cells(
         return cells;
     }
     let active = active_index.min(tab_count - 1);
-    let labels = legacy_tab_labels(tab_count, titles);
+    let labels = legacy_tab_labels(tab_count, titles, status.max_title_width);
     let (start, end) = visible_tab_window(tab_count, active, available, 1, |i| {
         labels[i].chars().count()
     });
@@ -919,6 +919,7 @@ mod tests {
                 StyledText::plain("B2 "),
                 StyledText::plain("C3 "),
             ],
+            ..StatusLine::default()
         };
         assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 2), None);
         assert_eq!(status_bar_tab_at(20, 3, 0, &[], &status, 3), Some(0));
@@ -933,6 +934,19 @@ mod tests {
         assert_eq!(status_bar_tab_at(5, 9, 4, &[], &legacy, 2), Some(3));
         assert_eq!(status_bar_tab_at(5, 9, 4, &[], &legacy, 4), Some(4));
         assert_eq!(status_bar_tab_at(5, 9, 4, &[], &legacy, 5), None);
+    }
+
+    #[test]
+    fn legacy_tab_labels_cap_title_width() {
+        let titles = vec!["Microsoft.PowerShell_profile.ps1".to_string()];
+        assert_eq!(
+            legacy_tab_labels(1, &titles, 12),
+            vec!["1:Microsoft...".to_string()]
+        );
+        assert_eq!(
+            legacy_tab_labels(1, &["build".to_string()], 12),
+            vec!["1:build".to_string()]
+        );
     }
 
     #[test]

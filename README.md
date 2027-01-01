@@ -186,7 +186,8 @@ enabled = true
 - **Lua next to the config:** optional `init.lua` (`sodium.set`, `sodium.command`,
   `sodium.widget`) and `plugins/*.lua`; disable with `[lua] enabled = false`.
 - **Status tokens:** `session`, `tab`, `tab_index`, `tab_title`, `user`, `host`, `cwd`,
-  `git_branch`, `git_status`, `git_dirty`, `widget:<name>`.
+  `git_branch`, `git_status`, `git_dirty`, `widget:<name>`. Tab titles are capped by
+  `tabs.max_title_width` (default 24 cells, including `...`).
 
 Full schema, token reference and Lua API: [Configuration](docs/operations.md#configuration).
 

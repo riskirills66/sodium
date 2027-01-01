@@ -168,6 +168,7 @@ unchanged; an invalid client config shows the error and keeps the previous clien
 |`tabs.position`|string|`"top"`|`top` or `bottom`.|
 |`tabs.format`|string (optional)|absent|tmux-like styled format for inactive tabs (`#{index}`, `#{title}`, tokens/filters/directives); ≤1024 chars, no controls. When either format is set, tabs use the templates instead of legacy `N:title` labels. Daemon-owned, live via `reload-config`.|
 |`tabs.current_format`|string (optional)|absent|tmux-like styled format for the active tab; same validation; falls back to `tabs.format` if only one is set.|
+|`tabs.max_title_width`|integer|`24`|`4..=128` cells; bounds `#{title}`/`#{tab_title}` output (after `\|headN`/`\|tailN`) and legacy `N:title` title text; longer titles keep the leading width-3 characters plus `...`, with `...` counted in the limit. Daemon-owned, live via `reload-config`.|
 |`panes.border_lines`|string|`"single"`|`single` or `double`; box-drawing style for tiled dividers and the floating-pane border. Daemon-owned, live via `reload-config`.|
 |`panes.active_border_color`|string (optional)|absent|`#rrggbb`; foreground colour for border cells adjacent to the focused pane (and the floating border while focused); absent keeps the default foreground. Daemon-owned, live via `reload-config`.|
 |`upload.remote_dir`|string|`"/tmp/sodium-uploads"`|non-empty, no NUL, absolute POSIX (`/…`) or Windows (`C:\…`, `\\…`) path.|
@@ -293,8 +294,10 @@ immediately. Without custom tab formats
 each tab shows `N:title` using its automatic title or `rename-tab` title (falling back to the
 ordinal alone) with the active tab reversed. When `tabs.format` or `tabs.current_format` is set,
 inactive tabs use `tabs.format`, the active tab uses `tabs.current_format` (falling back to the
-other if one is unset), templates own all spacing (no implicit separator), and overflow still
-keeps the active tab visible.
+ other if one is unset), templates own all spacing (no implicit separator), and overflow still
+ keeps the active tab visible. Titles are bounded by `tabs.max_title_width` (default 24 cells,
+ including a trailing `...`) in `#{title}`/`#{tab_title}` and legacy `N:title` labels; explicit
+ `#{title|headN}`/`#{title|tailN}` filters are bounded by the same limit.
 
 Templates expand `#{token}` placeholders; unknown tokens expand to empty. Tokens accept
 `|headN` (first N characters plus `...` when longer) and `|tailN` (when longer than N, `...`
@@ -324,6 +327,7 @@ Example `config.toml`:
 unfocused_dim = 0.5
 
 [tabs]
+max_title_width = 16
 format = "#[fg=#31748f]  #[fg=#c4a7e7]#{index}#[fg=#6e6a86] #{title|head5}"
 current_format = "#[fg=#31748f]  #[fg=#ea9a97]#[fg=#ebbcba] #{title}"
 
