@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use termina_core::config::{Config, TabsPosition};
-use termina_core::keymap::{KeyChord, KeyMapper, Keymap};
+use termina_core::keymap::{KeyChord, KeyMapper, Keymap, MapperState};
 use termina_core::server::{read_client_message, write_client_message};
 use termina_proto::{Command, KeyCode, Message, Mods, Resize, UploadResult};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -353,6 +353,7 @@ struct WindowState {
     should_quit: bool,
     next_upload_id: u32,
     dirty: bool,
+    suppress_char: bool,
 }
 
 impl WindowState {
@@ -387,6 +388,7 @@ impl WindowState {
             should_quit: false,
             next_upload_id: 1,
             dirty: true,
+            suppress_char: false,
         }
     }
 
@@ -1069,17 +1071,21 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_CHAR => {
-                if let Some(character) = char::from_u32(wparam as u32)
-                    && character >= ' '
-                {
-                    let mut bytes = [0u8; 4];
-                    let encoded = character.encode_utf8(&mut bytes);
-                    WINDOW_STATE.with(|cell| {
-                        if let Some(state) = cell.borrow_mut().as_mut() {
+                WINDOW_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        if state.suppress_char {
+                            state.suppress_char = false;
+                            return;
+                        }
+                        if let Some(character) = char::from_u32(wparam as u32)
+                            && character >= ' '
+                        {
+                            let mut bytes = [0u8; 4];
+                            let encoded = character.encode_utf8(&mut bytes);
                             state.send(upload::paste_text_message(encoded));
                         }
-                    });
-                }
+                    }
+                });
                 0
             }
             WM_DROPFILES => {
@@ -1176,7 +1182,12 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
         return false;
     };
     let printable = matches!(key, KeyCode::Char(_) | KeyCode::Space);
-    if printable && !ctrl && !alt {
+    let leader_pending = WINDOW_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|state| state.mapper.state() == MapperState::Leader)
+    });
+    if plain_key_bypasses_keymap(printable, ctrl, alt, leader_pending) {
         // Plain typing is delivered through WM_CHAR as literal input.
         return false;
     }
@@ -1184,6 +1195,10 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     let mut detach = false;
     WINDOW_STATE.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
+            if printable && !ctrl && !alt {
+                // The leader consumes this plain key; swallow its translated WM_CHAR.
+                state.suppress_char = true;
+            }
             match handle_key_chord(&state.keymap, &mut state.mapper, chord) {
                 KeyAction::Command(command) => {
                     state.send(Message::Command(command));

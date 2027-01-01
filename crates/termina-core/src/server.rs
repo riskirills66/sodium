@@ -2579,6 +2579,17 @@ mod tests {
         let mut control_stream = open_control(&endpoint).await;
         control_ok(
             &mut control_stream,
+            0,
+            ControlAction::PaneInput {
+                session: "resume".to_string(),
+                pane: None,
+                bytes: crate::control::run_input("echo ready-before-exit"),
+            },
+        )
+        .await;
+        wait_text(&shared, "resume", None, "ready-before-exit").await;
+        control_ok(
+            &mut control_stream,
             1,
             ControlAction::PaneInput {
                 session: "resume".to_string(),
