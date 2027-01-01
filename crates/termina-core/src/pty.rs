@@ -84,6 +84,9 @@ impl PtyProcess {
         let slave = pair.slave;
 
         let mut command = CommandBuilder::new(shell.as_os_str());
+        if let Ok(cwd) = std::env::current_dir() {
+            command.cwd(cwd);
+        }
         if command.get_env("TERM").is_none() {
             command.env("TERM", "xterm-256color");
         }

@@ -149,8 +149,11 @@ resolves, it is used (R36). Otherwise fallback order (R37, R38):
 
 The fallback is logged on daemon stderr; new terminals start without failing (R38). If no candidate
 exists, tab/session creation returns `no usable shell found`, injects no bytes, and leaves the
-session and its tabs unchanged (R39). Shells are launched with no arguments; the daemon sets
-`TERM=xterm-256color` and `COLORTERM=truecolor` when absent.
+session and its tabs unchanged (R39). Shells are launched with no arguments in the daemon's
+current directory; the daemon sets `TERM=xterm-256color` and `COLORTERM=truecolor` when absent.
+Status `#{cwd}` uses the live OS process cwd where available (Linux `/proc`, Windows PEB for
+cmd/Unix shells) and lets shell OSC 7/OSC 9;9 override it (PowerShell `Set-Location` does not
+update the OS cwd).
 
 ### Keybindings
 

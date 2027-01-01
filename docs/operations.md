@@ -177,7 +177,8 @@ Windows). If it resolves, it is used. If absent or unresolvable, fallback order:
 A configured shell that falls back logs `warning: configured shell '<value>' not found; using
 '<path>'` on daemon stderr and new terminals start normally. If no candidate exists, terminal
 start fails with `no usable shell found` and the session/tabs are unchanged. Shells start with no
-arguments; the daemon sets `TERM=xterm-256color` and `COLORTERM=truecolor` when absent.
+arguments in the daemon's current directory; the daemon sets `TERM=xterm-256color` and
+`COLORTERM=truecolor` when absent.
 
 ### Keybindings
 
@@ -260,7 +261,7 @@ Templates expand `#{token}` placeholders; unknown tokens expand to empty:
 |`#{session}`|Attached session name.|
 |`#{tab}`, `#{tab_index}`, `#{tab_title}`|Active tab label (`index` or `index:title`), 1-based index, title.|
 |`#{user}`, `#{host}`|`USERNAME`/`USER` (fallback `user`), `COMPUTERNAME`/`HOSTNAME` (fallback `host`).|
-|`#{cwd}`|Focused pane's working directory: initial daemon cwd, updated when the shell emits OSC 7 (`file://…`) or OSC 9;9 path sequences; shows `-` when empty.|
+|`#{cwd}`|Focused pane's working directory: live OS process cwd where available (Linux `/proc`, Windows PEB for cmd/Unix shells), falling back to the initial daemon cwd; OSC 7 (`file://…`) or OSC 9;9 sequences emitted by the shell override it. PowerShell's `Set-Location` does not update the Windows process cwd, so without a prompt emitting OSC 7 it stays at the starting directory; shows `-` when empty.|
 |`#{git_branch}`|`git` branch in that cwd (`HEAD` when detached, `-` outside a repo).|
 |`#{git_status}`|`clean`, `dirty`, or `-` outside a repo.|
 |`#{git_dirty}`|`*` when dirty, else empty.|

@@ -272,8 +272,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   foreground/background, and a contiguous tab window that keeps the active tab visible. Status
   formats use tmux-like `#{token}` placeholders: `session`, `tab`, `tab_index`, `tab_title`,
   `user`, `host`, `cwd`, `git_branch`, `git_status`, `git_dirty`, and `widget:<name>`/`lua:<name>`.
-  The daemon refreshes status tokens from the focused pane (including OSC 7/OSC 9;9 cwd updates)
-  and git status at most twice per second; Lua widgets run in the same refresh. The row is still
+  The daemon refreshes status tokens from the focused pane (live OS process cwd where exposed,
+  else initial daemon cwd, with OSC 7/OSC 9;9 from the shell overriding) and git status at most
+  twice per second; Lua widgets run in the same refresh. The row is still
   one grid row and never a separate UI widget.
 - **Why** — deterministic layout that never jumps and renders in the client's own font, while
   giving users tmux-like configured widgets (user, branch, dirty status) without adding chrome
@@ -326,9 +327,12 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Default shell
 
 - **Decision** — when `shell` is not configured, resolution follows the platform order starting
-  from `$SHELL` (Unix) or `%COMSPEC%` (Windows), then the documented command fallbacks.
-- **Why** — respects the user's environment and works across Windows, Linux and macOS; shells
-  launch with no arguments.
+  from `$SHELL` (Unix) or `%COMSPEC%` (Windows), then the documented command fallbacks. Shells
+  launch with no arguments in the daemon's current directory (passed explicitly to the PTY spawn).
+- **Why** — respects the user's environment and works across Windows, Linux and macOS; the
+  explicit cwd prevents ConPTY from starting shells in the user profile instead of the launch
+  directory. PowerShell `Set-Location` does not change its OS process cwd, so pane cwd follows
+  OSC 7/OSC 9;9 when the prompt emits it.
 - **Trap** — hardcoding `execvp("sh")` or `cmd.exe`, ignoring `$SHELL`/`%COMSPEC%`, or passing
   extra arguments/flags when launching the shell.
 

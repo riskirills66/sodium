@@ -122,6 +122,7 @@ pub struct Pane {
     pty: PtyProcess,
     shell_family: ShellFamily,
     cwd: String,
+    cwd_from_osc: bool,
     osc_tail: Vec<u8>,
 }
 
@@ -185,6 +186,7 @@ impl Pane {
                 && let Some(path) = parse_cwd_payload(text, osc7)
             {
                 self.cwd = path;
+                self.cwd_from_osc = true;
             }
             let consume = start + prefix_len + end.1;
             self.osc_tail.drain(..consume);
@@ -376,6 +378,7 @@ impl PaneFactory {
             pty,
             shell_family: upload::shell_family_for(&resolved.path),
             cwd,
+            cwd_from_osc: false,
             osc_tail: Vec::new(),
         })
     }
@@ -448,11 +451,19 @@ impl Session {
     pub fn status_context(&self) -> StatusContext {
         let tab = &self.tabs[self.active_tab];
         let pane = self.active_pane();
+        let fallback_cwd = || (!pane.cwd.is_empty()).then(|| PathBuf::from(&pane.cwd));
+        let live_cwd = if pane.cwd_from_osc {
+            fallback_cwd()
+        } else {
+            pane.process_id()
+                .and_then(process_cwd)
+                .or_else(fallback_cwd)
+        };
         StatusContext {
             session: self.name.clone(),
             tab_index: self.active_tab as u16 + 1,
             tab_title: tab.title().to_string(),
-            cwd: (!pane.cwd.is_empty()).then(|| PathBuf::from(&pane.cwd)),
+            cwd: live_cwd,
             user: current_user(),
             host: current_host(),
         }
@@ -1333,6 +1344,147 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Read the live working directory of a pane's shell process where the OS exposes it.
+fn process_cwd(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+        path.is_absolute().then_some(path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_process_cwd(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+// PEB/ProcessParameters offsets are architecture-specific; x64 is the v0.1 Windows target.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn windows_process_cwd(pid: u32) -> Option<PathBuf> {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const PROCESS_VM_READ: u32 = 0x0010;
+    const PEB_PROCESS_PARAMETERS: usize = 0x20;
+    const PROCESS_PARAMETERS_CURRENT_DIRECTORY: usize = 0x38;
+    const MAX_PATH_BYTES: usize = 32 * 1024 * 2;
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn ReadProcessMemory(
+            process: Handle,
+            base: *const c_void,
+            buffer: *mut c_void,
+            size: usize,
+            read: *mut usize,
+        ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process: Handle,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe fn read_bytes(handle: Handle, address: usize, buffer: &mut [u8]) -> bool {
+        let mut read = 0usize;
+        // SAFETY: the caller supplies a live process handle and address; the buffer is valid.
+        unsafe {
+            ReadProcessMemory(
+                handle,
+                address as *const c_void,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                buffer.len(),
+                &mut read,
+            ) != 0
+                && read == buffer.len()
+        }
+    }
+
+    // SAFETY: the process handle is opened for read access, every pointer is validated through
+    // ReadProcessMemory failures, and the handle is always closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut result = None;
+        let mut info: ProcessBasicInformation = std::mem::zeroed();
+        let mut returned = 0u32;
+        let status = NtQueryInformationProcess(
+            handle,
+            0,
+            (&mut info as *mut ProcessBasicInformation).cast::<c_void>(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut returned,
+        );
+        if status >= 0 && !info.peb_base_address.is_null() {
+            let mut pointer = [0u8; std::mem::size_of::<usize>()];
+            if read_bytes(
+                handle,
+                info.peb_base_address as usize + PEB_PROCESS_PARAMETERS,
+                &mut pointer,
+            ) {
+                let parameters = usize::from_ne_bytes(pointer);
+                if parameters != 0 {
+                    let mut directory = [0u8; 16];
+                    if read_bytes(
+                        handle,
+                        parameters + PROCESS_PARAMETERS_CURRENT_DIRECTORY,
+                        &mut directory,
+                    ) {
+                        let byte_len =
+                            usize::from(u16::from_ne_bytes([directory[0], directory[1]]));
+                        let buffer_ptr =
+                            usize::from_ne_bytes(directory[8..16].try_into().expect("8 bytes"));
+                        if byte_len > 0 && byte_len <= MAX_PATH_BYTES && buffer_ptr != 0 {
+                            let mut utf16 = vec![0u8; byte_len];
+                            if read_bytes(handle, buffer_ptr, &mut utf16) {
+                                let (pairs, _) = utf16.as_chunks::<2>();
+                                let units: Vec<u16> =
+                                    pairs.iter().map(|pair| u16::from_ne_bytes(*pair)).collect();
+                                let text = String::from_utf16_lossy(&units);
+                                let text = text.trim_end_matches('\0');
+                                if !text.is_empty() {
+                                    result = Some(PathBuf::from(text));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CloseHandle(handle);
+        result
+    }
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "x86_64")))]
+fn windows_process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1908,5 +2060,14 @@ mod tests {
         assert_eq!(session.tab_count(), MAX_TABS);
         assert_eq!(session.active_tab_index(), 0);
         assert_eq!(check_pane_limit(MAX_PANES_PER_SESSION), Err(64));
+    }
+    #[test]
+    fn process_cwd_reports_this_process_directory() {
+        let expected = std::env::current_dir().expect("current dir");
+        let actual = process_cwd(std::process::id()).expect("process cwd");
+        assert_eq!(
+            actual.canonicalize().unwrap_or_else(|_| actual.clone()),
+            expected.canonicalize().unwrap_or_else(|_| expected.clone())
+        );
     }
 }
