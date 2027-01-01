@@ -57,8 +57,9 @@ imports a GUI toolkit, and only `termina-ghostty-sys` calls libghostty.
   `zig_version=0.17.0`, `ghostty_tag=v1.4.0`, `ghostty_commit=83fb95624b0439ee660c2679b43b38c8b63769cd`
   and `library=libghostty-vt`. `build.rs` verifies the vendored commit (when the checkout has
   `.git`), requires Zig to report exactly the pinned version, runs
-  `zig build -Demit-lib-vt=true` inside the vendored source, and links the resulting static
-  library (`ghostty-vt-static.lib` on Windows, `libghostty-vt.a` on Unix). Zig is taken from the
+  `zig build -Demit-lib-vt=true -Doptimize=ReleaseFast` inside the vendored source, and links the
+  resulting static library (`ghostty-vt-static.lib` on Windows, `libghostty-vt.a` on Unix). Zig
+  is taken from the
   `ZIG` environment variable, else `zig` on `PATH`; a missing submodule, wrong version or failed
   build blocks the workspace build with no fallback.
   `ZIG=C:/Users/riski/toolchains/zig-x86_64-windows-0.17.0/zig.exe cargo build` is the local

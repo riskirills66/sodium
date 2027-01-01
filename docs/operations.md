@@ -64,8 +64,8 @@ Versioning is `0.1.0` across the workspace crates for v0.1. Version lives in eac
 control both do this). The auto-starter runs the sibling `terminad` binary next to `termina`,
 waits up to 5 seconds retrying the connection, and prints `daemon did not start: <detail>` on
 failure. A missing config file is not an error: all defaults apply. On Windows the daemon is
-started without a console window and in its own process group, so closing a client window or its
-terminal does not stop the daemon or its sessions.
+started without a console window, so closing a client window or its terminal does not stop the
+daemon or its sessions; the daemon's ConPTY children retain normal Ctrl+C handling.
 
 Local endpoint:
 

@@ -98,6 +98,7 @@ fn main() {
         .current_dir(&vendor)
         .arg("build")
         .arg("-Demit-lib-vt=true")
+        .arg("-Doptimize=ReleaseFast")
         .arg("--prefix")
         .arg(&prefix)
         .arg("--cache-dir")

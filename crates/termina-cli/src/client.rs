@@ -155,11 +155,11 @@ pub async fn start_local_daemon(endpoint: &Path) -> Result<transport::Stream, Cl
         .kill_on_drop(false);
     #[cfg(windows)]
     {
-        // Keep the daemon independent of the launcher's console and Ctrl+C group so closing the
-        // GUI or its terminal never terminates the session owner (R1, R3, R77).
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // Keep the daemon off the launcher's console so closing the GUI or its terminal never
+        // terminates the session owner (R1, R3, R77). Do not use CREATE_NEW_PROCESS_GROUP: it
+        // disables Ctrl+C for the daemon's ConPTY children as well.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn().map_err(|error| {
         CliError::target(format!(
