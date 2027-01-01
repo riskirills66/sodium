@@ -407,7 +407,7 @@ where
     // Feed any input typed during the 100 ms probe through the normal keymap path.
     let mut initial_events = decoder.feed(&leftover);
 
-    let mut view = SessionView::new();
+    let mut view = SessionView::new(size);
     let mut mapper = KeyMapper::new();
     let mut prompt = PromptState::default();
     let mut result: Result<(), TuiError> = Ok(());
@@ -531,6 +531,8 @@ where
                 }
             }
             Some(new_size) = resize_rx.recv() => {
+                view.host = new_size;
+                view.dirty = true;
                 let message = Message::Resize(Resize {
                     cols: new_size.cols,
                     rows: new_size.rows,
@@ -760,6 +762,7 @@ async fn process_events<W: AsyncWrite + Unpin>(
 
 struct SessionView {
     screen: Screen,
+    host: Size,
     images: BTreeMap<u32, ImageData>,
     pending_images: BTreeMap<u32, PendingImage>,
     placements: Vec<GraphicsPlace>,
@@ -770,9 +773,10 @@ struct SessionView {
 }
 
 impl SessionView {
-    fn new() -> Self {
+    fn new(host: Size) -> Self {
         Self {
             screen: Screen::new(),
+            host,
             images: BTreeMap::new(),
             pending_images: BTreeMap::new(),
             placements: Vec::new(),
@@ -790,7 +794,7 @@ impl SessionView {
         position: TabsPosition,
         prompt: &PromptState,
     ) -> Result<(), TuiError> {
-        let mut output = render::render_body(&self.screen);
+        let mut output = render::render_body(&self.screen, self.host);
         if kitty_supported {
             for (image_id, placement_id) in self.rendered_placements.drain(..) {
                 output.extend_from_slice(&kitty::delete_placement_sequence(image_id, placement_id));
@@ -834,13 +838,22 @@ impl SessionView {
                     .push((place.image_id, clipped.placement_id));
             }
         }
-        let overlay = prompt.overlay(&self.screen, position);
+        let visible_cols = usize::from(self.screen.cols.min(self.host.cols));
+        let visible_rows = self.screen.rows.min(self.host.rows);
+        let overlay = prompt
+            .overlay(&self.screen, position)
+            .filter(|(row, _, _)| *row < visible_rows && visible_cols > 0)
+            .map(|(row, text, cursor_col)| {
+                let text: Vec<char> = text.into_iter().take(visible_cols).collect();
+                let cursor_col = cursor_col.map(|col| col.min(visible_cols - 1));
+                (row, text, cursor_col)
+            });
+        let cursor = render::cursor_sequence(&self.screen, self.host);
         if let Some((row, text, cursor_col)) = overlay {
-            let cols = usize::from(self.screen.cols);
             let mut line: Vec<char> = text;
-            line.resize(cols, ' ');
+            line.resize(visible_cols, ' ');
             output.extend_from_slice(format!("\x1b[{};1H\x1b[7m", row + 1).as_bytes());
-            let mut encoded = String::with_capacity(cols);
+            let mut encoded = String::with_capacity(visible_cols);
             for ch in line {
                 encoded.push(ch);
             }
@@ -851,10 +864,10 @@ impl SessionView {
                     format!("\x1b[{};{}H\x1b[?25h", row + 1, col + 1).as_bytes(),
                 );
             } else {
-                output.extend_from_slice(&render::cursor_sequence(&self.screen));
+                output.extend_from_slice(&cursor);
             }
         } else {
-            output.extend_from_slice(&render::cursor_sequence(&self.screen));
+            output.extend_from_slice(&cursor);
         }
         guard.write_all(&output).map_err(TuiError::Io)?;
         self.dirty = false;

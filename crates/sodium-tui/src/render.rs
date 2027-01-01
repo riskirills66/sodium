@@ -2,6 +2,8 @@
 
 use sodium_proto::{Cell, Cells, Color, Cursor, CursorShape, Full, attrs};
 
+use crate::term::Size;
+
 /// The client-side composed grid plus the focused cursor sent by the daemon.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Screen {
@@ -149,17 +151,22 @@ fn cursor_style(shape: CursorShape) -> u8 {
 }
 
 /// Draw the cell grid without the final cursor positioning or visibility.
-pub fn render_body(screen: &Screen) -> Vec<u8> {
+///
+/// The grid is clipped to `host`; host cells outside the grid are cleared to the default
+/// background so stale host content never lingers and wide grids never wrap.
+pub fn render_body(screen: &Screen, host: Size) -> Vec<u8> {
     let mut out = Vec::new();
-    if screen.cols == 0 || screen.rows == 0 {
+    if host.cols == 0 || host.rows == 0 {
         return out;
     }
     out.extend_from_slice(b"\x1b[?25l");
+    let visible_rows = screen.rows.min(host.rows);
+    let visible_cols = screen.cols.min(host.cols);
     let mut current = Style::default();
     let mut needs_style = true;
-    for row in 0..screen.rows {
+    for row in 0..visible_rows {
         out.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
-        for col in 0..screen.cols {
+        for col in 0..visible_cols {
             let Some(cell) = screen.cell(row, col) else {
                 continue;
             };
@@ -172,11 +179,25 @@ pub fn render_body(screen: &Screen) -> Vec<u8> {
                 current = style;
                 needs_style = false;
             }
-            if cell.text.is_empty() {
+            if cell.text.is_empty() || col.saturating_add(u16::from(cell.width)) > visible_cols {
                 out.push(b' ');
             } else {
                 out.extend_from_slice(cell.text.as_bytes());
             }
+        }
+        if visible_cols < host.cols {
+            out.extend_from_slice(b"\x1b[0m");
+            current = Style::default();
+            needs_style = true;
+            out.resize(out.len() + usize::from(host.cols - visible_cols), b' ');
+        }
+    }
+    if visible_rows < host.rows {
+        out.extend_from_slice(b"\x1b[0m");
+        let blank = usize::from(host.cols);
+        for row in visible_rows..host.rows {
+            out.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+            out.resize(out.len() + blank, b' ');
         }
     }
     out.extend_from_slice(b"\x1b[0m");
@@ -184,10 +205,14 @@ pub fn render_body(screen: &Screen) -> Vec<u8> {
 }
 
 /// Cursor positioning, shape and visibility for the server-sent focused cursor.
-pub fn cursor_sequence(screen: &Screen) -> Vec<u8> {
+pub fn cursor_sequence(screen: &Screen, host: Size) -> Vec<u8> {
     let mut out = Vec::new();
+    let visible_rows = screen.rows.min(host.rows);
+    let visible_cols = screen.cols.min(host.cols);
     match &screen.cursor {
-        Some(cursor) if cursor.visible && cursor.row < screen.rows && cursor.col < screen.cols => {
+        Some(cursor)
+            if cursor.visible && cursor.row < visible_rows && cursor.col < visible_cols =>
+        {
             out.extend_from_slice(
                 format!(
                     "\x1b[{};{}H\x1b[{} q\x1b[?25h",
@@ -204,9 +229,9 @@ pub fn cursor_sequence(screen: &Screen) -> Vec<u8> {
 }
 
 /// Full ANSI frame: cells plus cursor. Divider cells are ordinary grid cells.
-pub fn render_frame(screen: &Screen) -> Vec<u8> {
-    let mut out = render_body(screen);
-    out.extend_from_slice(&cursor_sequence(screen));
+pub fn render_frame(screen: &Screen, host: Size) -> Vec<u8> {
+    let mut out = render_body(screen, host);
+    out.extend_from_slice(&cursor_sequence(screen, host));
     out
 }
 
@@ -255,7 +280,8 @@ mod tests {
             col: 2,
             shape: CursorShape::Bar,
         });
-        let frame = String::from_utf8(render_frame(&screen)).expect("utf8");
+        let frame =
+            String::from_utf8(render_frame(&screen, Size { cols: 5, rows: 2 })).expect("utf8");
         assert!(frame.contains("38;2;17;34;51"));
         assert!(frame.contains("38;5;4"));
         assert!(frame.contains("48;5;1"));
@@ -294,7 +320,8 @@ mod tests {
             col: 0,
             shape: CursorShape::Block,
         });
-        let frame = String::from_utf8(render_frame(&screen)).expect("utf8");
+        let frame =
+            String::from_utf8(render_frame(&screen, Size { cols: 3, rows: 2 })).expect("utf8");
         assert!(!frame.contains("\x1b[?25h"));
         assert!(frame.contains("\x1b[?25l"));
     }
@@ -324,8 +351,90 @@ mod tests {
         };
         let mut screen = Screen::new();
         screen.apply_full(&full).expect("full");
-        let body = String::from_utf8(render_body(&screen)).expect("utf8");
+        let body =
+            String::from_utf8(render_body(&screen, Size { cols: 3, rows: 1 })).expect("utf8");
         assert!(body.contains("界!"));
         assert!(!body.contains("界 !"));
+    }
+
+    #[test]
+    fn smaller_grid_clears_remainder() {
+        let full = Full {
+            cols: 2,
+            rows: 1,
+            cells: vec![cell("a", Color::Default, Color::Default, 0); 2],
+        };
+        let mut screen = Screen::new();
+        screen.apply_full(&full).expect("full");
+        let body =
+            String::from_utf8(render_body(&screen, Size { cols: 5, rows: 3 })).expect("utf8");
+        // Right of the grid on row 1 is blanked to the default background.
+        assert!(body.contains("a\x1b[0m   "));
+        // Host rows below the grid are cleared across their full width.
+        assert!(body.contains("\x1b[2;1H"));
+        assert!(body.contains("\x1b[3;1H"));
+        assert!(!body.contains("\x1b[4;1H"));
+        assert!(body.matches("     ").count() >= 2);
+    }
+
+    #[test]
+    fn wider_grid_never_emits_past_host_columns_or_rows() {
+        let cols = 10u16;
+        let rows = 5u16;
+        let cells = (0..rows)
+            .flat_map(|row| {
+                (0..cols).map(move |col| {
+                    let text = char::from(b'a' + (row * cols + col) as u8);
+                    cell(&text.to_string(), Color::Default, Color::Default, 0)
+                })
+            })
+            .collect();
+        let full = Full { cols, rows, cells };
+        let mut screen = Screen::new();
+        screen.apply_full(&full).expect("full");
+        let host = Size { cols: 4, rows: 3 };
+        let body = String::from_utf8(render_body(&screen, host)).expect("utf8");
+        // Only the four fitting columns of the first three rows are drawn.
+        assert!(body.contains("abcd"));
+        assert!(body.contains("\x1b[2;1H"));
+        assert!(body.contains("\x1b[3;1H"));
+        assert!(!body.contains("\x1b[4;"));
+        assert!(!body.contains('e'));
+        assert!(!body.contains('j'));
+        assert!(!body.contains('o'));
+        assert!(!body.contains('t'));
+    }
+
+    #[test]
+    fn cursor_outside_host_is_hidden() {
+        let full = Full {
+            cols: 5,
+            rows: 3,
+            cells: vec![cell("a", Color::Default, Color::Default, 0); 15],
+        };
+        let mut screen = Screen::new();
+        screen.apply_full(&full).expect("full");
+        screen.apply_cursor(&Cursor {
+            visible: true,
+            row: 2,
+            col: 4,
+            shape: CursorShape::Block,
+        });
+        let hidden =
+            String::from_utf8(render_frame(&screen, Size { cols: 4, rows: 2 })).expect("utf8");
+        assert!(hidden.contains("\x1b[?25l"));
+        assert!(!hidden.contains("\x1b[?25h"));
+        assert!(!hidden.contains("\x1b[3;1H"));
+
+        screen.apply_cursor(&Cursor {
+            visible: true,
+            row: 0,
+            col: 1,
+            shape: CursorShape::Block,
+        });
+        let shown =
+            String::from_utf8(render_frame(&screen, Size { cols: 4, rows: 2 })).expect("utf8");
+        assert!(shown.contains("\x1b[?25h"));
+        assert!(shown.contains("\x1b[1;2H"));
     }
 }
