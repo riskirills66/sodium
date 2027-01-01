@@ -87,12 +87,7 @@ impl PtyProcess {
         if let Ok(cwd) = std::env::current_dir() {
             command.cwd(cwd);
         }
-        if command.get_env("TERM").is_none() {
-            command.env("TERM", "xterm-256color");
-        }
-        if command.get_env("COLORTERM").is_none() {
-            command.env("COLORTERM", "truecolor");
-        }
+        configure_pane_env(&mut command);
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -241,6 +236,14 @@ impl Drop for PtyProcess {
     }
 }
 
+/// Describe sodium's own terminal to pane programs: launcher TERM/COLORTERM/NO_COLOR describe
+/// the daemon's stdio, not this pane, so they must not leak in and disable color.
+fn configure_pane_env(command: &mut CommandBuilder) {
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    command.env_remove("NO_COLOR");
+}
+
 fn write_locked(writer: &SharedWriter, bytes: &[u8]) -> Result<(), PtyError> {
     let mut guard = writer
         .lock()
@@ -262,6 +265,18 @@ mod tests {
         crate::shell::resolve(None)
             .expect("test environment must have a usable shell")
             .path
+    }
+
+    #[test]
+    fn pane_env_overrides_launcher_terminal_vars() {
+        let mut command = CommandBuilder::new("sh");
+        command.env("TERM", "dumb");
+        command.env("COLORTERM", "false");
+        command.env("NO_COLOR", "1");
+        configure_pane_env(&mut command);
+        assert_eq!(command.get_env("TERM"), Some("xterm-256color".as_ref()));
+        assert_eq!(command.get_env("COLORTERM"), Some("truecolor".as_ref()));
+        assert_eq!(command.get_env("NO_COLOR"), None);
     }
 
     #[test]

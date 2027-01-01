@@ -199,8 +199,9 @@ Windows). If it resolves, it is used. If absent or unresolvable, fallback order:
 A configured shell that falls back logs `warning: configured shell '<value>' not found; using
 '<path>'` on daemon stderr and new terminals start normally. If no candidate exists, terminal
 start fails with `no usable shell found` and the session/tabs are unchanged. Shells start with no
-arguments in the daemon's current directory; the daemon sets `TERM=xterm-256color` and
-`COLORTERM=truecolor` when absent.
+arguments in the daemon's current directory; the daemon always sets `TERM=xterm-256color` and
+`COLORTERM=truecolor` and removes `NO_COLOR` for panes, so the launcher environment of the
+daemon cannot suppress color inside them.
 
 ### Keybindings
 
