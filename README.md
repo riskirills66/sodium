@@ -90,7 +90,7 @@ sodiumd             # run the daemon in the foreground yourself
 - Leader shortcuts work in both clients; the default leader is `ctrl+b`.
 - `ctrl+b` then `d` detaches. The shell processes keep running; `sodium` returns to them.
 - Inside a GUI pane, `sodium <other-session>` switches that window in place.
-- Only one attached client per session; headless control connections do not consume the slot.
+- Multiple viewers can attach to one session; each has its own scrollback view and the grid is sized to the most recently active viewer. Headless control connections are not viewers.
 
 ## Keybindings
 

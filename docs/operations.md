@@ -133,7 +133,8 @@ With no file, all defaults apply. Optional `init.lua` and `plugins/*.lua` live n
 `config.toml`; see **Lua configuration and plugins** below. Remote ownership: the client's local
 config owns - `chrome.enabled`, `chrome.padding`, `font.*`, `colors.*` (including `colors.unfocused_dim`),
 `background.opacity`, `tabs.position` and `keys.*`; `tabs.position` is sent in the protocol
-handshake. The daemon host's config owns `shell`, `status.*`, `tabs.format`, `tabs.current_format`,
+handshake and applied session-wide (last reporter wins), so every viewer of a session shows the
+tabs row in the same place. The daemon host's config owns `shell`, `status.*`, `tabs.format`, `tabs.current_format`,
 `panes.*`, `upload.remote_dir`, `upload.max_mb` and the Lua plugin host (`lua.*`, `plugins/*.lua`); for remote uploads the
 daemon's `upload.max_mb` is authoritative. Config-level Lua overrides run in both clients and
 daemon, so a local `init.lua` can adjust local appearance/keybindings over SSH.
@@ -143,9 +144,11 @@ run it from the command prompt (`leader :`) or as `sodium command <session> relo
 daemon re-reads its config file, rebuilds status templates and the Lua plugin host, and applies
 `shell` (new panes), `upload.*` (next uploads and attachments), `colors.unfocused_dim`, `panes.*`,
 `status.*`, `tabs.format` and `tabs.current_format` to live sessions, then tells every attached
-client to reload its local config. Clients
+viewer to reload its local config. Clients
 re-read their own config and apply `keys.*`, `tabs.position`, `chrome.enabled`, `chrome.padding`, `font.*`,
-`colors.*` and `background.opacity` live; the TUI applies `keys.*` and `tabs.position`. Invalid
+`colors.*` and `background.opacity` live; a viewer that reports a changed `tabs.position` updates
+the session so every viewer redraws with the tabs row in that position, and the TUI applies
+`keys.*` and `tabs.position`. Invalid
 config or Lua in the daemon fails the command with the error and leaves every running setting
 unchanged; an invalid client config shows the error and keeps the previous client config.
 
@@ -388,8 +391,8 @@ a daemon.
 
 `sodium session ...`, `sodium tab ...` and `sodium pane ...` are short-lived control
 connections: no window, no TUI, no raw mode, no TTY requirement, plain stdout/stderr. Any number
-of control connections may run, including while a client is attached, and they never consume the
-attached-client slot. They auto-start the local daemon like attach; add `--ssh <target>` for a
+of control connections may run, including while viewers are attached, and they never count as
+attached viewers. They auto-start the local daemon like attach; add `--ssh <target>` for a
 remote daemon.
 
 - Exit codes: `0` success; `1` target/daemon/protocol/runtime failure; `2` usage, config or
@@ -441,10 +444,18 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
 ## Sessions, tabs, panes and BSP layout
 
 - **Sessions** are named in-memory daemon state. Attaching to an absent name creates it with one
-  tab and one pane. One attached client per session; a second attach is rejected with
-  `session '<name>' is already attached` and leaves the session unchanged. Detaching or losing
-  the connection leaves processes, tabs, scrollback and terminal contents running until the
-  daemon or session ends.
+  tab and one pane; attaching to a name that already has viewers joins the same session without
+  disturbing them. A session may have multiple viewers: each viewer has its own scrollback view
+  of the focused pane, pinned to the content it was reading as new output arrives, and reset to
+  the live bottom on tab/focus changes and grid resizes; scrolling moves only that viewer's view
+  and never changes activity. The session grid and pane terminals are sized to the window size of
+  the most recently active viewer (attach, keys, paste, mouse input or a command); a resize
+  updates only that viewer's reported size, and when the active viewer leaves, the most recently
+  active remaining viewer becomes the size owner. Detaching or losing one connection leaves
+  processes, tabs, scrollback and terminal contents running for the other viewers until the
+  daemon or session ends. Wire protocol version 10 rejects any other client version with
+  `unsupported protocol version <n>` and leaves the session and attached viewers unchanged; the
+  former session-busy attach error is removed, so attach never rejects a live session.
 - **Tabs** are ordered starting at 1 and shown on one cell-rendered status/tab row (always
   present, even with one tab) at `tabs.position`. Untitled tabs take an automatic title from the
   focused pane's terminal title (OSC 0/2) when set, else the shell name (`pwsh`, `zsh`, `bash`, …),
@@ -555,19 +566,21 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
 |Composed grid|handshake and resize dimensions over 500,000 cells are rejected|
 |Name / upload name parts|session names 1–64 chars; upload stem ≤ 100 bytes, extension ≤ 32 bytes on UTF-8 boundaries|
 
-Frame delivery is coalesced per attached client: one pending frame built from the latest state,
+Frame delivery is coalesced per attached viewer: one pending frame built from the latest state,
 dirty rows merged into `Cells`, replaced by a full snapshot when changes no longer fit compactly
-or the client stays behind; the outbound queue is bounded and never blocks PTY reads. Only the
-single attached client receives view frames; control connections receive results only.
+or the viewer stays behind; the outbound queue is bounded and never blocks PTY reads. Every
+attached viewer receives view frames; control connections receive results only.
 
 ## Kitty graphics and rendering
 
 - The daemon is the single source of truth: pinned libghostty-vt tracks terminal state and Kitty
   placements; its PNG decode callback (`GHOSTTY_SYS_OPT_DECODE_PNG`, implemented with `png`)
   converts PNG payloads to RGBA8. The daemon stores decoded RGBA images/placements (capped above)
-  and sends `GraphicsImage`/`GraphicsPlace`/`GraphicsRemove` on the wire.
+  and sends `GraphicsImage`/`GraphicsPlace`/`GraphicsRemove` to every graphics-capable viewer,
+  including complete stored state for a viewer that attaches after an image was created; a viewer
+  without graphics support receives cells only and cannot deprive other viewers of graphics.
 - The terminal answers XTWINOPS / mode 2048 size queries (`CSI 14/16/18/19 t`) from the current
-  grid and cell pixel size reported by the attached client, so apps such as Yazi size their image
+  grid and cell pixel size reported by the active viewer, so apps such as Yazi size their image
   previews consistently with the host cell geometry.
 - **TUI:** on startup it sends one Kitty graphics query and waits up to 100 ms for a valid
   response. Without a response it emits no Kitty graphics sequences and keeps text rendering

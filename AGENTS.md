@@ -145,7 +145,7 @@ must justify its screen space and complexity against a concrete terminal-user ne
   drivable from `sodium session ...`, `sodium tab ...`, `sodium pane ...` and
   `sodium command ...` without a GUI, TUI or TTY. Output is plain line-oriented text; headless
   control adds no dashboards, spinners or chrome. A control connection is not an attached viewer
-  and does not consume the one-attached-client slot. The tmux-like prompt (`leader :`, or a
+  and does not count against the viewers attached to a session. The tmux-like prompt (`leader :`, or a
   configured binding) runs the same command dispatcher (`rename-session`, `rename-tab`, layout,
   tab/pane and Lua plugin commands).
 - **BSP-style panes.** One new-pane action splits the focused pane: the new pane opens to its right

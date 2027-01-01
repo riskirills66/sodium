@@ -59,12 +59,12 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Control connections versus attached viewers
 
 - **Decision** — control connections have a separate role from attached viewers: any number may
-  run concurrently, including while a client is attached, and none consumes the attached-client
-  slot. They receive `ControlResult`, not the `Full`/`Cells` view stream.
-- **Why** — scripts must inspect and drive a live session without kicking the user off, and a
-  session must still reject a second *viewer* (R12, R49).
-- **Trap** — counting control connections as attached (causing spurious busy rejections) or
-  rejecting control commands while a client is attached.
+  run concurrently, including while one or more viewers are attached, and none counts as an
+  attached viewer. They receive `ControlResult`, not the `Full`/`Cells` view stream.
+- **Why** — scripts must inspect and drive a live session without kicking other viewers off, and
+  viewers may attach alongside each other without displacing anyone.
+- **Trap** — counting control connections as attached viewers, rejecting control commands while
+  viewers are attached, or letting a control connection hold an attach slot.
 
 ### Pane identity
 
@@ -201,7 +201,8 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Why** — scripts need one pane's terminal text, not chrome or padding, and capture memory must
   be bounded.
 - **Trap** — capturing from the composed grid (leaking dividers/tab bar/other panes), returning
-  right-padded lines, moving the attached client's scroll offset, or allowing unbounded counts.
+  right-padded lines, moving the shared terminal's or any viewer's scroll offset, or allowing
+  unbounded counts.
 
 ### Control output, errors and exit codes
 
@@ -337,13 +338,21 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Clients per session
 
-- **Decision** — one attached client per session. A second attach is rejected with
-  `session '<name>' is already attached` and leaves the session unchanged.
-- **Why** — avoids competing viewport sizes, keymaps and scrollback offsets; the error is clear
-  and immediate.
-- **Trap** — allowing a second viewer to replace or share the slot, or mutating the session
-  (creating/attaching) before the busy check. Control connections are not viewers and must not be
-  pushed through this check.
+- **Decision** — multiple viewers attach to one session. The session grid and pane PTYs are sized
+  to the window size of the most recently active viewer (attach, keys, paste, mouse input or a
+  command); a resize updates only that viewer's size and scrolling never changes activity. When
+  the active viewer leaves, the most recently active remaining viewer becomes the size owner.
+  Each viewer has its own scrollback view of the focused pane, pinned to the content it was
+  reading as new output arrives, and reset to the live bottom on view changes and grid resizes.
+  Attaching never kicks or takes over another viewer. Control connections are not viewers.
+  The wire protocol version is 10.
+- **Why** — several windows can watch and drive one session at once without one viewer silently
+  replacing another; latest-activity sizing keeps the grid on the viewer being used, and
+  per-viewer scrolling lets one viewer read history without moving another's view.
+- **Trap** — allowing only one viewer or rejecting attach because a session already has a
+  viewer, counting control connections as viewers, resizing on a non-active viewer's resize or
+  letting scroll change the active viewer, sharing one scroll offset or letting new output move a
+  scrolled viewer's rows, or resurrecting processes from a previous daemon run.
 
 ### Tabs and the status/tab row
 
@@ -376,12 +385,15 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Tab-bar edge
 
-- **Decision** — `tabs.position` is client-owned; the client sends it in `Hello`, and the daemon
-  composes the grid with the client's chosen top/bottom edge.
-- **Why** — the client owns rendering, and a remote attach should use the local user's preference
-  rather than the remote daemon's config.
-- **Trap** — reading tab edge from daemon config on a remote attach, or forgetting to recompute
-  the composed grid and pane rectangles when the edge/position changes.
+- **Decision** — `tabs.position` is viewer-reported but session-global: a viewer sends its
+  configured top/bottom edge in `Hello` and on config reload, and the daemon applies the last
+  reported position to the session so every viewer shows the tabs row there.
+- **Why** — the status row is inside the composed grid, so per-viewer positions would give
+  viewers different pane geometry and PTY sizes; last reporter wins lets a remote attach use the
+  local user's preference without viewers diverging.
+- **Trap** — reading tab edge only from daemon config on a remote attach, giving viewers
+  different tab edges, or forgetting to recompute the composed grid and pane rectangles when the
+  edge/position changes.
 
 ### Keymap ownership and style
 
@@ -507,7 +519,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   rectangle and zoomed-pane placements to the full content area.
   Kitty unicode-placeholder virtual placements are expanded by libghostty into per-row
   placements; the wire carries pixel size, source crop and layer so both clients draw the same
-  rows without collapsing placements that share an image/placement id.
+  rows without collapsing placements that share an image/placement id. Every graphics-capable
+  viewer receives all stored images, placements and sequenced removals, including one that
+  attaches after an image was created; a viewer without graphics support receives cells only and
+  cannot block removal pruning or deprive other viewers.
 - **Why** — libghostty in the daemon is the one tracking source, so both clients stay aligned
   with the composed grid and scrollback, including clipping per pane.
 - **Trap** — forwarding raw PTY escape bytes to clients or letting each client parse graphics
@@ -640,13 +655,13 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Backpressure and frame coalescing
 
-- **Decision** — each attached client has one pending frame built from the latest composed state.
+- **Decision** — each attached viewer has one pending frame built from the latest composed state.
   Dirty rows merge into that pending `Cells`; if the change cannot be represented compactly or
-  the client stays behind, it is replaced by a `Full` snapshot. The outbound queue is bounded and
+  the viewer stays behind, it is replaced by a `Full` snapshot. The outbound queue is bounded and
   PTY reads never wait on client socket writes.
 - **Why** — a slow or stalled consumer must not freeze panes or grow memory without bound.
-- **Trap** — unbounded per-client frame queues, awaiting socket writes inside the PTY read path,
-  or silently dropping updates without a `Full` fallback (the client would show a stale grid).
+- **Trap** — unbounded per-viewer frame queues, awaiting socket writes inside the PTY read path,
+  or silently dropping updates without a `Full` fallback (a viewer would show a stale grid).
 
 
 ### Unfocused pane dimming
