@@ -548,6 +548,16 @@ impl Session {
         (self.grid_cols, self.grid_rows)
     }
 
+    /// Client geometry applied to the composed grid and its panes.
+    pub fn client_geometry(&self) -> (u16, u16, CellMetrics, ViewportMetrics) {
+        (
+            self.grid_cols,
+            self.grid_rows,
+            self.cell_metrics,
+            self.viewport,
+        )
+    }
+
     pub fn content_rect(&self) -> Rect {
         content_rect(self.grid_cols, self.grid_rows, self.tabs_position)
     }

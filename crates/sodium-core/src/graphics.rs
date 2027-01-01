@@ -1,6 +1,6 @@
 //! Kitty graphics store, placement mapping, clipping and eviction (R18, R19, R81).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use sodium_proto as proto;
 
@@ -372,17 +372,23 @@ impl GraphicsStore {
         removes
     }
 
-    /// Chunked `GraphicsImage` messages for images not yet sent to this viewer.
-    pub fn pending_image_frames(&mut self, sent: &mut HashSet<u32>) -> Vec<proto::GraphicsImage> {
+    /// Chunked `GraphicsImage` messages for images this viewer has not seen at their
+    /// current generation, recording each sent generation.
+    pub fn pending_image_frames(
+        &mut self,
+        sent: &mut HashMap<u32, u64>,
+    ) -> Vec<proto::GraphicsImage> {
         let ids: Vec<u32> = self.images.keys().copied().collect();
         let mut frames = Vec::new();
         for id in ids {
-            if !sent.insert(id) {
+            let Some(image) = self.images.get(&id) else {
+                continue;
+            };
+            if sent.get(&id) == Some(&image.generation) {
                 continue;
             }
-            if let Some(image) = self.images.get(&id) {
-                frames.extend(image_chunks(image));
-            }
+            sent.insert(id, image.generation);
+            frames.extend(image_chunks(image));
         }
         frames
     }
@@ -648,7 +654,7 @@ mod tests {
         let mut store = GraphicsStore::new();
         let image = stored(5, 1, 150_000);
         assert!(store.insert_image(image.clone()).is_empty());
-        let mut sent = HashSet::new();
+        let mut sent = HashMap::new();
         let frames = store.pending_image_frames(&mut sent);
         assert_eq!(frames.len(), 3);
         assert!(
@@ -667,21 +673,19 @@ mod tests {
         assert!(store.insert_image(image).is_empty());
         assert!(store.pending_image_frames(&mut sent).is_empty());
 
-        // A new generation is delivered to viewers that have not received the image id yet.
+        // A new generation is resent once to viewers that already received the id.
         let mut changed = stored(5, 1, 150_000);
         changed.generation = 2;
         changed.rgba[0] = 9;
         assert!(store.insert_image(changed).is_empty());
-        let mut fresh = HashSet::new();
-        let resent = store.pending_image_frames(&mut fresh);
+        let resent = store.pending_image_frames(&mut sent);
         assert_eq!(resent.len(), 3);
-        assert!(store.pending_image_frames(&mut fresh).is_empty());
         assert!(store.pending_image_frames(&mut sent).is_empty());
 
-        // A new viewer's empty sent set receives the image data once again.
-        let mut viewer2 = HashSet::new();
-        assert_eq!(store.pending_image_frames(&mut viewer2).len(), 3);
-        assert!(store.pending_image_frames(&mut viewer2).is_empty());
+        // A new viewer's empty sent map receives the image data once again.
+        let mut fresh = HashMap::new();
+        assert_eq!(store.pending_image_frames(&mut fresh).len(), 3);
+        assert!(store.pending_image_frames(&mut fresh).is_empty());
 
         // A newly stored empty image sends one done chunk; already-sent images stay deduped.
         let empty = stored(6, 1, 0);
@@ -691,7 +695,7 @@ mod tests {
         assert!(frames[0].done);
         assert!(frames[0].bytes.is_empty());
         assert_eq!(store.pending_image_frames(&mut sent).len(), 0);
-        let mut fresh_all = HashSet::new();
+        let mut fresh_all = HashMap::new();
         assert!(!store.pending_image_frames(&mut fresh_all).is_empty());
     }
 

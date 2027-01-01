@@ -551,7 +551,7 @@ struct ClientState {
     viewer_id: u64,
     size: ViewerSize,
     kitty_graphics: bool,
-    image_sent: HashSet<u32>,
+    image_sent: HashMap<u32, u64>,
     removes_seq: u64,
     scroll_top: Option<usize>,
     view_epoch: u64,
@@ -753,7 +753,7 @@ type ComposedForClient = (
 fn compose_for_client(
     session: &mut Session,
     kitty_graphics: bool,
-    image_sent: &mut HashSet<u32>,
+    image_sent: &mut HashMap<u32, u64>,
     scroll_top: Option<usize>,
     removes_seq: u64,
 ) -> Result<ComposedForClient, SessionError> {
@@ -1004,7 +1004,7 @@ async fn handle_attach(
         cell_metrics: hello.cell_metrics,
         viewport: hello.viewport,
     };
-    let mut image_sent = HashSet::new();
+    let mut image_sent = HashMap::new();
     let initial = {
         let mut manager = shared.sessions.manager().lock().await;
         let attached = manager.attach(&hello.session, hello.cols, hello.rows);
@@ -1232,7 +1232,7 @@ fn counts_as_activity(message: &Message) -> bool {
 }
 
 fn apply_viewer_size(session: &mut Session, size: ViewerSize) -> Result<(), SessionError> {
-    if session.grid_size() == (size.cols, size.rows) {
+    if session.client_geometry() == (size.cols, size.rows, size.cell_metrics, size.viewport) {
         return Ok(());
     }
     session.resize_client_metrics(size.cols, size.rows, size.cell_metrics, size.viewport)
@@ -1472,7 +1472,7 @@ async fn process_attached(
                     "session ended".to_string(),
                 );
             };
-            let (scrollback_rows, scrollbar_offset) =
+            let (scrollback_rows, _) =
                 match session.active_pane_mut().terminal_mut().scroll_metrics() {
                     Ok(metrics) => metrics,
                     Err(error) => {
@@ -1481,9 +1481,11 @@ async fn process_attached(
                         return AttachedAction::Error(code, message);
                     }
                 };
+            // A viewer without a stored offset is at the live bottom, whose absolute
+            // first visible line is `scrollback_rows`.
             let current_top = state
                 .scroll_top
-                .unwrap_or(scrollbar_offset)
+                .unwrap_or(scrollback_rows)
                 .min(scrollback_rows);
             let next_top = (current_top as i64 - i64::from(delta_lines))
                 .clamp(0, scrollback_rows as i64) as usize;
@@ -3051,7 +3053,8 @@ mod tests {
             let session = manager.session_mut("scroll").expect("session");
             let terminal = session.pane_mut(pane).unwrap().terminal_mut();
             for index in 0..80 {
-                terminal.feed(format!("scroll-line-{index:02}\r\n").as_bytes());
+                terminal.feed(b"\r\n");
+                terminal.feed(format!("scroll-line-{index:02}").as_bytes());
             }
         }
         shared.notify_session("scroll");
@@ -3059,6 +3062,15 @@ mod tests {
         let bottom_b = b.recv_view().await;
         assert!(bottom_a.contains("scroll-line-79"), "{bottom_a}");
         assert_eq!(bottom_a, bottom_b);
+
+        // A one-line scroll moves exactly one line, not to the top of the scrollback.
+        a.send(Message::Scroll { delta_lines: 1 }).await;
+        let one_line_up = a.recv_view().await;
+        assert!(one_line_up.contains("scroll-line-78"), "{one_line_up}");
+        assert!(!one_line_up.contains("scroll-line-79"), "{one_line_up}");
+        a.send(Message::Scroll { delta_lines: -1 }).await;
+        let back_bottom = a.recv_view().await;
+        assert!(back_bottom.contains("scroll-line-79"), "{back_bottom}");
 
         // One viewer scrolls; the other viewer's view is untouched (R13).
         a.send(Message::Scroll { delta_lines: 5 }).await;
@@ -3445,6 +3457,31 @@ mod tests {
         c.recv_until(|m| matches!(m, Message::GraphicsImage(image) if image.id == 7))
             .await;
 
+        // Replacing the image generation in place resends it to every graphics viewer (R18).
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("gfx").expect("session");
+            assert!(
+                session
+                    .graphics_mut()
+                    .insert_image(StoredImage {
+                        id: 7,
+                        generation: 2,
+                        width_px: 2,
+                        height_px: 2,
+                        pane_id: pane2,
+                        rgba: vec![9, 9, 9, 9],
+                    })
+                    .is_empty()
+            );
+        }
+        shared.notify_session("gfx");
+        for viewer in [&mut a, &mut b, &mut c] {
+            viewer
+                .recv_until(|m| matches!(m, Message::GraphicsImage(image) if image.id == 7))
+                .await;
+        }
+
         // Non-graphics viewer advances its sequence without receiving graphics messages.
         let mut d = ViewerClient::connect(&endpoint, "gfx", 40, 10, false).await;
         let _ = d.drain();
@@ -3514,6 +3551,111 @@ mod tests {
             .await
             .expect("daemon exits")
             .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_viewer_activity_applies_metric_only_size_change() {
+        let endpoint = unique_endpoint("viewer-metrics");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut a = ViewerClient::connect(&endpoint, "metric", 40, 10, false).await;
+        let mut b = ViewerClient::connect(&endpoint, "metric", 40, 10, false).await;
+
+        let metrics_a = CellMetrics::from_px(8, 16);
+        let viewport_a = ViewportMetrics {
+            width_px: 320,
+            height_px: 160,
+        };
+        let metrics_b = CellMetrics::from_px(9, 18);
+        let viewport_b = ViewportMetrics {
+            width_px: 360,
+            height_px: 180,
+        };
+
+        // The active viewer B resizes with the same grid size but new metrics (R6).
+        b.send(Message::Resize(sodium_proto::Resize {
+            cols: 40,
+            rows: 10,
+            cell_metrics: metrics_b,
+            viewport: viewport_b,
+        }))
+        .await;
+        wait_client_geometry(&shared, "metric", (40, 10, metrics_b, viewport_b)).await;
+
+        // Inactive viewer A reports new metrics without changing the session (R5).
+        a.send(Message::Resize(sodium_proto::Resize {
+            cols: 40,
+            rows: 10,
+            cell_metrics: metrics_a,
+            viewport: viewport_a,
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("metric")
+                .unwrap()
+                .client_geometry(),
+            (40, 10, metrics_b, viewport_b)
+        );
+
+        // A becomes active; its stored metric-only geometry is applied and panes sync (R5, R6).
+        a.send(Message::Input { bytes: Vec::new() }).await;
+        wait_client_geometry(&shared, "metric", (40, 10, metrics_a, viewport_a)).await;
+        let pty = shared
+            .sessions
+            .manager()
+            .lock()
+            .await
+            .session("metric")
+            .unwrap()
+            .active_pane()
+            .pty()
+            .size()
+            .expect("pty size");
+        assert_eq!(pty, (40, 9));
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "metric".to_string(),
+            },
+        )
+        .await;
+        drop((a, b));
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    async fn wait_client_geometry(
+        shared: &Shared,
+        name: &str,
+        expected: (u16, u16, CellMetrics, ViewportMetrics),
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let geometry = {
+                let manager = shared.sessions.manager().lock().await;
+                manager
+                    .session(name)
+                    .map(|session| session.client_geometry())
+            };
+            if geometry == Some(expected) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for geometry {expected:?} on '{name}', got {geometry:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
