@@ -109,9 +109,19 @@ try {
   png.copy(icon, 22);
   const iconPath = join(buildRoot, "sodium.ico");
   writeFileSync(iconPath, icon);
+  const conptyDir = join(scriptDir, "conpty");
+  for (const name of ["conpty.dll", "OpenConsole.exe"]) {
+    const source = join(conptyDir, name);
+    if (!existsSync(source)) {
+      throw new Error(`missing bundled ConPTY file: ${source}`);
+    }
+  }
   for (const stage of [installerStage, portableStage]) {
     for (const name of binaries) {
       copyFileSync(join(releaseDir, name), join(stage, name));
+    }
+    for (const name of ["conpty.dll", "OpenConsole.exe"]) {
+      copyFileSync(join(conptyDir, name), join(stage, name));
     }
     copyFileSync(iconPath, join(stage, "sodium.ico"));
     copyFileSync(join(scriptDir, "README.txt"), join(stage, "README.txt"));

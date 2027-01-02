@@ -1,7 +1,9 @@
 sodium for Windows (portable)
 =============================
 
-Keep sodium.exe, sodium-gui.exe and sodiumd.exe in the same folder.
+Keep sodium.exe, sodium-gui.exe, sodiumd.exe, conpty.dll and OpenConsole.exe in the same
+folder. conpty.dll + OpenConsole.exe are the bundled Windows Terminal ConPTY pair; sodium
+stages them beside its session host so pane apps' Kitty graphics reach the window.
 
   sodium-gui.exe   Native window, no console
   sodium.exe       Terminal UI or headless CLI (run `sodium --help`)

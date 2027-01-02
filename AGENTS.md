@@ -84,7 +84,7 @@ the pages, never replaces one.
 ## Workspace Crate Map
 
 Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at the same
-version (currently `0.9.0`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
+version (currently `0.9.1`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
 and `sodiumd` live in `crates/sodium-cli`.
 
 |Crate|Owns|
@@ -124,11 +124,10 @@ The dependency list is exhaustive; adding a crate needs an explicit ask. Std com
   cell-rendered tab bar, TUI client with pane-clipped Kitty forwarding, headless
   `session`/`tab`/`pane` CLI control, SSH bridge, and a minimal Windows native client (Win32
   standard title bar, GDI grid rendering, native Kitty compositing, selection/copy, drop/paste
-  uploads). Linux CI builds and tests the workspace; its native client is not part of v0.1.
+  uploads). The workspace builds and tests on Linux; its native client is not part of v0.1.
 - **Later milestones:** Linux native client (plain GTK4 window, no libadwaita) and macOS native
-  client (AppKit `NSWindow` bridge via `swiftc`, no SwiftUI custom chrome), each with its own CI
-  job and the same kitty-like plain-window rule. TUI, daemon, CLI and protocol do not depend on
-  those backends.
+  client (AppKit `NSWindow` bridge via `swiftc`, no SwiftUI custom chrome), each with the same
+  kitty-like plain-window rule. TUI, daemon, CLI and protocol do not depend on those backends.
 
 ## Product Stance — Simple but Capable, Not Agentic
 
@@ -277,13 +276,16 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
   `#[allow(...)]` to escape them; fix the code.
 - **Windows packaging:** `bun run build` (`windows/build.ts`) runs `cargo build --release`, compiles
   `windows/sodium.iss` with Inno Setup 6 into `dist/sodium-<version>-windows-x86_64-setup.exe`, and
-  packages `dist/sodium-<version>-windows-x86_64-portable.zip`. End users need neither Bun nor Inno
-  Setup. Build prerequisites: Bun 1.4, Inno Setup 6 (`winget install -e --id JRSoftware.InnoSetup`)
-  and the Windows built-in `tar.exe`. No PowerShell installer scripts.
+  packages `dist/sodium-<version>-windows-x86_64-portable.zip`. Both ship the vendored Windows
+  Terminal ConPTY pair (`windows/conpty/conpty.dll` + `OpenConsole.exe`), staged beside the
+  session host so Kitty graphics relay through ConPTY (inbox ConPTY strips APC). End users need
+  neither Bun nor Inno Setup. Build prerequisites: Bun 1.4, Inno Setup 6
+  (`winget install -e --id JRSoftware.InnoSetup`) and the Windows built-in `tar.exe`. No
+  PowerShell installer scripts.
 - **Loop tooling:** `bun` + `package.json` drive `scripts/memory`, `scripts/live`, and
   `windows/build.ts`; do not add npm dependencies or mix JS into the crates.
 - **Versioning:** every crate's `Cargo.toml` carries the same `major.minor.patch` version (currently
-  `0.9.0`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
+  `0.9.1`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
   - **major** — never bumped by agents; only a human changes it.
   - **minor** — every time new features are introduced.
   - **patch** — fixes, bug fixes, refactors and compatibility additions.

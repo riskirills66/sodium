@@ -1,0 +1,1 @@
+conpty.dll and OpenConsole.exe from Windows Terminal OpenConsole, file version 1.22.2511.24002 (x64, copied from the SQL Server Management Studio 22 bundled Terminal ServiceHub os64 payload). MIT licensed; see THIRD_PARTY_NOTICES.txt.

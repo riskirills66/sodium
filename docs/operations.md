@@ -8,7 +8,7 @@ database, or touches production.
 
 - Root `Cargo.toml` is a virtual workspace with six crates under `crates/`:
   `sodium-ghostty-sys`, `sodium-proto`, `sodium-core`, `sodium-tui`, `sodium-gui`,
-  `sodium-cli`. All are version `0.9.0`.
+  `sodium-cli`. All are version `0.9.1`.
 - Binaries: `sodium` (`crates/sodium-cli/src/main.rs`), `sodium-gui`
   (`crates/sodium-cli/src/bin/sodium_gui.rs`) and `sodiumd`
   (`crates/sodium-cli/src/bin/sodiumd.rs`). Build output is `target/` (ignored):
@@ -25,8 +25,8 @@ database, or touches production.
 |Platform|v0.1 status|Prerequisites / notes|
 |---|---|---|
 |Windows|Supported: daemon, TUI, headless CLI, native Windows client|Rust 1.99 toolchain, Zig 0.17.0 (pinned, see below), Git with `git submodule update --init --recursive`. The native client uses built-in Win32/GDI APIs through the `windows` crate; no extra GUI toolkit. `ssh.exe` on `PATH` for `--ssh`.|
-|Linux|Supported: daemon, TUI, headless CLI; CI builds and tests on `ubuntu-latest`|Rust 1.99, Zig 0.17.0, git submodule, `ssh` on `PATH`. The native GTK4 client is a later milestone: `sodium` falls back to TUI there; GTK4 dev packages are only needed once that backend lands.|
-|macOS|Later milestone for the native client|No macOS CI job in v0.1. `sodium-gui` reports unavailable, so attach uses TUI. The AppKit `NSWindow` bridge (`swiftc` from `build.rs`) lands with the macOS native client.|
+|Linux|Supported: daemon, TUI, headless CLI; the workspace builds and tests on Linux|Rust 1.99, Zig 0.17.0, git submodule, `ssh` on `PATH`. The native GTK4 client is a later milestone: `sodium` falls back to TUI there; GTK4 dev packages are only needed once that backend lands.|
+|macOS|Later milestone for the native client|`sodium-gui` reports unavailable, so attach uses TUI. The AppKit `NSWindow` bridge (`swiftc` from `build.rs`) lands with the macOS native client.|
 
 - **libghostty-vt** is mandatory, built from the vendored Ghostty `v1.4.0` commit
   `83fb95624b0439ee660c2679b43b38c8b63769cd` with Zig `0.17.0`; the pin lives in
@@ -56,7 +56,7 @@ need none of them.
    - `dist\sodium-<version>-windows-x86_64-portable.zip`
 3. Smoke-test using **Smoke tests** below.
 
-Versioning is `0.9.0` across the workspace crates and lives in each crate's `Cargo.toml`.
+Versioning is `0.9.1` across the workspace crates and lives in each crate's `Cargo.toml`.
 Minor bumps for new features, patch for fixes, bug fixes, refactors and compatibility additions;
 major is human-only.
 
@@ -67,8 +67,10 @@ The release produces two artifacts under `dist\`:
 - `sodium-<version>-windows-x86_64-setup.exe` — standalone Inno Setup installer and uninstaller.
   It requires no Bun, Node or PowerShell on the target machine.
 - `sodium-<version>-windows-x86_64-portable.zip` — contains `sodium.exe`, `sodium-gui.exe`,
-  `sodiumd.exe`, `sodium.ico`, `README.txt`, `VERSION`, `LICENSE` and
-  `THIRD_PARTY_NOTICES.txt` in one folder.
+  `sodiumd.exe`, `conpty.dll`, `OpenConsole.exe`, `sodium.ico`, `README.txt`, `VERSION`, `LICENSE`
+  and `THIRD_PARTY_NOTICES.txt` in one folder. `conpty.dll` + `OpenConsole.exe` are the bundled
+  Windows Terminal ConPTY pair; the Windows inbox ConPTY strips Kitty graphics APC sequences, so
+  the daemon copies this pair beside the staged session host.
 - All Windows executables carry `VERSIONINFO` resources (product/file version, description,
   company, copyright, original filename, repository URL); the setup EXE carries the same
   version and copyright metadata and displays the MIT license page before installation.
@@ -118,7 +120,9 @@ closing a client window or its terminal does not stop the daemon or its sessions
 ConPTY children retain normal Ctrl+C handling. The public frontend copies itself to a
 content-addressed per-user runtime cache (`%TEMP%\sodium-hosts\<hash>\sodium-host.exe` on
 Windows, `$XDG_RUNTIME_DIR/sodium/hosts` or `/tmp/sodium-<uid>/hosts` on Unix) and starts that as
-the private session host (`--host`). Auto-started frontends exit after their last client disconnects, while
+the private session host (`--host`). On Windows it also copies the bundled `conpty.dll` and
+`OpenConsole.exe` from its own directory beside the staged host so `portable-pty` loads the
+APC-capable ConPTY (Kitty graphics from pane apps reach the terminal engine). Auto-started frontends exit after their last client disconnects, while
 the session host keeps sessions alive for the next client; a manually launched `sodiumd` stays
 in the foreground until the session host exits.
 

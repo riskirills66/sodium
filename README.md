@@ -1,13 +1,12 @@
 <div align="center">
   <img src="assets/banner.svg" alt="sodium — flat, fast, focused terminal multiplexer" width="100%">
 
-  [![CI](https://github.com/riskirills66/sodium/actions/workflows/ci.yml/badge.svg)](https://github.com/riskirills66/sodium/actions/workflows/ci.yml)
   [![Rust](https://img.shields.io/badge/rust-1.99%20%C2%B7%20edition%202024-ebbcba?logo=rust&logoColor=191724)](Cargo.toml)
   [![Zig](https://img.shields.io/badge/zig-0.17.0-f6c177?logo=zig&logoColor=191724)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
   [![libghostty](https://img.shields.io/badge/libghostty-v1.4.0-9ccfd8)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
-  [![Version](https://img.shields.io/badge/version-0.9.0-c4a7e7)](Cargo.toml)
+  [![Version](https://img.shields.io/badge/version-0.9.1-c4a7e7)](Cargo.toml)
   [![License](https://img.shields.io/badge/license-MIT-9ccfd8)](LICENSE)
-  [![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-31748f)](https://github.com/riskirills66/sodium/actions/workflows/ci.yml)
+  [![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-31748f)](https://github.com/riskirills66/sodium)
   [![Na](https://img.shields.io/badge/Na-11-ebbcba?labelColor=191724)](https://github.com/riskirills66/sodium)
 
   **A flat, fast terminal multiplexer.** Tabs, BSP panes, a native Windows window, Kitty graphics,
@@ -74,10 +73,10 @@ bun run build
 
 Outputs under `dist\`:
 
-- `sodium-0.9.0-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
+- `sodium-0.9.1-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
   entry and uninstaller in Settings > Apps. Run it directly; no administrator rights or Bun are
   needed.
-- `sodium-0.9.0-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
+- `sodium-0.9.1-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
   install or Bun required.
 
 To update, run the new setup EXE. It asks to close sodium client windows to replace their
@@ -329,7 +328,7 @@ flowchart LR
 | Platform | Status |
 |---|---|
 | **Windows** | Daemon, headless CLI, TUI and native Win32 client (GDI rendering, Kitty compositing, selection/copy, drop/paste uploads, title-bar icon, padding). |
-| **Linux** | Daemon, headless CLI and TUI; native GTK4 client is a later milestone. CI builds and tests the workspace. |
+| **Linux** | Daemon, headless CLI and TUI; native GTK4 client is a later milestone. The workspace builds and tests on Linux. |
 | **macOS** | Daemon, CLI and TUI build; AppKit native client is a later milestone. |
 
 ## Documentation

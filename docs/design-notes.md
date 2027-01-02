@@ -331,6 +331,18 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Trap** — hand-rolling fork/ptsname/ioctl/ConPTY FFI, or assuming child kill signals the whole
   process group; use the shared wrapper and `nix` group signals.
 
+### ConPTY build for Kitty graphics
+
+- **Decision** — Windows packages ship `windows/conpty/conpty.dll` + `OpenConsole.exe` (Windows
+  Terminal OpenConsole 1.22.2511.24002) beside the binaries; `sodium_core::host` copies that pair
+  from the daemon directory beside the staged `sodium-host.exe` in `%TEMP%\sodium-hosts\<hash>\`.
+- **Why** — the Windows inbox conhost ConPTY (10.0.26100) strips Kitty graphics APC sequences
+  (`ESC _ G ... ESC \`) from pane output, so the native GUI never sees images from yazi, omp or
+  other pane apps. A sideloaded newer ConPTY relays them, and `portable-pty` loads `conpty.dll`
+  from the host executable's directory, so the staged host needs the pair next to it.
+- **Trap** — staging only the host exe (images silently vanish), or assuming the inbox ConPTY
+  relays APC bytes.
+
 ### Session state
 
 - **Decision** — sessions, tabs, panes, terminals and scrollback live only in the session host's
@@ -627,7 +639,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   Windows (Win32 standard title bar, GDI rendering, Kitty compositing, selection/copy,
   drop/paste uploads). Linux GTK4 and macOS AppKit native clients are later milestones.
 - **Why** — upload and native Kitty require a native surface in v0.1, and building one backend
-  first keeps the platform and CI surface small while the core is proven.
+  first keeps the platform surface small while the core is proven.
 - **Trap** — claiming GTK4/macOS clients ship in v0.1, making daemon/TUI/CLI depend on a native
   GUI crate at runtime, or forgetting that non-Windows attach must fall back to TUI.
 

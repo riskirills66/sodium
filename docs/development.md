@@ -25,7 +25,7 @@ which one to load. Facts that can go stale carry the date they were recorded.
 
 ## Workspace
 
-Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.9.0`.
+Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.9.1`.
 Binaries `sodium`, `sodium-gui` and `sodiumd` are built from `crates/sodium-cli`
 (`src/main.rs`, `src/bin/sodium_gui.rs` and `src/bin/sodiumd.rs`). `sodium-gui` is the
 Windows GUI-subsystem entry point for desktop launches; `sodium` stays console-subsystem for
@@ -72,7 +72,8 @@ imports a GUI toolkit, and only `sodium-ghostty-sys` calls libghostty.
 - **Bun scripts:** `bun` 1.4 with `package.json` scripts drives memory and live claims plus
   `bun run build`, which builds the release binaries and Windows artifacts under `dist/`:
   `sodium-<version>-windows-x86_64-setup.exe` (Inno Setup 6, `windows/sodium.iss`) and
-  `sodium-<version>-windows-x86_64-portable.zip`. Build prerequisites are Bun 1.4, Windows SDK
+  `sodium-<version>-windows-x86_64-portable.zip`; both also ship the vendored ConPTY pair in
+  `windows/conpty/`. Build prerequisites are Bun 1.4, Windows SDK
   `rc.exe` (found from the Windows SDK or `RC`), Inno Setup 6 (`winget install -e --id JRSoftware.InnoSetup`)
   and the Windows built-in `tar.exe`; users do not need them. Do not add npm dependencies. Run
   `bash scripts/check_gate.sh` from Git Bash; bun needs `C:/...` paths or `cd` into the repo first.
@@ -125,23 +126,6 @@ known limits with `shortcut: <limit>, <when to upgrade>`.
   new tests only on request or for edge cases. Each test runs in seconds and the gate stays fast.
 - Run `bash scripts/check_gate.sh` after the last edit; never yield a code change unverified.
 
-## CI
-
-`.github/workflows/ci.yml` runs on push and pull request with a `windows-latest` and
-`ubuntu-latest` matrix:
-
-1. Checks out the repo with `submodules: recursive` so the pinned Ghostty source is present.
-2. Installs Rust `1.99` with `rustfmt` and `clippy`.
-3. Normalizes CRLF in `scripts/*.sh` and `crates/sodium-ghostty-sys/LIBGHOSTTY_PIN`, reads
-   `zig_version` from the pin and installs it with `mlugg/setup-zig@v1`.
-4. Installs bun (`oven-sh/setup-bun@v2`).
-5. Builds the pinned library with `cargo build -p sodium-ghostty-sys`.
-6. Runs `bash scripts/check_gate.sh`.
-
-The Windows job exercises the native GUI code; the Linux job builds the workspace without a native
-GUI backend (attach falls back to TUI). When the Linux GTK4 and macOS AppKit clients land, their
-jobs add the GTK4 dev packages and a macOS matrix entry respectively; macOS has no v0.1 CI job.
-
 ## Workflow
 
 1. **Small change:** edit, run the gate, commit, update skill/docs/memory if the change made one stale.
@@ -161,7 +145,7 @@ installed binaries while the host runs; that is a binary cache, not session stat
 format lands, record version/upgrade rules here before the first shipped data.
 
 Versioning — semver per crate in each crate's `Cargo.toml`, identical across all six crates
-(currently `0.9.0`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
+(currently `0.9.1`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
 new features, patch for fixes, bug fixes, refactors and compatibility additions. Major is never
 bumped by agents — only a human changes it. A feature change bumps minor only; docs, tests and
 loop-tooling-only changes do not bump.

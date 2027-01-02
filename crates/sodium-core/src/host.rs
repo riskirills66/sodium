@@ -44,36 +44,70 @@ pub fn prepare_host_program(current_exe: &Path) -> io::Result<PathBuf> {
     let root = host_cache_root();
     let dir = root.join(format!("{hash:016x}"));
     let dest = dir.join(exe_name);
-    if dest.is_file() {
-        return Ok(dest);
-    }
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-        if let Some(parent) = root.parent() {
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    if !dest.is_file() {
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+            if let Some(parent) = root.parent() {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let temp = dir.join(format!(".{exe_name}.{}.tmp", std::process::id()));
+        std::fs::copy(current_exe, &temp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755));
+        }
+        match std::fs::rename(&temp, &dest) {
+            Ok(()) => {}
+            Err(_) if dest.is_file() => {
+                let _ = std::fs::remove_file(&temp);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
         }
     }
-    let temp = dir.join(format!(".{exe_name}.{}.tmp", std::process::id()));
-    std::fs::copy(current_exe, &temp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755));
-    }
-    match std::fs::rename(&temp, &dest) {
-        Ok(()) => Ok(dest),
-        Err(_) if dest.is_file() => {
+    stage_conpty(current_exe, &dir)?;
+    Ok(dest)
+}
+
+#[cfg(windows)]
+fn stage_conpty(current_exe: &Path, dir: &Path) -> io::Result<()> {
+    // portable-pty loads conpty.dll from the host executable's directory; copy the bundled
+    // APC-capable ConPTY pair beside the staged host so Kitty graphics reach the terminal engine.
+    let Some(source_dir) = current_exe.parent() else {
+        return Ok(());
+    };
+    for name in ["conpty.dll", "OpenConsole.exe"] {
+        let source = source_dir.join(name);
+        let target = dir.join(name);
+        let Ok(bytes) = std::fs::read(&source) else {
+            continue;
+        };
+        // Identical staged files are left alone so a live host's loaded pair stays untouched.
+        if std::fs::read(&target).is_ok_and(|staged| staged == bytes) {
+            continue;
+        }
+        let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        std::fs::write(&temp, &bytes)?;
+        if let Err(error) = std::fs::rename(&temp, &target) {
             let _ = std::fs::remove_file(&temp);
-            Ok(dest)
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(error)
+            if !target.is_file() {
+                return Err(error);
+            }
         }
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn stage_conpty(_current_exe: &Path, _dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn host_cache_root() -> PathBuf {
@@ -246,4 +280,64 @@ pub async fn run_proxy(
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("sodium-host-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn stages_conpty_pair_beside_the_host() {
+        let root = unique_temp_dir("conpty");
+        let install = root.join("install");
+        let host = root.join("host");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        let exe = install.join("sodiumd.exe");
+        std::fs::write(&exe, b"daemon").unwrap();
+        std::fs::write(install.join("conpty.dll"), b"conpty-v1").unwrap();
+        std::fs::write(install.join("OpenConsole.exe"), b"console-v1").unwrap();
+
+        stage_conpty(&exe, &host).unwrap();
+        assert_eq!(
+            std::fs::read(host.join("conpty.dll")).unwrap(),
+            b"conpty-v1"
+        );
+        assert_eq!(
+            std::fs::read(host.join("OpenConsole.exe")).unwrap(),
+            b"console-v1"
+        );
+
+        // Identical files are left alone so a live host's loaded pair is untouched.
+        stage_conpty(&exe, &host).unwrap();
+        assert_eq!(
+            std::fs::read(host.join("conpty.dll")).unwrap(),
+            b"conpty-v1"
+        );
+
+        std::fs::write(install.join("conpty.dll"), b"conpty-v2").unwrap();
+        stage_conpty(&exe, &host).unwrap();
+        assert_eq!(
+            std::fs::read(host.join("conpty.dll")).unwrap(),
+            b"conpty-v2"
+        );
+
+        // Without the pair beside the daemon, a fresh stage gets nothing (inbox ConPTY).
+        let fresh = root.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::remove_file(install.join("conpty.dll")).unwrap();
+        std::fs::remove_file(install.join("OpenConsole.exe")).unwrap();
+        stage_conpty(&exe, &fresh).unwrap();
+        assert!(!fresh.join("conpty.dll").exists());
+        assert!(!fresh.join("OpenConsole.exe").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
