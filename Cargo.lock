@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "sodium-cli"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "sodium-core",
  "sodium-ghostty-sys",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "sodium-core"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "mlua",
  "nix 0.32.0",
@@ -633,14 +633,14 @@ dependencies = [
 
 [[package]]
 name = "sodium-ghostty-sys"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "png",
 ]
 
 [[package]]
 name = "sodium-gui"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "png",
  "sodium-core",
@@ -652,11 +652,11 @@ dependencies = [
 
 [[package]]
 name = "sodium-proto"
-version = "0.9.1"
+version = "0.9.2"
 
 [[package]]
 name = "sodium-tui"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "sodium-core",
  "sodium-proto",

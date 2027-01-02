@@ -4,7 +4,7 @@
   [![Rust](https://img.shields.io/badge/rust-1.99%20%C2%B7%20edition%202024-ebbcba?logo=rust&logoColor=191724)](Cargo.toml)
   [![Zig](https://img.shields.io/badge/zig-0.17.0-f6c177?logo=zig&logoColor=191724)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
   [![libghostty](https://img.shields.io/badge/libghostty-v1.4.0-9ccfd8)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
-  [![Version](https://img.shields.io/badge/version-0.9.1-c4a7e7)](Cargo.toml)
+  [![Version](https://img.shields.io/badge/version-0.9.2-c4a7e7)](Cargo.toml)
   [![License](https://img.shields.io/badge/license-MIT-9ccfd8)](LICENSE)
   [![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-31748f)](https://github.com/riskirills66/sodium)
   [![Na](https://img.shields.io/badge/Na-11-ebbcba?labelColor=191724)](https://github.com/riskirills66/sodium)
@@ -73,10 +73,10 @@ bun run build
 
 Outputs under `dist\`:
 
-- `sodium-0.9.1-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
+- `sodium-0.9.2-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
   entry and uninstaller in Settings > Apps. Run it directly; no administrator rights or Bun are
   needed.
-- `sodium-0.9.1-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
+- `sodium-0.9.2-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
   install or Bun required.
 
 To update, run the new setup EXE. It asks to close sodium client windows to replace their
@@ -157,7 +157,8 @@ leader second key may be a single printable punctuation character (e.g. `leader 
 [Keybindings](docs/operations.md#keybindings) for the full grammar and action list.
 
 Native window extras: `ctrl+shift+c` / `ctrl+insert` copy, `ctrl+v` / `ctrl+shift+v` /
-`shift+insert` paste (text, file lists and clipboard images), `ctrl++` / `ctrl+-` zoom, drag to
+`shift+insert` paste (text, file lists and clipboard images), `ctrl++` / `ctrl+-` zoom (`ctrl+0`
+resets to the configured font size), drag to
 select, drop files or paste a file list/clipboard image: local sessions insert quoted paths (a
 pasted image as a temporary PNG), remote SSH sessions upload. `keys.bind.copy-mode` overrides the
 copy-mode entry binding.

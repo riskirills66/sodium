@@ -8,7 +8,7 @@ database, or touches production.
 
 - Root `Cargo.toml` is a virtual workspace with six crates under `crates/`:
   `sodium-ghostty-sys`, `sodium-proto`, `sodium-core`, `sodium-tui`, `sodium-gui`,
-  `sodium-cli`. All are version `0.9.1`.
+  `sodium-cli`. All are version `0.9.2`.
 - Binaries: `sodium` (`crates/sodium-cli/src/main.rs`), `sodium-gui`
   (`crates/sodium-cli/src/bin/sodium_gui.rs`) and `sodiumd`
   (`crates/sodium-cli/src/bin/sodiumd.rs`). Build output is `target/` (ignored):
@@ -56,7 +56,7 @@ need none of them.
    - `dist\sodium-<version>-windows-x86_64-portable.zip`
 3. Smoke-test using **Smoke tests** below.
 
-Versioning is `0.9.1` across the workspace crates and lives in each crate's `Cargo.toml`.
+Versioning is `0.9.2` across the workspace crates and lives in each crate's `Cargo.toml`.
 Minor bumps for new features, patch for fixes, bug fixes, refactors and compatibility additions;
 major is human-only.
 
@@ -710,8 +710,9 @@ attached viewer receives view frames; control connections receive results only.
   (fractional ABC advances included) so glyphs and descenders are not clipped and the daemon gets
   accurate rendered pane pixel dimensions before the first split. `Resize` also carries the padded
   client grid pixel size so split orientation accounts for the rendered viewport share beyond
-  whole cell multiples. `ctrl++` zooms in and `ctrl+-` zooms out temporarily (1 pt steps,
-  4..=72 pt, client-process lifetime only; `config.toml` is not rewritten). The
+  whole cell multiples. `ctrl++` zooms in, `ctrl+-` zooms out and `ctrl+0` resets to the configured
+  size temporarily (1 pt steps, 4..=72 pt, client-process lifetime only; `config.toml` is not
+  rewritten). The
   renderer uses configured
   font family/size and fallback glyphs, configured foreground/background/palette/cursor colours,
   window-level alpha for `background.opacity`, and blends DIM-attributed cells (unfocused panes)
@@ -728,7 +729,8 @@ attached viewer receives view frames; control connections receive results only.
 - **Keyboard:** native printable Unicode (including UTF-16 surrogate pairs and AltGr), control
   and Alt chords, arrows/navigation and F-keys are delivered to the focused pane. Alt chords use
   `WM_SYSKEYDOWN`; AltGr text is delivered once through `WM_CHAR`. `ctrl++`/`ctrl+-` zoom the
-  client temporarily. While the command prompt is open, printable keys edit its one-line buffer
+  client temporarily and `ctrl+0` resets to the configured font size. While the command prompt is
+  open, printable keys edit its one-line buffer
   instead of reaching the pane, and Enter/Escape/Backspace/Ctrl+C control the prompt.
 - **Mouse selection and copy:** dragging selects terminal cells within one pane (not the tab bar
   or dividers) and highlights them with `colors.selection`. Selection endpoints are absolute

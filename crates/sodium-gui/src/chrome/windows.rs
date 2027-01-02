@@ -195,6 +195,7 @@ const VK_INSERT: i32 = 0x2D;
 const VK_DELETE: i32 = 0x2E;
 const VK_F1: i32 = 0x70;
 const VK_F12: i32 = 0x7B;
+const VK_0: i32 = 0x30;
 const VK_C: i32 = 0x43;
 const VK_V: i32 = 0x56;
 const VK_OEM_1: i32 = 0xBA;
@@ -1513,13 +1514,12 @@ fn zoomed_font_size(current: f64, delta: f64) -> f64 {
     (current + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
 }
 
-fn zoom_font(hwnd: Hwnd, delta: f64) {
+fn apply_font_size(hwnd: Hwnd, next: f64) {
     let changed = WINDOW_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(state) = borrow.as_mut() else {
             return false;
         };
-        let next = zoomed_font_size(state.theme.font.size, delta);
         if (next - state.theme.font.size).abs() <= f64::EPSILON {
             return false;
         }
@@ -1539,6 +1539,24 @@ fn zoom_font(hwnd: Hwnd, delta: f64) {
         unsafe {
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         }
+    }
+}
+
+fn zoom_font(hwnd: Hwnd, delta: f64) {
+    let next = WINDOW_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|state| zoomed_font_size(state.theme.font.size, delta))
+    });
+    if let Some(next) = next {
+        apply_font_size(hwnd, next);
+    }
+}
+
+fn reset_zoom_font(hwnd: Hwnd) {
+    let next = WINDOW_STATE.with(|cell| cell.borrow().as_ref().map(|state| state.config.font.size));
+    if let Some(next) = next {
+        apply_font_size(hwnd, next);
     }
 }
 
@@ -2831,6 +2849,11 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     if ctrl && !alt && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
         clear_repeat_state();
         zoom_font(hwnd, -ZOOM_STEP);
+        return true;
+    }
+    if ctrl && !alt && vk == VK_0 {
+        clear_repeat_state();
+        reset_zoom_font(hwnd);
         return true;
     }
     // Any non-copy key dismisses a native selection before it reaches the terminal or keymap.
