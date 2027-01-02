@@ -1072,6 +1072,30 @@ impl Session {
         }))
     }
 
+    /// Run a forward copy-mode search and remember its query for repeats.
+    pub fn copy_mode_search(
+        &mut self,
+        copy: &mut CopyMode,
+        query: &str,
+    ) -> Result<bool, SessionError> {
+        let session = self.name.clone();
+        let pane = self
+            .panes
+            .get_mut(&copy.pane_id)
+            .ok_or(SessionError::PaneNotFound {
+                pane: copy.pane_id,
+                session,
+            })?;
+        let scrollback = pane
+            .terminal_mut()
+            .scroll_metrics()
+            .map(|(scrollback, _)| scrollback)
+            .map_err(|error| SessionError::Backend(error.to_string()))?;
+        Ok(copy.search(query, scrollback, |line| {
+            pane.terminal_mut().snapshot_line(line).unwrap_or_default()
+        }))
+    }
+
     pub fn copy_mode_text(&mut self, copy: &CopyMode) -> Result<String, SessionError> {
         let Some((first, last)) = copy.selection_line_range() else {
             return Ok(String::new());

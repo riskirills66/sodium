@@ -636,14 +636,17 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Copy mode and yank
 
 - **Decision** — each attached viewer has its own copy-mode state on `ClientState` for the
-  focused pane; the protocol adds `Command::CopyMode`, `Message::CopyModeAction`, and
-  server-to-client `Message::CopyMode { active }` / `Message::Yanked { text }`. The entry action
-  `copy-mode` defaults to `leader [` (`keys.bind.copy-mode` overrides it). Inside copy mode the
-  client maps a fixed tmux vi table: arrows/`h`/`j`/`k`/`l`, `PageUp`/`PageDown`/`Ctrl+B`/`Ctrl+F`,
-  `Ctrl+U`/`Ctrl+D`, `g`/`G`, `H`/`M`/`L`, `0`/`$`/`Home`/`End`, and `w`/`e`/`b` word
-  forward/end/back across alphanumeric/underscore and punctuation runs; `v`/`Space` begin
-  character selection, `V` line selection, `Ctrl+V` toggles rectangle selection, `Escape` clears
-  a selection or exits, `q`/`Ctrl+C` cancel, and `y`/`Enter` yank and exit. While any viewer has
+  focused pane; the protocol adds `Command::CopyMode`, `Message::CopyModeAction`,
+  `Message::CopyModeSearch { query }`, and server-to-client `Message::CopyMode { active }` /
+  `Message::Yanked { text }`. The entry action `copy-mode` defaults to `leader [`
+  (`keys.bind.copy-mode` overrides it). Inside copy mode the client maps a fixed tmux vi table:
+  arrows/`h`/`j`/`k`/`l`, `PageUp`/`PageDown`/`Ctrl+B`/`Ctrl+F`, `Ctrl+U`/`Ctrl+D`, `g`/`G`,
+  `H`/`M`/`L`, `0`/`$`/`Home`/`End`, and `w`/`e`/`b` word forward/end/back across
+  alphanumeric/underscore and punctuation runs; `/` opens the status-row search prompt, `Enter`
+  jumps to the next case-sensitive literal match after the cursor (wrapping at the ends), and
+  `n`/`N` repeat forward/backward; `v`/`Space` begin character selection, `V` line selection,
+  `Ctrl+V` toggles rectangle selection, `Escape` clears a selection or exits, `q`/`Ctrl+C` cancel,
+  and `y`/`Enter` yank and exit. While any viewer has
   copy mode active on a pane, the daemon skips pumping that pane's PTY output so the terminal
   grid and scrollback stay frozen for every viewer, resuming and draining buffered output when
   the last copy mode on that pane ends; the process is not signalled. The daemon composes
@@ -662,9 +665,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   viewers, scrolling the shared terminal without restoring its offset, hardcoding a server-side
   highlight colour, trimming rectangle padding, claiming mouse-driven copy mode (drag selection
   keeps its existing native path), or leaving a pane paused after copy mode exits or its viewer
-  disconnects. Search, `W`/`E`/`B` WORD motions, numeric prefixes and `copy-pipe` are not built:
-  `shortcut: copy-mode selection is character/line/rectangle over fixed vi movement keys,
-  upgrade when search/counted motion is requested`.
+  disconnects. `?` backward prompts, regex/case options, incremental or highlighted search,
+  cross-row wrapped-phrase matches, `W`/`E`/`B` WORD motions, numeric prefixes and `copy-pipe`
+  are not built: `shortcut: copy-mode selection is character/line/rectangle over fixed vi
+  movement keys, upgrade when counted motion, WORD variants or richer search is requested`.
 
 ### Keyboard scrollback
 

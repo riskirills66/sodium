@@ -93,6 +93,26 @@ impl InputDecoder {
         events
     }
 
+    /// True when the only pending input is a lone ESC, which may still be an Alt prefix.
+    fn pending_escape(&self) -> bool {
+        self.pending.as_slice() == [0x1b]
+    }
+
+    /// Resolve a lone pending ESC as Escape after the Alt-chord wait elapsed.
+    fn flush_escape(&mut self) -> Option<DecodedInput> {
+        if !self.pending_escape() {
+            return None;
+        }
+        self.pending.clear();
+        Some(DecodedInput::Key(DecodedKey {
+            chord: KeyChord {
+                mods: Mods::default(),
+                key: KeyCode::Escape,
+            },
+            raw: vec![0x1b],
+        }))
+    }
+
     fn parse_one(&self) -> ParseResult {
         let bytes = &self.pending;
         if bytes.is_empty() {
@@ -478,6 +498,9 @@ where
                         }
                         Message::CopyMode { active } => {
                             copy_mode = active;
+                            if !active {
+                                prompt.close_search();
+                            }
                             view.dirty = true;
                         }
                         Message::Yanked { text } => {
@@ -563,6 +586,29 @@ where
                     }
                     Err(error) => {
                         result = Err(TuiError::Io(error));
+                        break 'outer;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)), if decoder.pending_escape() => {
+                let events: Vec<DecodedInput> =
+                    decoder.flush_escape().into_iter().collect();
+                match process_events(
+                    events,
+                    &keymap,
+                    &mut mapper,
+                    &mut prompt,
+                    &mut copy_mode,
+                    &mut writer,
+                )
+                .await
+                {
+                    Ok(EventAction::Continue) => {
+                        view.dirty = true;
+                    }
+                    Ok(EventAction::Detach) => break 'outer,
+                    Err(error) => {
+                        result = Err(error);
                         break 'outer;
                     }
                 }
@@ -654,9 +700,17 @@ enum EventAction {
     Detach,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PromptKind {
+    #[default]
+    Command,
+    Search,
+}
+
 #[derive(Debug, Default)]
 struct PromptState {
     input: Option<String>,
+    kind: PromptKind,
     notice: Option<(String, Instant)>,
 }
 
@@ -667,11 +721,32 @@ impl PromptState {
 
     fn open(&mut self) {
         self.input = Some(String::new());
+        self.kind = PromptKind::Command;
+        self.notice = None;
+    }
+
+    fn open_search(&mut self) {
+        self.input = Some(String::new());
+        self.kind = PromptKind::Search;
         self.notice = None;
     }
 
     fn close(&mut self) {
         self.input = None;
+        self.kind = PromptKind::Command;
+    }
+
+    fn close_search(&mut self) {
+        if self.kind == PromptKind::Search {
+            self.close();
+        }
+    }
+
+    fn take(&mut self) -> Option<(PromptKind, String)> {
+        let kind = self.kind;
+        let input = self.input.take()?;
+        self.kind = PromptKind::Command;
+        Some((kind, input))
     }
 
     fn append_char(&mut self, ch: char) {
@@ -706,7 +781,11 @@ impl PromptState {
         }
         let row = tab_bar_row(screen, position)?;
         if let Some(input) = &self.input {
-            let text: Vec<char> = format!(":{input}")
+            let prefix = match self.kind {
+                PromptKind::Command => ':',
+                PromptKind::Search => '/',
+            };
+            let text: Vec<char> = format!("{prefix}{input}")
                 .chars()
                 .take(usize::from(screen.cols))
                 .collect();
@@ -754,14 +833,27 @@ async fn process_events<W: AsyncWrite + Unpin>(
                     if mods == Mods::default() {
                         match key {
                             KeyCode::Enter => {
-                                if let Some(input) = prompt.input.take() {
-                                    let line = input.trim().to_string();
-                                    if !line.is_empty() {
-                                        write_client_message(
-                                            writer,
-                                            &Message::CommandLine { line },
-                                        )
-                                        .await?;
+                                if let Some((kind, input)) = prompt.take() {
+                                    match kind {
+                                        PromptKind::Command => {
+                                            let line = input.trim().to_string();
+                                            if !line.is_empty() {
+                                                write_client_message(
+                                                    writer,
+                                                    &Message::CommandLine { line },
+                                                )
+                                                .await?;
+                                            }
+                                        }
+                                        PromptKind::Search => {
+                                            if !input.is_empty() {
+                                                write_client_message(
+                                                    writer,
+                                                    &Message::CopyModeSearch { query: input },
+                                                )
+                                                .await?;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -781,10 +873,12 @@ async fn process_events<W: AsyncWrite + Unpin>(
             continue;
         }
         if *copy_mode {
-            if let DecodedInput::Key(decoded) = event
-                && let Some(action) = copy_mode::chord_action(decoded.chord)
-            {
-                write_client_message(writer, &Message::CopyModeAction(action)).await?;
+            if let DecodedInput::Key(decoded) = event {
+                if copy_mode::opens_search(decoded.chord) {
+                    prompt.open_search();
+                } else if let Some(action) = copy_mode::chord_action(decoded.chord) {
+                    write_client_message(writer, &Message::CopyModeAction(action)).await?;
+                }
             }
             continue;
         }
@@ -1115,6 +1209,35 @@ mod tests {
     }
 
     #[test]
+    fn lone_escape_flushes_after_alt_wait() {
+        let mut decoder = InputDecoder::new();
+        assert!(decoder.feed(b"\x1b").is_empty());
+        assert!(decoder.pending_escape());
+        assert_eq!(
+            decoder.flush_escape(),
+            Some(DecodedInput::Key(DecodedKey {
+                chord: KeyChord {
+                    mods: Mods::default(),
+                    key: KeyCode::Escape,
+                },
+                raw: vec![0x1b],
+            }))
+        );
+        assert!(!decoder.pending_escape());
+        assert!(decoder.flush_escape().is_none());
+
+        assert!(decoder.feed(b"\x1b").is_empty());
+        assert_eq!(
+            key(chords(&mut decoder, b"x")),
+            KeyChord {
+                mods: Mods::ALT,
+                key: KeyCode::Char(b'x')
+            }
+        );
+        assert!(!decoder.pending_escape());
+    }
+
+    #[test]
     fn decodes_controls_alt_csi_fkeys_and_utf8() {
         let mut decoder = InputDecoder::new();
         assert_eq!(
@@ -1367,5 +1490,109 @@ mod tests {
         assert!(text.starts_with("\x1b]52;c;"));
         assert!(text.contains("aGk="));
         assert!(text.ends_with('\x07'));
+    }
+
+    #[tokio::test]
+    async fn copy_mode_search_prompt_opens_submits_and_cancels() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let mut mapper = KeyMapper::new();
+        let mut prompt = PromptState::default();
+        let mut copy_mode = false;
+        let mut writer = Vec::new();
+        let mut decoder = InputDecoder::new();
+
+        let open = decoder.feed(b"\x02[");
+        process_events(
+            open,
+            &keymap,
+            &mut mapper,
+            &mut prompt,
+            &mut copy_mode,
+            &mut writer,
+        )
+        .await
+        .expect("enter copy mode");
+        assert!(copy_mode);
+
+        writer.clear();
+        prompt.open_search();
+        let mut screen = Screen::new();
+        screen
+            .apply_full(&sodium_proto::Full {
+                cols: 40,
+                rows: 4,
+                cells: vec![
+                    sodium_proto::Cell::blank(
+                        sodium_proto::Color::Default,
+                        sodium_proto::Color::Default
+                    );
+                    160
+                ],
+            })
+            .expect("screen");
+        let (_, text, cursor) = prompt
+            .overlay(&screen, TabsPosition::Top)
+            .expect("search overlay");
+        assert_eq!(text.first(), Some(&'/'));
+        assert_eq!(cursor, Some(1));
+        prompt.close();
+
+        let typed = decoder.feed(b"/target\r");
+        process_events(
+            typed,
+            &keymap,
+            &mut mapper,
+            &mut prompt,
+            &mut copy_mode,
+            &mut writer,
+        )
+        .await
+        .expect("submit search");
+        assert!(copy_mode);
+        assert!(!prompt.active());
+        let mut bytes = writer.as_slice();
+        let mut queries = Vec::new();
+        while !bytes.is_empty() {
+            let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            let message = sodium_proto::decode_frame(&bytes[..4 + len]).expect("frame");
+            if let Message::CopyModeSearch { query } = message {
+                queries.push(query);
+            }
+            bytes = &bytes[4 + len..];
+        }
+        assert_eq!(queries, vec!["target".to_string()]);
+
+        let cancel = vec![DecodedInput::Key(DecodedKey {
+            chord: KeyChord {
+                mods: Mods::default(),
+                key: KeyCode::Escape,
+            },
+            raw: vec![0x1b],
+        })];
+        let close = decoder.feed(b"/unfinished");
+        process_events(
+            close,
+            &keymap,
+            &mut mapper,
+            &mut prompt,
+            &mut copy_mode,
+            &mut writer,
+        )
+        .await
+        .expect("open search");
+        assert!(prompt.active());
+        process_events(
+            cancel,
+            &keymap,
+            &mut mapper,
+            &mut prompt,
+            &mut copy_mode,
+            &mut writer,
+        )
+        .await
+        .expect("cancel search");
+        assert!(!prompt.active());
+        assert!(copy_mode);
     }
 }

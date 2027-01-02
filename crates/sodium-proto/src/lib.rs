@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 19;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_CELL_TEXT_LEN: usize = 16 * 1024;
 pub const MAX_UPLOAD_CHUNK_LEN: usize = 64 * 1024;
@@ -365,6 +365,8 @@ pub enum CopyModeAction {
     WordForward,
     WordBackward,
     WordEnd,
+    SearchNext,
+    SearchPrevious,
 }
 
 impl CopyModeAction {
@@ -394,6 +396,8 @@ impl CopyModeAction {
             Self::WordForward => 21,
             Self::WordBackward => 22,
             Self::WordEnd => 23,
+            Self::SearchNext => 24,
+            Self::SearchPrevious => 25,
         }
     }
 
@@ -423,6 +427,8 @@ impl CopyModeAction {
             21 => Self::WordForward,
             22 => Self::WordBackward,
             23 => Self::WordEnd,
+            24 => Self::SearchNext,
+            25 => Self::SearchPrevious,
             _ => return None,
         })
     }
@@ -750,6 +756,9 @@ pub enum Message {
         title: String,
     },
     CopyModeAction(CopyModeAction),
+    CopyModeSearch {
+        query: String,
+    },
     CopyMode {
         active: bool,
     },
@@ -816,6 +825,7 @@ impl Message {
             Message::TabsPosition { .. } => 32,
             Message::WindowTitle { .. } => 33,
             Message::CopyModeAction(_) => 34,
+            Message::CopyModeSearch { .. } => 40,
             Message::CopyMode { .. } => 35,
             Message::Yanked { .. } => 36,
             Message::PaneLayout { .. } => 37,
@@ -951,6 +961,7 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
         Message::TabsPosition { position } => writer.u8(*position),
         Message::WindowTitle { title } => writer.string(title),
         Message::CopyModeAction(action) => writer.u8(action.as_u8()),
+        Message::CopyModeSearch { query } => writer.string(query),
         Message::CopyMode { active } => writer.bool(*active),
         Message::Yanked { text } => writer.string(text),
         Message::PaneLayout { panes } => {
@@ -1221,6 +1232,9 @@ pub fn decode_body(body: &[u8]) -> Result<Message, ProtoError> {
         }
         35 => Message::CopyMode {
             active: reader.bool()?,
+        },
+        40 => Message::CopyModeSearch {
+            query: reader.string()?,
         },
         36 => Message::Yanked {
             text: reader.string()?,
@@ -2335,6 +2349,9 @@ mod tests {
         });
         roundtrip(Message::CopyMode { active: true });
         roundtrip(Message::CopyMode { active: false });
+        roundtrip(Message::CopyModeSearch {
+            query: "alpha beta".to_string(),
+        });
         roundtrip(Message::Yanked {
             text: "alpha\nbravo".to_string(),
         });
@@ -2913,6 +2930,8 @@ mod tests {
             CopyModeAction::WordForward,
             CopyModeAction::WordBackward,
             CopyModeAction::WordEnd,
+            CopyModeAction::SearchNext,
+            CopyModeAction::SearchPrevious,
         ] {
             roundtrip(Message::CopyModeAction(action));
         }

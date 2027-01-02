@@ -84,7 +84,7 @@ the pages, never replaces one.
 ## Workspace Crate Map
 
 Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at the same
-version (currently `0.5.1`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
+version (currently `0.8.0`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
 and `sodiumd` live in `crates/sodium-cli`.
 
 |Crate|Owns|
@@ -282,7 +282,7 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
 - **Loop tooling:** `bun` + `package.json` drive `scripts/memory`, `scripts/live`, and
   `windows/build.ts`; do not add npm dependencies or mix JS into the crates.
 - **Versioning:** every crate's `Cargo.toml` carries the same `major.minor.patch` version (currently
-  `0.5.1`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
+  `0.8.0`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
   - **major** — never bumped by agents; only a human changes it.
   - **minor** — every time new features are introduced.
   - **patch** — fixes, bug fixes, refactors and compatibility additions.

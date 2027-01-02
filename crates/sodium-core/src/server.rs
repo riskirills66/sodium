@@ -1552,7 +1552,12 @@ async fn process_attached_message(
     if !live_name.is_empty() {
         state.name = live_name;
     }
-    if state.copy_mode.is_some() && !matches!(&message, Message::CopyModeAction(_)) {
+    if state.copy_mode.is_some()
+        && !matches!(
+            &message,
+            Message::CopyModeAction(_) | Message::CopyModeSearch { .. }
+        )
+    {
         state.copy_mode = None;
         state.scroll_top = None;
         state.wake.wake();
@@ -1632,6 +1637,7 @@ async fn process_attached_message(
         Message::Command(command) => handle_command(state, shared, command).await,
         Message::CommandLine { line } => handle_command_line(state, shared, &line).await,
         Message::CopyModeAction(action) => handle_copy_mode_action(state, shared, action).await,
+        Message::CopyModeSearch { query } => handle_copy_mode_search(state, shared, &query).await,
         Message::CopySelection {
             first_line,
             first_col,
@@ -1977,6 +1983,68 @@ async fn process_attached_message(
 
 fn upload_failure_message(error: UploadError) -> String {
     error.to_string()
+}
+
+const MAX_COPY_SEARCH_CHARS: usize = 512;
+
+async fn handle_copy_mode_search(
+    state: &mut ClientState,
+    shared: &Shared,
+    query: &str,
+) -> AttachedAction {
+    if state.copy_mode.is_none() || query.is_empty() {
+        return AttachedAction::Continue;
+    }
+    if query.chars().count() > MAX_COPY_SEARCH_CHARS {
+        let notice = Message::CommandResult {
+            ok: false,
+            message: "search query too long".to_string(),
+            detach: false,
+        };
+        if !matches!(state.wake.write_messages(&[notice]).await, Ok(true)) {
+            return AttachedAction::Close;
+        }
+        state.wake.wake();
+        return AttachedAction::Continue;
+    }
+    let Some(mut copy) = state.copy_mode.take() else {
+        return AttachedAction::Continue;
+    };
+    let result = {
+        let mut manager = shared.sessions.manager().lock().await;
+        let Some(session) = manager.session_mut(&state.name) else {
+            return AttachedAction::Error(error_code::SESSION_ENDED, "session ended".to_string());
+        };
+        session.copy_mode_search(&mut copy, query)
+    };
+    match result {
+        Ok(found) => {
+            state.scroll_top = Some(copy.view_top);
+            state.copy_mode = Some(copy);
+            let message = if found {
+                Message::CommandResult {
+                    ok: true,
+                    message: String::new(),
+                    detach: false,
+                }
+            } else {
+                Message::CommandResult {
+                    ok: false,
+                    message: "pattern not found".to_string(),
+                    detach: false,
+                }
+            };
+            if !matches!(state.wake.write_messages(&[message]).await, Ok(true)) {
+                return AttachedAction::Close;
+            }
+            state.wake.wake();
+            AttachedAction::Continue
+        }
+        Err(error) => {
+            let (code, message) = session_error_to_proto(&error);
+            AttachedAction::Error(code, message)
+        }
+    }
 }
 
 async fn handle_copy_mode_action(
@@ -5639,6 +5707,209 @@ mod tests {
         )
         .await;
         drop(viewer);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_copy_mode_search_wraps_repeats_notifies_and_isolates_viewers() {
+        use sodium_proto::CopyModeAction as Copy;
+
+        let endpoint = unique_endpoint("copy-search");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut viewer = ViewerClient::connect(&endpoint, "search", 40, 8, false).await;
+        let mut other = ViewerClient::connect(&endpoint, "search", 40, 8, false).await;
+
+        let pane = {
+            let manager = shared.sessions.manager().lock().await;
+            manager.session("search").expect("session").active_pane_id()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                pane_text(manager.session_mut("search").expect("session"), pane)
+            };
+            if !text.trim().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "shell prompt timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("search").expect("session");
+            session
+                .pane_mut(pane)
+                .unwrap()
+                .terminal_mut()
+                .feed(b"\x1b[2J\x1b[Hfirst\r\ntarget one\r\nmiddle\r\ntarget two");
+        }
+        shared.notify_session("search");
+        let _ = viewer.recv_view().await;
+        let _ = other.recv_view().await;
+
+        let enter = |viewer: ViewerClient| async move {
+            let mut viewer = viewer;
+            viewer.send(Message::Command(Command::CopyMode)).await;
+            assert_eq!(
+                viewer
+                    .recv_until(|m| matches!(m, Message::CopyMode { .. }))
+                    .await,
+                Message::CopyMode { active: true }
+            );
+            viewer
+        };
+        let found = |viewer: ViewerClient| async move {
+            let mut viewer = viewer;
+            assert_eq!(
+                viewer
+                    .recv_until(|m| matches!(m, Message::CommandResult { .. }))
+                    .await,
+                Message::CommandResult {
+                    ok: true,
+                    message: String::new(),
+                    detach: false,
+                }
+            );
+            viewer
+        };
+        let yank = |viewer: ViewerClient, expected: &'static str| async move {
+            let mut viewer = viewer;
+            viewer
+                .send(Message::CopyModeAction(Copy::BeginSelection))
+                .await;
+            viewer.send(Message::CopyModeAction(Copy::LineEnd)).await;
+            viewer.send(Message::CopyModeAction(Copy::Yank)).await;
+            assert_eq!(
+                viewer
+                    .recv_until(|m| matches!(m, Message::Yanked { .. }))
+                    .await,
+                Message::Yanked {
+                    text: expected.to_string()
+                }
+            );
+            assert_eq!(
+                viewer
+                    .recv_until(|m| matches!(m, Message::CopyMode { .. }))
+                    .await,
+                Message::CopyMode { active: false }
+            );
+            viewer
+        };
+
+        viewer = enter(viewer).await;
+        viewer.send(Message::CopyModeAction(Copy::HistoryTop)).await;
+        viewer.send(Message::CopyModeAction(Copy::LineStart)).await;
+        viewer
+            .send(Message::CopyModeSearch {
+                query: "target".to_string(),
+            })
+            .await;
+        viewer = found(viewer).await;
+        viewer.send(Message::CopyModeAction(Copy::SearchNext)).await;
+        viewer = yank(viewer, "target two").await;
+
+        // R3: N wraps backward to the previous match.
+        viewer = enter(viewer).await;
+        viewer.send(Message::CopyModeAction(Copy::HistoryTop)).await;
+        viewer.send(Message::CopyModeAction(Copy::LineStart)).await;
+        viewer
+            .send(Message::CopyModeSearch {
+                query: "target".to_string(),
+            })
+            .await;
+        viewer = found(viewer).await;
+        viewer
+            .send(Message::CopyModeAction(Copy::SearchPrevious))
+            .await;
+        viewer = yank(viewer, "target two").await;
+
+        // R2: search wraps from the bottom to the oldest matching row.
+        viewer = enter(viewer).await;
+        viewer
+            .send(Message::CopyModeAction(Copy::HistoryBottom))
+            .await;
+        viewer
+            .send(Message::CopyModeSearch {
+                query: "first".to_string(),
+            })
+            .await;
+        viewer = found(viewer).await;
+        viewer = yank(viewer, "first").await;
+
+        // R4: a missing pattern notices and leaves the cursor in copy mode.
+        viewer = enter(viewer).await;
+        viewer.send(Message::CopyModeAction(Copy::HistoryTop)).await;
+        viewer.send(Message::CopyModeAction(Copy::LineStart)).await;
+        viewer
+            .send(Message::CopyModeSearch {
+                query: "missing".to_string(),
+            })
+            .await;
+        assert_eq!(
+            viewer
+                .recv_until(|m| matches!(m, Message::CommandResult { .. }))
+                .await,
+            Message::CommandResult {
+                ok: false,
+                message: "pattern not found".to_string(),
+                detach: false,
+            }
+        );
+        viewer = yank(viewer, "first").await;
+
+        // Query length is bounded and does not cancel copy mode.
+        viewer = enter(viewer).await;
+        viewer
+            .send(Message::CopyModeSearch {
+                query: "x".repeat(513),
+            })
+            .await;
+        assert_eq!(
+            viewer
+                .recv_until(|m| matches!(m, Message::CommandResult { .. }))
+                .await,
+            Message::CommandResult {
+                ok: false,
+                message: "search query too long".to_string(),
+                detach: false,
+            }
+        );
+        viewer.send(Message::CopyModeAction(Copy::Cancel)).await;
+        assert_eq!(
+            viewer
+                .recv_until(|m| matches!(m, Message::CopyMode { .. }))
+                .await,
+            Message::CopyMode { active: false }
+        );
+
+        // R6: the other viewer never enters copy mode or receives matches.
+        assert!(
+            other.drain().iter().all(|message| !matches!(
+                message,
+                Message::CopyMode { active: true } | Message::Yanked { .. }
+            )),
+            "search state leaked to another viewer"
+        );
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "search".to_string(),
+            },
+        )
+        .await;
+        drop(viewer);
+        drop(other);
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("daemon exits")

@@ -25,7 +25,7 @@ which one to load. Facts that can go stale carry the date they were recorded.
 
 ## Workspace
 
-Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.5.1`.
+Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.8.0`.
 Binaries `sodium`, `sodium-gui` and `sodiumd` are built from `crates/sodium-cli`
 (`src/main.rs`, `src/bin/sodium_gui.rs` and `src/bin/sodiumd.rs`). `sodium-gui` is the
 Windows GUI-subsystem entry point for desktop launches; `sodium` stays console-subsystem for
@@ -158,7 +158,7 @@ data or formats exist. If a persistent format lands, record version/upgrade rule
 first shipped data.
 
 Versioning — semver per crate in each crate's `Cargo.toml`, identical across all six crates
-(currently `0.5.1`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
+(currently `0.8.0`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
 new features, patch for fixes, bug fixes, refactors and compatibility additions. Major is never
 bumped by agents — only a human changes it. A feature change bumps minor only; docs, tests and
 loop-tooling-only changes do not bump.

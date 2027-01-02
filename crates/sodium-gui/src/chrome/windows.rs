@@ -552,6 +552,13 @@ struct PointerCell {
     offset_y_px: u16,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PromptKind {
+    #[default]
+    Command,
+    Search,
+}
+
 struct WindowState {
     grid: Grid,
     graphics: GraphicsState,
@@ -593,6 +600,7 @@ struct WindowState {
     damage_rows: Vec<Option<(u16, u16)>>,
     suppress_char: bool,
     prompt: Option<String>,
+    prompt_kind: PromptKind,
     notice: Option<(String, Instant)>,
     window_title: String,
     title_changed: bool,
@@ -654,6 +662,7 @@ impl WindowState {
             damage_rows: Vec::new(),
             suppress_char: false,
             prompt: None,
+            prompt_kind: PromptKind::Command,
             notice: None,
             window_title: "sodium".to_string(),
             title_changed: false,
@@ -927,6 +936,10 @@ impl WindowState {
                     self.selection = None;
                     self.dragging = false;
                     self.dirty = true;
+                } else if self.prompt_kind == PromptKind::Search {
+                    self.prompt = None;
+                    self.prompt_kind = PromptKind::Command;
+                    self.dirty = true;
                 }
             }
             Message::Yanked { text } => {
@@ -1049,6 +1062,7 @@ impl WindowState {
         self.next_upload_id = 1;
         self.suppress_char = false;
         self.prompt = None;
+        self.prompt_kind = PromptKind::Command;
         self.notice = None;
         self.window_title = "sodium".to_string();
         self.title_changed = true;
@@ -1065,7 +1079,11 @@ impl WindowState {
         let bar_row = self.tab_bar_row()?;
         let cols = usize::from(self.grid.cols);
         let (text, prompt) = if let Some(input) = &self.prompt {
-            (format!(":{input}"), true)
+            let prefix = match self.prompt_kind {
+                PromptKind::Command => ':',
+                PromptKind::Search => '/',
+            };
+            (format!("{prefix}{input}"), true)
         } else if let Some((notice, at)) = &self.notice
             && at.elapsed() < Duration::from_secs(4)
         {
@@ -2297,9 +2315,7 @@ unsafe extern "system" fn window_proc(
                             char::from_u32(u32::from(unit))
                         };
                         if let Some(character) = character {
-                            if state.copy_mode {
-                                // Copy-mode keys are consumed on keydown; swallow translation.
-                            } else if state.prompt.is_some() {
+                            if state.prompt.is_some() {
                                 if character >= ' '
                                     && character != '\x7f'
                                     && state
@@ -2311,6 +2327,8 @@ unsafe extern "system" fn window_proc(
                                     line.push(character);
                                     state.dirty = true;
                                 }
+                            } else if state.copy_mode {
+                                // Copy-mode keys are consumed on keydown; swallow translation.
                             } else if character >= ' ' {
                                 clear_selection_in(state);
                                 let mut bytes = [0u8; 4];
@@ -2675,11 +2693,22 @@ fn handle_prompt_keydown(vk: i32, ctrl: bool, alt: bool) -> bool {
                     let Some(input) = state.prompt.take() else {
                         return;
                     };
-                    let line = input.trim().to_string();
+                    let kind = state.prompt_kind;
+                    state.prompt_kind = PromptKind::Command;
                     state.notice = None;
                     state.dirty = true;
-                    if !line.is_empty() {
-                        state.send(Message::CommandLine { line });
+                    match kind {
+                        PromptKind::Command => {
+                            let line = input.trim().to_string();
+                            if !line.is_empty() {
+                                state.send(Message::CommandLine { line });
+                            }
+                        }
+                        PromptKind::Search => {
+                            if !input.is_empty() {
+                                state.send(Message::CopyModeSearch { query: input });
+                            }
+                        }
                     }
                 }
             });
@@ -2689,6 +2718,7 @@ fn handle_prompt_keydown(vk: i32, ctrl: bool, alt: bool) -> bool {
             WINDOW_STATE.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     state.prompt = None;
+                    state.prompt_kind = PromptKind::Command;
                     state.dirty = true;
                 }
             });
@@ -2709,6 +2739,7 @@ fn handle_prompt_keydown(vk: i32, ctrl: bool, alt: bool) -> bool {
             WINDOW_STATE.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     state.prompt = None;
+                    state.prompt_kind = PromptKind::Command;
                     state.dirty = true;
                 }
             });
@@ -2750,6 +2781,7 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     let copy_mode_active =
         WINDOW_STATE.with(|cell| cell.borrow().as_ref().is_some_and(|state| state.copy_mode));
     if copy_mode_active {
+        let search = copy_mode::opens_search(chord);
         let action = copy_mode::chord_action(chord);
         let printable = matches!(key, KeyCode::Char(_) | KeyCode::Space);
         WINDOW_STATE.with(|cell| {
@@ -2757,7 +2789,12 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
                 if printable && !alt {
                     state.suppress_char = true;
                 }
-                if let Some(action) = action {
+                if search {
+                    state.prompt = Some(String::new());
+                    state.prompt_kind = PromptKind::Search;
+                    state.notice = None;
+                    state.dirty = true;
+                } else if let Some(action) = action {
                     state.send(Message::CopyModeAction(action));
                 }
             }
@@ -2847,6 +2884,7 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
                 KeyAction::Prompt => {
                     clear_selection_in(state);
                     state.prompt = Some(String::new());
+                    state.prompt_kind = PromptKind::Command;
                     state.notice = None;
                     state.dirty = true;
                 }
@@ -4109,6 +4147,42 @@ mod tests {
         assert!(!state.copy_mode);
         assert!(state.pending_clipboard.is_none());
         assert!(state.panes().is_empty());
+    }
+
+    #[test]
+    fn copy_mode_search_prompt_uses_slash_prefix_and_closes_on_exit() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let (writer_tx, _writer_rx) = unbounded_channel();
+        let (switch_tx, _switch_rx) = unbounded_channel();
+        let (_updates_tx, updates_rx) = channel(1);
+        let mut state = WindowState::new(
+            config,
+            keymap,
+            ConnectionSpec {
+                session: "test".to_string(),
+                ssh: None,
+            },
+            writer_tx,
+            switch_tx,
+            updates_rx,
+        );
+        state.grid.cols = 20;
+        state.grid.rows = 2;
+        state.copy_mode = true;
+        state.prompt = Some("target".to_string());
+        state.prompt_kind = PromptKind::Search;
+        let (_, cells) = state.overlay_status().expect("search prompt overlay");
+        let text: String = cells
+            .iter()
+            .take(7)
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert_eq!(text, "/target");
+        state.apply_message(Message::CopyMode { active: false });
+        assert!(state.prompt.is_none());
+        assert_eq!(state.prompt_kind, PromptKind::Command);
+        assert!(!state.copy_mode);
     }
 
     #[test]

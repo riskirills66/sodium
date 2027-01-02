@@ -8,7 +8,7 @@ database, or touches production.
 
 - Root `Cargo.toml` is a virtual workspace with six crates under `crates/`:
   `sodium-ghostty-sys`, `sodium-proto`, `sodium-core`, `sodium-tui`, `sodium-gui`,
-  `sodium-cli`. All are version `0.5.1`.
+  `sodium-cli`. All are version `0.8.0`.
 - Binaries: `sodium` (`crates/sodium-cli/src/main.rs`), `sodium-gui`
   (`crates/sodium-cli/src/bin/sodium_gui.rs`) and `sodiumd`
   (`crates/sodium-cli/src/bin/sodiumd.rs`). Build output is `target/` (ignored):
@@ -56,7 +56,7 @@ need none of them.
    - `dist\sodium-<version>-windows-x86_64-portable.zip`
 3. Smoke-test using **Smoke tests** below.
 
-Versioning is `0.5.1` across the workspace crates and lives in each crate's `Cargo.toml`.
+Versioning is `0.8.0` across the workspace crates and lives in each crate's `Cargo.toml`.
 Minor bumps for new features, patch for fixes, bug fixes, refactors and compatibility additions;
 major is human-only.
 
@@ -742,7 +742,11 @@ attached viewer receives view frames; control connections receive results only.
   page, `Ctrl+U`/`Ctrl+D` half-page, `g`/`G` jump to the oldest/newest line, `H`/`M`/`L` to the
   top/middle/bottom of the view, `0`/`$`/`Home`/`End` to the line start/end, and `w`/`e`/`b` to
   the start of the next word, end of the current/next word, or start of the current/previous
-  word (vi-like alphanumeric/underscore and punctuation runs across lines). While any viewer has
+  word (vi-like alphanumeric/underscore and punctuation runs across lines). `/` opens a search
+  prompt on the status row; `Enter` moves to the next case-sensitive literal match after the
+  cursor, wrapping to the oldest line, while `n`/`N` repeat forward/backward. `Escape`/`Ctrl+C`
+  cancel the prompt without leaving copy mode, and a miss leaves the cursor in place with a
+  `pattern not found` status notice. While any viewer has
   copy mode active on a pane, that pane's PTY output is paused so the terminal grid and
   scrollback stay frozen; leaving the last copy mode on the pane resumes pumping and drains
   buffered output. `v` or `Space`
@@ -838,8 +842,9 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
 4. **Native (Windows):** `sodium-gui` (or `sodium --gui` from a terminal, or the Start Menu
    shortcut) opens the minimal Win32 window with standard title bar; `chrome.enabled = false`
    hides decorations;
-   verify configured colours/font/opacity, copy mode (`ctrl+b [` then `w`/`e`/`b`,
-   `v`/`V`/`ctrl+v`, `y` copies to the clipboard; pane output pauses while copy mode is active),
+   verify configured colours/font/opacity, copy mode (`ctrl+b [` then `w`/`e`/`b`, `/` search
+   with `n`/`N`, `v`/`V`/`ctrl+v`, `y` copies to the clipboard; pane output pauses while copy
+   mode is active),
    drag selection with `ctrl+shift+c`/`ctrl+insert`,
    click-to-focus between panes, wheel scrollback, mouse reporting to an app that enables mode
    1002/1006, `ctrl+v`/`shift+insert` bracketed paste, local file drop/file-list paste and

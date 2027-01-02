@@ -35,6 +35,8 @@ pub struct CopyMode {
     /// Absolute first visible line; always within `0..=scrollback_rows`.
     pub view_top: usize,
     pub selection: Option<CopySelection>,
+    /// Last submitted `/` query, reused by `n`/`N`.
+    pub search: Option<String>,
 }
 
 /// What a copy-mode action does after updating state.
@@ -45,8 +47,8 @@ pub enum CopyModeEffect {
     Yank,
 }
 
-// shortcut: fixed tmux vi copy-mode keys without search, WORD motions or numeric counts, add
-// configurable motion bindings when search or counted motion is requested
+// shortcut: fixed tmux vi copy-mode keys without WORD motions or numeric counts, add
+// configurable motion bindings when counted motion or WORD variants are requested
 /// Map one client chord to a copy-mode action, accepting GUI and TUI shift forms.
 pub fn chord_action(chord: KeyChord) -> Option<CopyModeAction> {
     use CopyModeAction as A;
@@ -79,6 +81,9 @@ pub fn chord_action(chord: KeyChord) -> Option<CopyModeAction> {
         KeyCode::Char(b'V') if plain => Some(A::LineSelection),
         KeyCode::Char(b'v') if shift => Some(A::LineSelection),
         KeyCode::Char(b'y') if plain => Some(A::Yank),
+        KeyCode::Char(b'n') if plain => Some(A::SearchNext),
+        KeyCode::Char(b'N') if plain => Some(A::SearchPrevious),
+        KeyCode::Char(b'n') if shift => Some(A::SearchPrevious),
         KeyCode::Char(b'q') if plain => Some(A::Cancel),
         KeyCode::Char(b'g') if plain => Some(A::HistoryTop),
         KeyCode::Char(b'G') if plain => Some(A::HistoryBottom),
@@ -105,6 +110,11 @@ pub fn chord_action(chord: KeyChord) -> Option<CopyModeAction> {
     }
 }
 
+/// Whether a copy-mode chord opens the local `/` search prompt instead of sending an action.
+pub fn opens_search(chord: KeyChord) -> bool {
+    chord.mods == Mods::default() && chord.key == KeyCode::Char(b'/')
+}
+
 impl CopyMode {
     pub fn new(
         pane_id: u32,
@@ -122,7 +132,22 @@ impl CopyMode {
             cursor_col,
             view_top,
             selection: None,
+            search: None,
         }
+    }
+
+    /// Run a new forward search and remember the query for `n`/`N`.
+    pub fn search(
+        &mut self,
+        query: &str,
+        scrollback_rows: usize,
+        mut lines: impl FnMut(usize) -> Vec<SnapshotCell>,
+    ) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        self.search = Some(query.to_string());
+        self.search_from(query, true, scrollback_rows, &mut lines)
     }
 
     pub fn apply(
@@ -171,6 +196,16 @@ impl CopyMode {
             A::WordForward => self.word_forward(scrollback_rows, &mut lines),
             A::WordBackward => self.word_backward(scrollback_rows, &mut lines),
             A::WordEnd => self.word_end(scrollback_rows, &mut lines),
+            A::SearchNext => {
+                if let Some(query) = self.search.clone() {
+                    self.search_from(&query, true, scrollback_rows, &mut lines);
+                }
+            }
+            A::SearchPrevious => {
+                if let Some(query) = self.search.clone() {
+                    self.search_from(&query, false, scrollback_rows, &mut lines);
+                }
+            }
             A::BeginSelection => {
                 self.selection = Some(CopySelection {
                     anchor_line: self.cursor_line,
@@ -223,6 +258,69 @@ impl CopyMode {
 
     fn max_line(&self, scrollback_rows: usize) -> usize {
         scrollback_rows.saturating_add(usize::from(self.rows.max(1)).saturating_sub(1))
+    }
+
+    fn search_from(
+        &mut self,
+        query: &str,
+        forward: bool,
+        scrollback_rows: usize,
+        lines: &mut impl FnMut(usize) -> Vec<SnapshotCell>,
+    ) -> bool {
+        let query: Vec<char> = query.chars().collect();
+        if query.is_empty() {
+            return false;
+        }
+        self.clamp(scrollback_rows);
+        let max_line = self.max_line(scrollback_rows);
+        let line = self.cursor_line.min(max_line);
+        let cursor_col = self.cursor_col;
+        let current = line_matches(&lines(line), &query);
+        if forward {
+            if let Some(col) = current.iter().copied().find(|col| *col > cursor_col) {
+                return self.move_to_match(line, col, scrollback_rows);
+            }
+            for next in line.saturating_add(1)..=max_line {
+                if let Some(col) = line_matches(&lines(next), &query).first().copied() {
+                    return self.move_to_match(next, col, scrollback_rows);
+                }
+            }
+            for next in 0..line {
+                if let Some(col) = line_matches(&lines(next), &query).first().copied() {
+                    return self.move_to_match(next, col, scrollback_rows);
+                }
+            }
+            if let Some(col) = current.iter().copied().find(|col| *col <= cursor_col) {
+                return self.move_to_match(line, col, scrollback_rows);
+            }
+        } else {
+            if let Some(col) = current.iter().copied().rev().find(|col| *col < cursor_col) {
+                return self.move_to_match(line, col, scrollback_rows);
+            }
+            for next in (0..line).rev() {
+                if let Some(col) = line_matches(&lines(next), &query).last().copied() {
+                    return self.move_to_match(next, col, scrollback_rows);
+                }
+            }
+            if line < max_line {
+                for next in (line + 1..=max_line).rev() {
+                    if let Some(col) = line_matches(&lines(next), &query).last().copied() {
+                        return self.move_to_match(next, col, scrollback_rows);
+                    }
+                }
+            }
+            if let Some(col) = current.iter().copied().rev().find(|col| *col >= cursor_col) {
+                return self.move_to_match(line, col, scrollback_rows);
+            }
+        }
+        false
+    }
+
+    fn move_to_match(&mut self, line: usize, col: usize, scrollback_rows: usize) -> bool {
+        self.cursor_line = line;
+        self.cursor_col = col;
+        self.clamp(scrollback_rows);
+        true
     }
 
     fn word_forward(
@@ -595,6 +693,43 @@ fn last_col(cells: &[SnapshotCell], cols: usize) -> usize {
     lead_col(cells, cols.saturating_sub(1))
 }
 
+fn line_matches(cells: &[SnapshotCell], query: &[char]) -> Vec<usize> {
+    let (chars, cols) = line_chars(cells);
+    if query.is_empty() || query.len() > chars.len() {
+        return Vec::new();
+    }
+    chars
+        .windows(query.len())
+        .enumerate()
+        .filter(|&(_, window)| window == query)
+        .map(|(start, _)| cols[start])
+        .collect()
+}
+
+fn line_chars(cells: &[SnapshotCell]) -> (Vec<char>, Vec<usize>) {
+    let mut chars = Vec::new();
+    let mut cols = Vec::new();
+    for (col, cell) in cells.iter().enumerate() {
+        if cell.width == 0 {
+            continue;
+        }
+        if cell.text.is_empty() {
+            chars.push(' ');
+            cols.push(col);
+        } else {
+            for ch in cell.text.chars() {
+                chars.push(ch);
+                cols.push(col);
+            }
+        }
+    }
+    while chars.last() == Some(&' ') {
+        chars.pop();
+        cols.pop();
+    }
+    (chars, cols)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,6 +813,20 @@ mod tests {
             chord_action(chord(Mods::default(), KeyCode::Char(b'y'))),
             Some(CopyModeAction::Yank)
         );
+        assert!(opens_search(chord(Mods::default(), KeyCode::Char(b'/'))));
+        assert!(!opens_search(chord(Mods::CTRL, KeyCode::Char(b'/'))));
+        assert_eq!(
+            chord_action(chord(Mods::default(), KeyCode::Char(b'n'))),
+            Some(CopyModeAction::SearchNext)
+        );
+        assert_eq!(
+            chord_action(chord(Mods::default(), KeyCode::Char(b'N'))),
+            Some(CopyModeAction::SearchPrevious)
+        );
+        assert_eq!(
+            chord_action(chord(Mods::SHIFT, KeyCode::Char(b'n'))),
+            Some(CopyModeAction::SearchPrevious)
+        );
         assert_eq!(
             chord_action(chord(Mods::default(), KeyCode::Enter)),
             Some(CopyModeAction::Yank)
@@ -712,6 +861,87 @@ mod tests {
                 Some(action)
             );
         }
+    }
+
+    #[test]
+    fn copy_mode_search_finds_next_previous_and_wraps() {
+        let rows = rows(&["alpha beta", "gamma alpha", "delta", "epsilon"], 16);
+        let mut lines = |line: usize| rows.get(line).cloned().unwrap_or_default();
+        let mut mode = CopyMode::new(1, 2, 16, 0, 0, 0);
+        assert!(mode.search("alpha", 2, &mut lines));
+        assert_eq!(
+            (mode.cursor_line, mode.cursor_col, mode.view_top),
+            (1, 6, 0)
+        );
+        assert_eq!(mode.search, Some("alpha".to_string()));
+
+        assert_eq!(
+            mode.apply(CopyModeAction::SearchNext, 2, &mut lines),
+            CopyModeEffect::Stay
+        );
+        assert_eq!(
+            (mode.cursor_line, mode.cursor_col, mode.view_top),
+            (0, 0, 0)
+        );
+        mode.apply(CopyModeAction::SearchNext, 2, &mut lines);
+        assert_eq!((mode.cursor_line, mode.cursor_col), (1, 6));
+
+        mode.apply(CopyModeAction::SearchPrevious, 2, &mut lines);
+        assert_eq!((mode.cursor_line, mode.cursor_col), (0, 0));
+        mode.apply(CopyModeAction::SearchPrevious, 2, &mut lines);
+        assert_eq!((mode.cursor_line, mode.cursor_col), (1, 6));
+
+        assert!(mode.search("epsilon", 2, &mut lines));
+        assert_eq!(
+            (mode.cursor_line, mode.cursor_col, mode.view_top),
+            (3, 0, 2)
+        );
+
+        assert!(!mode.search("missing", 2, &mut lines));
+        assert_eq!(
+            (mode.cursor_line, mode.cursor_col, mode.view_top),
+            (3, 0, 2)
+        );
+        assert_eq!(mode.search, Some("missing".to_string()));
+        assert!(!mode.search("", 2, &mut lines));
+        assert_eq!(mode.search, Some("missing".to_string()));
+    }
+
+    #[test]
+    fn copy_mode_search_overlaps_and_maps_wide_cells() {
+        let mut first: Vec<SnapshotCell> = "aaaa".chars().map(|ch| cell(&ch.to_string())).collect();
+        first.resize(6, cell(" "));
+        let mut wide = cell("中");
+        wide.width = 2;
+        let mut continuation = cell("");
+        continuation.width = 0;
+        let rows = [
+            first,
+            vec![
+                cell("a"),
+                wide,
+                continuation,
+                cell("x"),
+                cell(" "),
+                cell(" "),
+            ],
+        ];
+        let mut lines = |line: usize| rows.get(line).cloned().unwrap_or_default();
+        let mut mode = CopyMode::new(1, 2, 6, 0, 0, 0);
+        assert!(mode.search("aa", 0, &mut lines));
+        assert_eq!((mode.cursor_line, mode.cursor_col), (0, 1));
+        mode.apply(CopyModeAction::SearchNext, 0, &mut lines);
+        assert_eq!((mode.cursor_line, mode.cursor_col), (0, 2));
+        mode.apply(CopyModeAction::SearchNext, 0, &mut lines);
+        assert_eq!((mode.cursor_line, mode.cursor_col), (0, 0));
+
+        mode.cursor_line = 0;
+        mode.cursor_col = 0;
+        assert!(mode.search("中x", 0, &mut lines));
+        assert_eq!((mode.cursor_line, mode.cursor_col), (1, 1));
+        mode.cursor_col = 0;
+        assert!(mode.search("x", 0, &mut lines));
+        assert_eq!((mode.cursor_line, mode.cursor_col), (1, 3));
     }
 
     #[test]

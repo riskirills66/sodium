@@ -5,7 +5,7 @@
   [![Rust](https://img.shields.io/badge/rust-1.99%20%C2%B7%20edition%202024-ebbcba?logo=rust&logoColor=191724)](Cargo.toml)
   [![Zig](https://img.shields.io/badge/zig-0.17.0-f6c177?logo=zig&logoColor=191724)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
   [![libghostty](https://img.shields.io/badge/libghostty-v1.4.0-9ccfd8)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
-  [![Version](https://img.shields.io/badge/version-0.5.1-c4a7e7)](Cargo.toml)
+  [![Version](https://img.shields.io/badge/version-0.8.0-c4a7e7)](Cargo.toml)
   [![License](https://img.shields.io/badge/license-MIT-9ccfd8)](LICENSE)
   [![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-31748f)](https://github.com/riskirills66/sodium/actions/workflows/ci.yml)
   [![Na](https://img.shields.io/badge/Na-11-ebbcba?labelColor=191724)](https://github.com/riskirills66/sodium)
@@ -31,7 +31,7 @@
 | **Remote SSH** | `sodium --ssh me@box` attaches or controls a remote daemon over stdio; uploads/drops land in the remote `upload.remote_dir`. Credentials stay with `ssh`. |
 | **Headless control** | `sodium session|tab|pane|command` drives sessions, layout, input, capture and commands with plain line-oriented output — no window, TUI or TTY required. |
 | **tmux-like prompt** | `leader :` opens a one-line prompt (`rename-tab`, `new-tab`, `reload-config`, Lua plugin commands, …) rendered on the status row. |
-| **tmux-style copy mode** | `leader [` enters vi copy mode over scrollback; `w`/`e`/`b` move by words, pane output pauses while copy mode is active, `v`/`V`/`Ctrl+V` select characters, lines or rectangular blocks, and `y` yanks to the clipboard. |
+| **tmux-style copy mode** | `leader [` enters vi copy mode over scrollback; `w`/`e`/`b` move by words, `/` searches scrollback (`n`/`N` repeat), pane output pauses while copy mode is active, `v`/`V`/`Ctrl+V` select characters, lines or rectangular blocks, and `y` yanks to the clipboard. |
 | **TOML + Lua** | Strict, validated `config.toml`, plus opt-in local `init.lua` overrides and `plugins/*.lua` widgets/commands. Hot-reload with `reload-config` without dropping sessions. |
 | **Deliberately simple** | No AI agents, orchestration, dashboards, plugin marketplaces or cloud accounts. Local scripts stay local, and exited processes are never resurrected. |
 
@@ -73,10 +73,10 @@ bun run build
 
 Outputs under `dist\`:
 
-- `sodium-0.5.1-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
+- `sodium-0.8.0-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
   entry and uninstaller in Settings > Apps. Run it directly; no administrator rights or Bun are
   needed.
-- `sodium-0.5.1-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
+- `sodium-0.8.0-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
   install or Bun required.
 
 To update, close all sodium windows and sessions and run the new setup EXE. To uninstall, use
@@ -138,7 +138,9 @@ affect copy mode's own `g`/`G`/`Ctrl+U`/`Ctrl+D` cursor movement.
 
 In copy mode: arrows/`h`/`j`/`k`/`l` move, `PageUp`/`PageDown` (or `Ctrl+B`/`Ctrl+F`) page,
 `Ctrl+U`/`Ctrl+D` half-page, `g`/`G` top/bottom, `H`/`M`/`L` screen, `0`/`$` line start/end,
-`w`/`e`/`b` word forward/end/back; `v`/`Space` begin character selection, `V` line selection,
+`w`/`e`/`b` word forward/end/back; `/` opens a status-row search prompt, `Enter` jumps to the
+next case-sensitive literal match (wrapping at the ends) and `n`/`N` repeat forward/backward;
+`v`/`Space` begin character selection, `V` line selection,
 `Ctrl+V` toggles a rectangular block, `y`/`Enter` yanks and exits, `Escape` clears a selection
 then exits, and `q`/`Ctrl+C` cancels. Entering copy mode pauses the focused pane's terminal
 output so the text stays fixed; leaving copy mode resumes it. Line and character yanks trim
