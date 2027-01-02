@@ -64,13 +64,16 @@ pub struct MouseMods {
     pub alt: bool,
 }
 
-/// Zero-based local terminal cell and its rendered pixel size.
+/// Zero-based local terminal cell, its rendered pixel size and the pointer's pixel
+/// offset inside the cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MouseCell {
     pub col: u16,
     pub row: u16,
     pub cell_w_px: u16,
     pub cell_h_px: u16,
+    pub offset_x_px: u16,
+    pub offset_y_px: u16,
 }
 
 /// A colour from libghostty's cell style.
@@ -172,6 +175,8 @@ pub struct Snapshot {
     pub rows: u16,
     /// Row-major cells of the visible viewport (`rows * cols` entries).
     pub cells: Vec<SnapshotCell>,
+    /// Whether each visible row soft-wraps into the following row (`rows` entries).
+    pub row_wrap: Vec<bool>,
     pub cursor: SnapshotCursor,
     pub scrollback_rows: usize,
     pub total_rows: usize,
@@ -181,6 +186,26 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn empty() -> Self {
+        Snapshot {
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            row_wrap: Vec::new(),
+            cursor: SnapshotCursor {
+                visible: false,
+                row: 0,
+                col: 0,
+                shape: CursorShape::Block,
+            },
+            scrollback_rows: 0,
+            total_rows: 0,
+            scrollbar_offset: 0,
+            images: Vec::new(),
+            placements: Vec::new(),
+        }
+    }
+
     pub fn cell(&self, row: u16, col: u16) -> Option<&SnapshotCell> {
         if row >= self.rows || col >= self.cols {
             return None;
@@ -518,11 +543,15 @@ impl Terminal {
                 u16::from(mods.shift) | (u16::from(mods.ctrl) << 1) | (u16::from(mods.alt) << 2),
             );
             ffi::ghostty_mouse_event_set_mods(event, mods_bits);
+            let max_offset_x = (cell_w.saturating_sub(1)).min(u32::from(u16::MAX)) as u16;
+            let max_offset_y = (cell_h.saturating_sub(1)).min(u32::from(u16::MAX)) as u16;
+            let offset_x = cell.offset_x_px.min(max_offset_x);
+            let offset_y = cell.offset_y_px.min(max_offset_y);
             ffi::ghostty_mouse_event_set_position(
                 event,
                 ffi::GhosttyMousePosition {
-                    x: (f32::from(cell.col) + 0.5) * cell_w as f32,
-                    y: (f32::from(cell.row) + 0.5) * cell_h as f32,
+                    x: f32::from(cell.col) * cell_w as f32 + f32::from(offset_x),
+                    y: f32::from(cell.row) * cell_h as f32 + f32::from(offset_y),
                 },
             );
             let mut out = [0u8; 256];
@@ -596,6 +625,13 @@ impl Terminal {
 
     /// Snapshot visible cells, cursor, scrollbar and Kitty graphics.
     pub fn snapshot(&mut self) -> Result<Snapshot, InitError> {
+        let mut snapshot = Snapshot::empty();
+        self.snapshot_into(&mut snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Fill `out` with a fresh snapshot, reusing its cell buffers and string storage.
+    pub fn snapshot_into(&mut self, out: &mut Snapshot) -> Result<(), InitError> {
         let mut state: ffi::GhosttyRenderState = std::ptr::null_mut();
         let result = unsafe { ffi::ghostty_render_state_new(std::ptr::null(), &mut state) };
         if result != ffi::GHOSTTY_SUCCESS || state.is_null() {
@@ -603,15 +639,16 @@ impl Terminal {
                 "ghostty_render_state_new failed with code {result}"
             )));
         }
-        let snapshot = self.snapshot_with_state(state);
+        let result = self.snapshot_with_state_into(state, out);
         unsafe { ffi::ghostty_render_state_free(state) };
-        snapshot
+        result
     }
 
-    fn snapshot_with_state(
+    fn snapshot_with_state_into(
         &mut self,
         state: ffi::GhosttyRenderState,
-    ) -> Result<Snapshot, InitError> {
+        out: &mut Snapshot,
+    ) -> Result<(), InitError> {
         check_result(
             unsafe { ffi::ghostty_render_state_update(state, self.handle) },
             "ghostty_render_state_update",
@@ -653,7 +690,7 @@ impl Terminal {
             }
         };
 
-        let cells = self.read_cells(state, cols, rows)?;
+        self.read_cells_into(state, cols, rows, &mut out.cells, &mut out.row_wrap)?;
         let mut scrollbar = ffi::GhosttyTerminalScrollbar {
             total: 0,
             offset: 0,
@@ -674,36 +711,46 @@ impl Terminal {
 
         let (images, placements) = self.read_graphics(state, scrollbar_offset as i64)?;
 
-        Ok(Snapshot {
-            cols,
-            rows,
-            cells,
-            cursor,
-            scrollback_rows,
-            total_rows,
-            scrollbar_offset,
-            images,
-            placements,
-        })
+        out.cols = cols;
+        out.rows = rows;
+        out.cursor = cursor;
+        out.scrollback_rows = scrollback_rows;
+        out.total_rows = total_rows;
+        out.scrollbar_offset = scrollbar_offset;
+        out.images = images;
+        out.placements = placements;
+        Ok(())
     }
 
-    fn read_cells(
+    fn read_cells_into(
         &self,
         state: ffi::GhosttyRenderState,
         cols: u16,
         rows: u16,
-    ) -> Result<Vec<SnapshotCell>, InitError> {
+        cells: &mut Vec<SnapshotCell>,
+        row_wrap: &mut Vec<bool>,
+    ) -> Result<(), InitError> {
+        row_wrap.clear();
+        row_wrap.resize(rows as usize, false);
         let count = cols as usize * rows as usize;
-        let mut cells = vec![
-            SnapshotCell {
+        if cells.len() != count {
+            cells.clear();
+            cells.reserve(count);
+            cells.resize_with(count, || SnapshotCell {
                 text: String::new(),
                 width: 1,
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: 0,
-            };
-            count
-        ];
+            });
+        }
+        for cell in cells.iter_mut() {
+            cell.text.clear();
+            cell.width = 1;
+            cell.fg = Color::Default;
+            cell.bg = Color::Default;
+            cell.attrs = 0;
+        }
 
         let mut row_iter: ffi::GhosttyRenderStateRowIterator = std::ptr::null_mut();
         check_result(
@@ -747,6 +794,26 @@ impl Terminal {
                 {
                     continue;
                 }
+                let mut raw_row: ffi::GhosttyRow = 0;
+                let raw_result = unsafe {
+                    ffi::ghostty_render_state_row_get(
+                        row_iter,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                        (&mut raw_row as *mut ffi::GhosttyRow).cast::<c_void>(),
+                    )
+                };
+                let mut wrap = false;
+                if raw_result == ffi::GHOSTTY_SUCCESS
+                    && unsafe {
+                        ffi::ghostty_row_get(
+                            raw_row,
+                            ffi::GHOSTTY_ROW_DATA_WRAP,
+                            (&mut wrap as *mut bool).cast::<c_void>(),
+                        )
+                    } == ffi::GHOSTTY_SUCCESS
+                {
+                    row_wrap[viewport_y as usize] = wrap;
+                }
                 let row_base = viewport_y as usize * cols as usize;
                 let cells_result = unsafe {
                     ffi::ghostty_render_state_row_get(
@@ -764,8 +831,7 @@ impl Terminal {
                         col += 1;
                         continue;
                     }
-                    let cell = read_cell(cells_iter)?;
-                    cells[row_base + col] = cell;
+                    read_cell_into(cells_iter, &mut cells[row_base + col]);
                     col += 1;
                 }
             }
@@ -776,8 +842,7 @@ impl Terminal {
             ffi::ghostty_render_state_row_cells_free(cells_iter);
             ffi::ghostty_render_state_row_iterator_free(row_iter);
         }
-        result?;
-        Ok(cells)
+        result
     }
 
     fn read_graphics(
@@ -1183,23 +1248,43 @@ fn convert_to_rgba(
     None
 }
 
-fn read_cell(cells: ffi::GhosttyRenderStateRowCells) -> Result<SnapshotCell, InitError> {
+fn read_cell_into(cells: ffi::GhosttyRenderStateRowCells, out: &mut SnapshotCell) {
+    out.text.clear();
+    out.width = 1;
+    out.fg = Color::Default;
+    out.bg = Color::Default;
+    out.attrs = 0;
     let mut raw: ffi::GhosttyCell = 0;
+    let mut style: ffi::GhosttyStyle = unsafe { std::mem::zeroed() };
+    style.size = size_of::<ffi::GhosttyStyle>();
+    let mut utf8 = [0u8; 64];
+    let mut text_buffer = ffi::GhosttyBuffer {
+        ptr: utf8.as_mut_ptr(),
+        cap: utf8.len(),
+        len: 0,
+    };
+    let keys = [
+        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+    ];
+    let mut values = [
+        (&mut raw as *mut ffi::GhosttyCell).cast::<c_void>(),
+        (&mut style as *mut ffi::GhosttyStyle).cast::<c_void>(),
+        (&mut text_buffer as *mut ffi::GhosttyBuffer).cast::<c_void>(),
+    ];
+    let mut written = 0usize;
     let result = unsafe {
-        ffi::ghostty_render_state_row_cells_get(
+        ffi::ghostty_render_state_row_cells_get_multi(
             cells,
-            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
-            (&mut raw as *mut ffi::GhosttyCell).cast::<c_void>(),
+            keys.len(),
+            keys.as_ptr(),
+            values.as_mut_ptr(),
+            &mut written,
         )
     };
-    if result != ffi::GHOSTTY_SUCCESS {
-        return Ok(SnapshotCell {
-            text: String::new(),
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: 0,
-        });
+    if result != ffi::GHOSTTY_SUCCESS && written == 0 {
+        return;
     }
 
     let mut wide: ffi::GhosttyCellWide = ffi::GHOSTTY_CELL_WIDE_NARROW;
@@ -1208,16 +1293,6 @@ fn read_cell(cells: ffi::GhosttyRenderStateRowCells) -> Result<SnapshotCell, Ini
             raw,
             ffi::GHOSTTY_CELL_DATA_WIDE,
             (&mut wide as *mut ffi::GhosttyCellWide).cast::<c_void>(),
-        )
-    };
-
-    let mut style: ffi::GhosttyStyle = unsafe { std::mem::zeroed() };
-    style.size = size_of::<ffi::GhosttyStyle>();
-    let _ = unsafe {
-        ffi::ghostty_render_state_row_cells_get(
-            cells,
-            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-            (&mut style as *mut ffi::GhosttyStyle).cast::<c_void>(),
         )
     };
 
@@ -1246,17 +1321,15 @@ fn read_cell(cells: ffi::GhosttyRenderStateRowCells) -> Result<SnapshotCell, Ini
 
     let fg = color_of(style.fg_color);
     let bg = color_of(style.bg_color);
+    out.fg = fg;
+    out.bg = bg;
+    out.attrs = attrs;
 
     let spacer =
         wide == ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == ffi::GHOSTTY_CELL_WIDE_SPACER_HEAD;
     if spacer {
-        return Ok(SnapshotCell {
-            text: String::new(),
-            width: 0,
-            fg,
-            bg,
-            attrs,
-        });
+        out.width = 0;
+        return;
     }
 
     let width = if wide == ffi::GHOSTTY_CELL_WIDE_WIDE {
@@ -1264,55 +1337,63 @@ fn read_cell(cells: ffi::GhosttyRenderStateRowCells) -> Result<SnapshotCell, Ini
     } else {
         1
     };
+    out.width = width;
 
-    let mut grapheme_len: u32 = 0;
-    let _ = unsafe {
-        ffi::ghostty_render_state_row_cells_get(
-            cells,
-            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
-            (&mut grapheme_len as *mut u32).cast::<c_void>(),
-        )
-    };
-    let mut text = String::new();
     let mut kitty_placeholder = false;
-    if grapheme_len > 0 {
-        let mut codepoints = vec![0u32; grapheme_len as usize];
-        let result = unsafe {
+    if result == ffi::GHOSTTY_SUCCESS {
+        let len = text_buffer.len.min(utf8.len());
+        if let Ok(text) = std::str::from_utf8(&utf8[..len]) {
+            out.text.push_str(text);
+        }
+        kitty_placeholder = out.text.contains('\u{10EEEE}');
+    } else {
+        let mut grapheme_len: u32 = 0;
+        let _ = unsafe {
             ffi::ghostty_render_state_row_cells_get(
                 cells,
-                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
-                codepoints.as_mut_ptr().cast::<c_void>(),
+                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
+                (&mut grapheme_len as *mut u32).cast::<c_void>(),
             )
         };
-        if result == ffi::GHOSTTY_SUCCESS {
-            for codepoint in codepoints {
+        if grapheme_len > 0 {
+            let len = grapheme_len as usize;
+            let read = |buffer: &mut [u32]| unsafe {
+                ffi::ghostty_render_state_row_cells_get(
+                    cells,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                )
+            };
+            let mut push = |codepoint: u32| {
                 if codepoint == 0x10EEEE {
                     kitty_placeholder = true;
+                } else if let Some(ch) = char::from_u32(codepoint) {
+                    out.text.push(ch);
                 }
-                if let Some(ch) = char::from_u32(codepoint) {
-                    text.push(ch);
+            };
+            if len <= 8 {
+                let mut buffer = [0u32; 8];
+                if read(&mut buffer[..len]) == ffi::GHOSTTY_SUCCESS {
+                    for codepoint in buffer[..len].iter().copied() {
+                        push(codepoint);
+                    }
+                }
+            } else {
+                let mut buffer = vec![0u32; len];
+                if read(&mut buffer) == ffi::GHOSTTY_SUCCESS {
+                    for codepoint in buffer {
+                        push(codepoint);
+                    }
                 }
             }
         }
     }
     if kitty_placeholder {
         // Kitty virtual placeholders are drawn by Kitty graphics placements, not as glyphs.
-        return Ok(SnapshotCell {
-            text: String::new(),
-            width,
-            fg: Color::Default,
-            bg,
-            attrs: 0,
-        });
+        out.text.clear();
+        out.fg = Color::Default;
+        out.attrs = 0;
     }
-
-    Ok(SnapshotCell {
-        text,
-        width,
-        fg,
-        bg,
-        attrs,
-    })
 }
 
 fn color_of(color: ffi::GhosttyStyleColor) -> Color {
@@ -1350,6 +1431,21 @@ mod tests {
         assert_eq!(terminal.title(), "build logs");
         terminal.feed(b"\x1b]0;zsh\x07");
         assert_eq!(terminal.title(), "zsh");
+    }
+
+    #[test]
+    fn snapshot_into_reuses_buffers_and_clears_stale_cells() {
+        let mut terminal = Terminal::new(5, 2).expect("terminal");
+        let mut snapshot = Snapshot::empty();
+        terminal.feed(b"abcde");
+        terminal.snapshot_into(&mut snapshot).expect("snapshot");
+        assert_eq!(row_text(&snapshot, 0), "abcde");
+        assert_eq!(snapshot.cells.len(), 10);
+        terminal.feed(b"\x1b[2J\x1b[Hxy");
+        terminal.snapshot_into(&mut snapshot).expect("snapshot");
+        assert_eq!(row_text(&snapshot, 0), "xy");
+        assert_eq!(row_text(&snapshot, 1), "");
+        assert_eq!(snapshot.cells.len(), 10);
     }
 
     #[test]
@@ -1498,6 +1594,52 @@ mod tests {
         assert!(placement.source_height > 0);
         assert_eq!(snapshot.cell(1, 3).expect("cell").text, "");
         assert_eq!(snapshot.cell(1, 4).expect("cell").text, "");
+    }
+
+    #[test]
+    fn observes_omp_style_upload_then_placeholder_placement() {
+        let mut terminal = Terminal::new(16, 6).expect("terminal");
+        terminal.resize(16, 6, 10, 20).expect("resize");
+        // omp uploads PNG bytes with a=t, then places the image with a separate
+        // unicode-placeholder virtual placement (a=p,U=1,i=,p=,c=,r=) and writes
+        // cells carrying the image id in fg, placement id in underline color and
+        // row/column diacritics after each U+10EEEE placeholder.
+        let png = encode_png(2, 2, png::ColorType::Rgba, &[255; 16]);
+        let encoded = base64_encode(&png);
+        let image_id = 1337u32;
+        let placement_id = 2u32;
+        terminal.feed(format!("\x1b_Ga=t,f=100,q=2,i={image_id};{encoded}\x1b\\").as_bytes());
+        terminal.feed(
+            format!("\x1b_Ga=p,U=1,q=2,i={image_id},p={placement_id},c=3,r=2\x1b\\").as_bytes(),
+        );
+        let diacritics = [773u32, 781, 782];
+        for row in 0..2 {
+            let mut cells = format!("\x1b[{};3H\x1b[38;2;0;5;57m\x1b[58:2::0:0:2m", 2 + row);
+            for col in 0..3 {
+                cells.push('\u{10EEEE}');
+                cells.push(char::from_u32(diacritics[row]).expect("row diacritic"));
+                cells.push(char::from_u32(diacritics[col]).expect("col diacritic"));
+            }
+            terminal.feed(cells.as_bytes());
+        }
+        let snapshot = terminal.snapshot().expect("snapshot");
+        assert_eq!(snapshot.images.len(), 1);
+        assert_eq!(snapshot.images[0].id, image_id);
+        assert!(!snapshot.placements.is_empty());
+        let mut rows = std::collections::BTreeSet::new();
+        for placement in &snapshot.placements {
+            assert_eq!(placement.kind, PlacementKind::Virtual);
+            assert_eq!(placement.image_id, image_id);
+            assert_eq!(placement.placement_id, placement_id);
+            assert_eq!(placement.viewport_col, 2);
+            assert_eq!(placement.grid_cols, 3);
+            assert!(placement.pixel_width > 0 && placement.pixel_height > 0);
+            assert!(placement.source_width > 0 && placement.source_height > 0);
+            rows.insert(placement.viewport_row);
+        }
+        assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(snapshot.cell(1, 2).expect("cell").text, "");
+        assert_eq!(snapshot.cell(2, 4).expect("cell").text, "");
     }
 
     #[test]

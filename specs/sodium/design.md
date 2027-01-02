@@ -112,7 +112,7 @@ all defaults apply (R29). Ownership when the client is remote (R26):
 
 `reload-config` (aliases `reload`, `source-file`) re-runs the strict loader in the daemon and
 applies daemon-owned settings to live sessions, then sends `ReloadConfig` (protocol v5; current
-wire version is 10) so each
+wire version is 17) so each
 attached viewer re-runs its own local loader and applies client-owned settings live; a viewer whose
 `tabs.position` changed sends `TabsPosition`, which applies session-wide to every viewer (R90). The
 reload is atomic: an invalid config or Lua fails the command with the loader message before any
@@ -162,13 +162,16 @@ resolves, it is used (R36). Otherwise fallback order (R37, R38):
 
 The fallback is logged on daemon stderr; new terminals start without failing (R38). If no candidate
 exists, tab/session creation returns `no usable shell found`, injects no bytes, and leaves the
-session and its tabs unchanged (R39). Shells are launched with no arguments in the daemon's
-current directory; the daemon always sets `TERM=xterm-256color` and `COLORTERM=truecolor` and
-removes `NO_COLOR` for panes, so the daemon launcher's environment cannot suppress color inside
-them.
+session and its tabs unchanged (R39). Shells launch in the daemon's current directory with no
+arguments, except `pwsh`/`powershell`, which launch with `-NoExit -Command` to wrap the prompt and
+emit OSC 9;9 for the current filesystem location; the daemon always sets `TERM=xterm-256color` and
+`COLORTERM=truecolor` and removes `NO_COLOR` for panes, so the daemon launcher's environment cannot
+suppress color inside them.
 Status `#{cwd}` uses the live OS process cwd where available (Linux `/proc`, Windows PEB for
-cmd/Unix shells) and lets shell OSC 7/OSC 9;9 override it (PowerShell `Set-Location` does not
-update the OS cwd).
+cmd/Unix shells) and lets shell OSC 7/OSC 9;9 override it because PowerShell `Set-Location` does
+not update the OS cwd. New tabs, splits and floating panes use the shell OSC cwd when it differs
+from the shell's OS cwd; otherwise a foreground descendant process cwd on Windows wins, then the
+OSC/live shell cwd, then the pane's starting directory.
 
 ### Keybindings
 
@@ -397,7 +400,9 @@ Remote attach and control run `ssh -T <target> sodium bridge` as a child; handsh
 before the client enters raw mode or opens a window so SSH/password prompts stay usable. Outside
 sodium an existing terminal defaults to TUI, `--gui` opens the native client, and `--tui` forces
 the terminal client. Inside a native GUI pane, the shell environment carries `SODIUM=1`,
-`SODIUM_SESSION` and `SODIUM_PANE`; the CLI sends a local switch request on the per-session
+`SODIUM_SESSION`, `SODIUM_PANE` and a unique `KITTY_WINDOW_ID` (with host
+`TERM_PROGRAM`/`TERM_PROGRAM_VERSION` stripped so Kitty-graphics clients detect sodium); the CLI
+sends a local switch request on the per-session
 user-only endpoint (`\\.\pipe\sodium-gui-<user>-<session>` or
 `<runtime-dir>/gui-<session>.sock`) to the attached GUI, which opens the target connection itself
 (local or SSH), swaps streams only after its handshake succeeds, pushes the old spec onto a
@@ -435,7 +440,7 @@ Client → server:
 | `Paste` | `text: String`; server writes it keymap-bypassed and wraps in bracketed paste only when the focused terminal enabled mode 2004 | R44, R87, R89 |
 | `PastePaths` | `paths: Vec<String>`; server quotes each path for the focused pane's resolved shell family, separates with spaces and wraps once when bracketed paste is enabled | R87, R88 |
 | `FocusPane` | `row: u16`, `col: u16` in composed-grid cells; server selects the tab label when the cell is on the status row, otherwise focuses the pane containing that cell | R85 |
-| `Mouse` | `action: Press \| Release \| Motion`, `button: Option<Left \| Right \| Middle \| WheelUp \| WheelDown>`, `mods: u8`, `row`, `col` in composed cells; server maps to the focused pane and encodes with libghostty's mouse encoder | R86 |
+| `Mouse` | `action: Press \| Release \| Motion`, `button: Option<Left \| Right \| Middle \| WheelUp \| WheelDown>`, `mods: u8`, `row`, `col` in composed cells, `offset_x_px`, `offset_y_px` inside the cell; server maps to the focused pane and encodes with libghostty's mouse encoder (SGR-Pixels uses the pixel offset) | R86 |
 | `UploadStart` | `id: u32`, `name: String`, `sha256: [u8; 32]`, `len: u64` | R21, R23 |
 | `UploadChunk` | `id: u32`, `bytes: Vec<u8>` (≤ 64 KiB) | R21 |
 | `UploadEnd` | `id: u32` | R21, R23 |
@@ -451,7 +456,7 @@ Server → client:
 | `GraphicsImage` | `id: u32`, `width_px: u32`, `height_px: u32`, `total_len: u32`, `offset: u32`, `bytes` (≤ 64 KiB), `done: bool`; pixels are RGBA8 | R18, R19 |
 | `GraphicsPlace` | `image_id`, `placement_id`, `row`, `col`, `cols`, `rows`, `off_x_px`, `off_y_px`, `pixel_width`, `pixel_height`, `source_x`, `source_y`, `source_width`, `source_height`, `z`, `layer: BelowBackground \| BelowText \| AboveText`; `row`/`col` are 0-based composed-grid cells including the tab row; Kitty unicode-placeholder virtual placements arrive as one row-rectangle placement per row sharing `image_id`/`placement_id` with their own source crop | R18, R19 |
 | `GraphicsRemove` | `image_id: u32`, `placement_id: Option<u32>`, `remove_image: bool` (None = all placements of the image; `remove_image` also drops the client-side image pixels) | R18, R19, R81 |
-| `MouseTracking` | `enabled: bool`, `row`, `col`, `rows`, `cols`; focused pane reporting state and composed-grid pane rectangle, sent when it changes | R85, R86 |
+| `MouseTracking` | `enabled: bool`, `hover: bool` (DEC 1003 any-event, client sends button-less hover motion), `pixels: bool` (DEC 1016 SGR-Pixels, motion is per pixel), `row`, `col`, `rows`, `cols`; focused pane reporting state and composed-grid pane rectangle, sent when it changes | R85, R86 |
 | `UploadResult` | `id: u32`, `ok: bool`, `message: String` | R22, R23 |
 
 Control connections (not attached viewers; never counted or stored as viewers; no `Full`/`Cells` stream):
@@ -569,21 +574,26 @@ text to the system clipboard via the platform clipboard (R64, R89). Clicking any
 `FocusPane` so focus and keyboard routing move to that pane (R85); left-clicking a visible tab
 label in the status row sends the same message and the daemon selects that tab (R85). When the
 focused terminal
-enables mouse reporting, the client forwards left/right/middle buttons, drag motion, modifiers and
-wheel events (`Mouse`) and the daemon encodes them with libghostty's mouse encoder in the
-terminal's active format; otherwise native drag selection and wheel scrollback remain, and
-Shift-drag keeps selection while reporting is active (R86). Native keyboard input supports
+  enables mouse reporting, the client forwards left/right/middle buttons, drag motion, modifiers and
+  wheel events (`Mouse`) with sub-cell pixel offsets, plus button-less hover motion when DEC 1003
+  any-event tracking is active (per cell for cell formats, per pixel for SGR-Pixels); the daemon
+  encodes them with libghostty's mouse encoder in the terminal's active format; otherwise native
+  drag selection and wheel scrollback remain, and Shift suppresses hover and keeps selection while
+  reporting is active (R86). Native keyboard input supports
 printable UTF-16/Unicode including surrogate pairs and AltGr, control/Alt chords, navigation and
 function keys, and the copy/paste shortcuts `ctrl+shift+c`/`ctrl+insert` and
 `ctrl+v`/`ctrl+shift+v`/`shift+insert` (R89).
 
 Upload capture (R21, R23) lives only in the native client (TUI has no upload capability): Windows
-`WM_DROPFILES` drop and `CF_HDROP`/`CF_DIB` clipboard; later GTK4 file-list drag + clipboard
-file/image and macOS drag types + `NSPasteboard`. Local drops and `CF_HDROP` file-list pastes send
-`PastePaths` and insert shell-quoted local paths (R88); any regular file (documents, images,
-plaintext) dropped or pasted while attached to a remote SSH target is uploaded (R21). Clipboard
-images are encoded to PNG with the `png` crate and named `pasted-image-<unix_ms>.png`; file names
-are the source basename. Default upload limit is 20 MiB (`upload.max_mb` configurable, 1..=4096);
+`WM_DROPFILES` drop, `CF_HDROP` file lists and registered `PNG`/`CF_DIB`/`CF_DIBV5` clipboard
+images; later GTK4 file-list drag + clipboard file/image and macOS drag types + `NSPasteboard`.
+Local drops and `CF_HDROP` file-list pastes send `PastePaths` and insert shell-quoted local paths
+(R88); a local clipboard image is written exclusively to the system temp directory as
+`pasted-image-<unix_ms>.png` and its path is inserted the same way; any regular file (documents,
+images, plaintext) or clipboard image dropped or pasted while attached to a remote SSH target is
+uploaded (R21). Clipboard images are encoded/decoded as PNG (24/32-bit BI_RGB and bitfield DIBs
+included) with the `png` crate and named `pasted-image-<unix_ms>.png`; file names are the source
+basename. Default upload limit is 20 MiB (`upload.max_mb` configurable, 1..=4096);
 failures show `upload failed: <detail>` in a native dialog and never inject text (R23, R80).
 Clipboard text paste sends `Paste`, so the daemon bypasses the keymap and frames it with bracketed
 paste only when the focused terminal enabled mode 2004 (R87).

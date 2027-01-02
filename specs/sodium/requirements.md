@@ -571,10 +571,11 @@ focused terminal has bracketed paste mode enabled.
 
 ### R88 — Local drop and clipboard path insertion
 
-WHEN files or directories are dropped, or a file list is pasted from the clipboard, on the native
-client in a local session
-THE SYSTEM SHALL insert their shell-quoted local paths into the focused pane; in a remote SSH
-session files still upload per R21–R25.
+WHEN files or directories are dropped, a file list is pasted from the clipboard, or a clipboard
+image is pasted, on the native client in a local session
+THE SYSTEM SHALL insert their shell-quoted local paths into the focused pane (a clipboard image
+as a newly written `pasted-image-<unix_ms>.png` temp file); in a remote SSH session files and
+clipboard images still upload per R21–R25.
 
 ### R89 — Native keyboard input
 
@@ -602,7 +603,7 @@ leave all running settings unchanged.
 | built-in AI agents, agent orchestration, prompt/chat panes, workflow dashboards, cloud accounts, sync | sodium is deliberately not an agentic terminal multiplexer; the brief forbids AI/cloud features and clutter |
 | describing or marketing sodium as an agentic terminal multiplexer | the product is simple and capable, not an agent harness |
 | sidebars, drawers, separate status bars/HUD, dashboards, session badges, a persistent session list | the brief requires zero session indicators; sessions are addressed by name; configured widgets live only in the single cell status/tab row |
-| local file upload or copy | local drops and file-list pastes insert shell-quoted paths (R88); only remote SSH targets upload (R21) |
+| local file upload | local drops, file-list pastes and pasted clipboard images insert shell-quoted local paths (R88); only remote SSH targets upload (R21) |
 | independent per-viewer active tab/window (grouped sessions) | viewers of one session share its state; separate views are separate sessions. Multiple viewers of one session are supported per `specs/multi-client-attach` |
 | session resurrection after a daemon/server restart or machine reboot | that restart or reboot ends the processes; no tabs, processes, layouts, scrollback or terminal contents are restored from disk (R47) |
 | manual split-direction commands | panes auto-split BSP-style from the single new-pane action; tiled pane `resize-pane`/`swap-pane` are specified in `specs/pane-resize-swap`, and zoom/floating panes in `specs/pane-zoom-floating` |

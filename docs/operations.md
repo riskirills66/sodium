@@ -8,11 +8,12 @@ database, or touches production.
 
 - Root `Cargo.toml` is a virtual workspace with six crates under `crates/`:
   `sodium-ghostty-sys`, `sodium-proto`, `sodium-core`, `sodium-tui`, `sodium-gui`,
-  `sodium-cli`. All are version `0.1.0` for the v0.1 release.
-- Binaries: `sodium` (`crates/sodium-cli/src/main.rs`) and `sodiumd`
+  `sodium-cli`. All are version `0.5.1`.
+- Binaries: `sodium` (`crates/sodium-cli/src/main.rs`), `sodium-gui`
+  (`crates/sodium-cli/src/bin/sodium_gui.rs`) and `sodiumd`
   (`crates/sodium-cli/src/bin/sodiumd.rs`). Build output is `target/` (ignored):
-  `target/debug/...` and `target/release/sodium` / `target/release/sodiumd` (`.exe` on
-  Windows).
+  `target/debug/...` and `target/release/sodium` / `target/release/sodium-gui` /
+  `target/release/sodiumd` (`.exe` on Windows).
 - `crates/sodium-ghostty-sys/vendor/ghostty` is the pinned Ghostty submodule used to build
   libghostty-vt (see **Prerequisites**).
 - Runtime state lives in the daemon's memory only. There are no databases, session files,
@@ -35,20 +36,63 @@ database, or touches production.
 - **SSH** uses the user's own `ssh` binary on `PATH`; `sodium` never stores or handles
   credentials. Access control is the OS user on the local socket/named pipe and SSH
   authentication remotely.
-- **Bun** is needed only for the loop scripts/tests (`package.json`), not to run `sodium`.
+- **Bun 1.4** and **Inno Setup 6** are needed for the loop scripts/tests and Windows packaging
+  (`bun run build`), not to install or run `sodium`. Install Inno Setup with
+  `winget install -e --id JRSoftware.InnoSetup`; the build script also checks
+  `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`, Program Files and `PATH`.
 
 ## Building and deploying
 
-No package or deploy target yet; a release is the pair of binaries built from the exact commit.
+A release is built from the exact commit. On Windows, `bun run build` builds the release binaries,
+compiles the Inno Setup installer and packages a portable ZIP; Linux and macOS release the raw
+binaries. `bun run build` needs Bun 1.4, Inno Setup 6 and the Windows built-in `tar.exe`; end users
+need none of them.
 
 1. Run `bash scripts/check_gate.sh` on the exact commit being deployed; expected final line:
    `all checks passed`.
-2. Ensure the submodule is initialized, then build:
-   `cargo build --release` (with `ZIG=<path>` if needed).
+2. Ensure the submodule is initialized. On Windows run `bun run build` (with `ZIG=<path>` if
+   needed); it runs `cargo build --release`, then writes:
+   - `dist\sodium-<version>-windows-x86_64-setup.exe` using `windows\sodium.iss`
+   - `dist\sodium-<version>-windows-x86_64-portable.zip`
 3. Smoke-test using **Smoke tests** below.
 
-Versioning is `0.1.0` across the workspace crates for v0.1. Version lives in each crate's
-`Cargo.toml`.
+Versioning is `0.5.1` across the workspace crates and lives in each crate's `Cargo.toml`.
+Minor bumps for new features, patch for fixes, bug fixes, refactors and compatibility additions;
+major is human-only.
+
+### Windows install and uninstall
+
+The release produces two artifacts under `dist\`:
+
+- `sodium-<version>-windows-x86_64-setup.exe` — standalone Inno Setup installer and uninstaller.
+  It requires no Bun, Node or PowerShell on the target machine.
+- `sodium-<version>-windows-x86_64-portable.zip` — contains `sodium.exe`, `sodium-gui.exe`,
+  `sodiumd.exe`, `sodium.ico`, `README.txt`, `VERSION`, `LICENSE` and
+  `THIRD_PARTY_NOTICES.txt` in one folder.
+- All Windows executables carry `VERSIONINFO` resources (product/file version, description,
+  company, copyright, original filename, repository URL); the setup EXE carries the same
+  version and copyright metadata and displays the MIT license page before installation.
+
+Installer behavior:
+
+- **Install:** run the setup EXE (no administrator rights). It installs to
+  `%LOCALAPPDATA%\Programs\sodium`, adds that directory to the current user's `PATH` once
+  (preserving existing raw entries), creates
+  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\sodium.lnk` targeting `sodium-gui.exe` with
+  `sodium.ico` and working directory `%USERPROFILE%`, registers an uninstall entry in Settings >
+  Apps, and broadcasts the environment change. Inno Setup prompts to close running sodium files
+  before replacing them.
+- **Update:** close every sodium window and session, then run the new setup EXE. The same AppId
+  updates the existing per-user install without duplicating the `PATH` entry or shortcut.
+- **Uninstall:** use Settings > Apps > sodium. The uninstaller removes the install directory,
+  shortcut, `PATH` entry and uninstall registration. Config and local Lua files in
+  `%APPDATA%\sodium` are kept; delete that folder manually for a full cleanup.
+- **Portable:** unzip and run `sodium-gui.exe` or `sodium.exe` from the extracted folder. It does
+  not modify `PATH`, Start Menu or Settings > Apps; config still lives in `%APPDATA%\sodium`.
+ - **Launch:** Start Menu `sodium` or `sodium-gui` opens the native window; in a terminal use
+  `sodium` (TUI) or `sodium --gui`. A launched daemon inherits the launch directory, except when
+  started from its own program directory (Start Menu shortcut or portable EXE launch), where it
+  starts in the user's home directory instead.
 
 ## Running
 
@@ -81,8 +125,10 @@ Local endpoint:
   existing terminal (Explorer/shortcut) also opens the native GUI. `--tui` and `--gui` are mutually
   exclusive. On Windows, desktop shortcuts launch `sodium-gui.exe`, a GUI-subsystem binary, so no
   console window is created at all; `sodium --gui` remains the entry point from a terminal.
-- **Inside a native GUI:** every pane shell receives `SODIUM=1`, `SODIUM_SESSION=<session>` and
-  `SODIUM_PANE=<pane-id>`. Running `sodium [attach] [--ssh <target>] [<session>]` in that pane
+- **Inside a native GUI:** every pane shell receives `SODIUM=1`, `SODIUM_SESSION=<session>`,
+  `SODIUM_PANE=<pane-id>` and `KITTY_WINDOW_ID=<daemon-pid<<32|pane-id>`, with launcher
+  `TERM_PROGRAM`/`TERM_PROGRAM_VERSION` removed so Kitty-graphics clients detect image support
+  through `KITTY_WINDOW_ID`. Running `sodium [attach] [--ssh <target>] [<session>]` in that pane
   from the same machine sends a local switch request to the GUI attached to `SODIUM_SESSION`;
   the GUI attaches the target session in the same window and the command exits immediately. If
   the target is the current session the command is a successful no-op; if it is busy or fails,
@@ -165,7 +211,7 @@ unchanged; an invalid client config shows the error and keeps the previous clien
 |`colors.foreground`|string|`"#e5e5e5"`|`#rrggbb`.|
 |`colors.background`|string|`"#000000"`|`#rrggbb`.|
 |`colors.cursor`|string|`"#ffffff"`|`#rrggbb`.|
-|`colors.selection`|string|`"#44475a"`|`#rrggbb`; native drag selection highlight.|
+|`colors.selection`|string|`"#44475a"`|`#rrggbb`; selection highlight for native drag and copy mode.|
 |`colors.unfocused_dim`|float|`0.45`|finite, `0.0..=1.0`; `0.0` disables unfocused-pane dimming, `1.0` blends fully to `colors.background`. Daemon marks unfocused pane cells with DIM; native blends colors, TUI forwards SGR 2.|
 |`background.opacity`|float|`1.0`|finite, `0.0..=1.0`; `0.0` fully transparent, `1.0` opaque.|
 |`tabs.position`|string|`"top"`|`top` or `bottom`.|
@@ -199,7 +245,17 @@ Windows). If it resolves, it is used. If absent or unresolvable, fallback order:
 A configured shell that falls back logs `warning: configured shell '<value>' not found; using
 '<path>'` on daemon stderr and new terminals start normally. If no candidate exists, terminal
 start fails with `no usable shell found` and the session/tabs are unchanged. Shells start with no
-arguments in the daemon's current directory; the daemon always sets `TERM=xterm-256color` and
+arguments, except `pwsh`/`powershell`, which sodium launches with `-NoExit -Command` to wrap the
+prompt and emit OSC 9;9 for its current filesystem location: PowerShell's `Set-Location` does not
+update the OS process cwd. A session's first pane starts in the daemon's current directory;
+splits, floating panes and new tabs start in the focused pane's directory. A shell OSC 7/OSC 9;9
+cwd wins when it differs from the shell's OS process cwd (the shell moved with `cd`/`Set-Location`);
+otherwise the deepest live descendant process cwd on Windows (a foreground app), else the OSC or
+live shell cwd, else the pane's starting directory. An unknown or gone directory falls back to the
+daemon's current directory. When the daemon is started from its own program directory
+(the installed Start Menu shortcut or a portable EXE launch), it starts in the user's home
+directory rather than the program directory; terminal launches keep that terminal's directory.
+The daemon always sets `TERM=xterm-256color` and
 `COLORTERM=truecolor` and removes `NO_COLOR` for panes, so the launcher environment of the
 daemon cannot suppress color inside them.
 
@@ -226,14 +282,19 @@ Kinds are client-side (`sodium-core::keymap`), so local bindings work over SSH. 
 |`new-floating-pane`|`leader f`|
 |`detach`|`leader d`|
 |`command-prompt`|`leader :`|
+|`copy-mode`|`leader [`|
+|`scroll-up`, `scroll-down`|`leader ctrl+u`, `leader ctrl+d`|
+|`scroll-top`, `scroll-bottom`|`leader g`, `leader G`|
 
 Overriding `keys.bind.<action>` replaces only that action; missing actions keep their defaults.
 Reduced chord grammar:
 
-- A chord is `[modifier+]…key`, case-insensitive. Modifiers are `ctrl`, `alt`, `shift` only.
-  The key is an ASCII letter/digit or a named key: `enter`, `tab`, `backspace`, `escape`,
-  `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`,
-  `delete`, `f1`–`f12`.
+- A chord is `[modifier+]…key`. Modifiers and named keys are case-insensitive, and a single
+  letter/digit key is matched without case except that an uppercase single ASCII letter leader
+  second key means `shift` plus that letter (`leader G` = `leader shift+g`). Modifiers are
+  `ctrl`, `alt`, `shift` only. The key is an ASCII letter/digit or a named key: `enter`, `tab`,
+  `backspace`, `escape`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`,
+  `pagedown`, `insert`, `delete`, `f1`–`f12`.
 - A direct chord must include `ctrl` or `alt`, be a function key, or be `shift` plus a navigation
   key (`up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`);
   `shift` alone with a letter/digit/text key is rejected. No `super` modifier and no direct
@@ -314,7 +375,7 @@ malformed/unsupported directives are config errors:
 |`#{session}`|Attached session name.|
 |`#{tab}`, `#{tab_index}`, `#{tab_title}`|Active tab label (`index` or `index:title`), 1-based index, title; in tab formats `#{index}` and `#{title}` are per-tab aliases (`title` falls back to the index when empty).|
 |`#{user}`, `#{host}`|`USERNAME`/`USER` (fallback `user`), `COMPUTERNAME`/`HOSTNAME` (fallback `host`).|
-|`#{cwd}`|Focused pane's working directory: live OS process cwd where available (Linux `/proc`, Windows PEB for cmd/Unix shells), falling back to the initial daemon cwd; OSC 7 (`file://…`) or OSC 9;9 sequences emitted by the shell override it. PowerShell's `Set-Location` does not update the Windows process cwd, so without a prompt emitting OSC 7 it stays at the starting directory; shows `-` when empty.|
+|`#{cwd}`|Focused pane's working directory: OSC 7 (`file://…`) or OSC 9;9 emitted by the shell wins, else the deepest live descendant process cwd on Windows (so an app launched after PowerShell `cd` reports that directory) or the live OS process cwd on Linux, else the pane's starting directory. Sodium wraps `pwsh`/`powershell` prompts to emit OSC 9;9 on every prompt because `Set-Location` does not update the OS cwd; other shells rely on their own OSC integration and OS cwd. Shows `-` when empty.|
 |`#{git_branch}`|`git` branch in that cwd (`HEAD` when detached, `-` outside a repo).|
 |`#{git_status}`|`clean`, `dirty`, or `-` outside a repo.|
 |`#{git_dirty}`|`*` when dirty, else empty.|
@@ -454,7 +515,7 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
   updates only that viewer's reported size, and when the active viewer leaves, the most recently
   active remaining viewer becomes the size owner. Detaching or losing one connection leaves
   processes, tabs, scrollback and terminal contents running for the other viewers until the
-  daemon or session ends. Wire protocol version 10 rejects any other client version with
+  daemon or session ends. Wire protocol version 17 rejects any other client version with
   `unsupported protocol version <n>` and leaves the session and attached viewers unchanged; the
   former session-busy attach error is removed, so attach never rejects a live session.
 - **Tabs** are ordered starting at 1 and shown on one cell-rendered status/tab row (always
@@ -596,8 +657,10 @@ attached viewer receives view frames; control connections receive results only.
   SGR/truecolor.
  - **Native (v0.1 Windows):** handshake completes before the window opens. A minimal Win32 window
   with only the standard title bar is drawn with Win32 GDI from the daemon's composed cell frames;
-  the title bar, Alt+Tab and taskbar use the embedded Rosé Pine `>_` icon shipped in
-  `crates/sodium-gui/assets/` (`WM_SETICON` small/big sizes 16/24/32/48/256). `chrome.padding`
+  the title bar text follows the active tab's effective title (explicit rename, else automatic
+  OSC 0/2/shell title, else `sodium`); the title bar, Alt+Tab and taskbar use the embedded Rosé
+  Pine `>_` icon shipped in `crates/sodium-gui/assets/` (`WM_SETICON` small/big sizes
+  16/24/32/48/256). `chrome.padding`
   insets the rendered grid from the client edges by that many pixels (background colour fills the
   gap; grid size, mouse mapping, selection, cursor and Kitty images shift with it); the TUI ignores
   this client-only setting;
@@ -630,25 +693,69 @@ attached viewer receives view frames; control connections receive results only.
   `WM_SYSKEYDOWN`; AltGr text is delivered once through `WM_CHAR`. `ctrl++`/`ctrl+-` zoom the
   client temporarily. While the command prompt is open, printable keys edit its one-line buffer
   instead of reaching the pane, and Enter/Escape/Backspace/Ctrl+C control the prompt.
-- **Mouse selection and copy:** dragging selects visible terminal cells within one pane (not the
-  tab bar or dividers) and highlights them with `colors.selection`. `ctrl+shift+c` and
-  `ctrl+insert` copy the selected text to the system clipboard. Typing any non-copy key or
-  pasting dismisses the selection immediately; copy shortcuts keep it. Clicking any pane focuses
-  it (`FocusPane`), moving keyboard routing there. Left-clicking a visible tab label in the
-  status row selects that tab; clicking the active tab, left/right status text, separators or
-  blanks does nothing.
+- **Mouse selection and copy:** dragging selects terminal cells within one pane (not the tab bar
+  or dividers) and highlights them with `colors.selection`. Selection endpoints are absolute
+  scrollback lines plus composed-grid columns, using the pane rectangles and scroll views sent
+  in `PaneViews`; wheeling the pane while holding the selection button extends or shrinks the
+  moving end by the lines actually scrolled, so a selection can span several scrollback screens.
+  `ctrl+shift+c` and `ctrl+insert` send the ordered range in `CopySelection`; the daemon extracts
+  it from the focused pane's scrollback (trailing blanks trimmed per line) and replies `Yanked`,
+  which the native client writes to the system clipboard. Typing any non-copy key or pasting
+  dismisses the selection immediately; copy shortcuts keep it. Clicking any pane focuses it
+  (`FocusPane`), moving keyboard routing there. Left-clicking a visible tab label in the status
+  row selects that tab; clicking the active tab, left/right status text, separators or blanks
+  does nothing.
 - **Mouse wheel and reporting:** when the focused terminal application has enabled mouse
   reporting, the native client forwards left/right/middle buttons, drag motion, modifiers and
-  wheel events as `Mouse`; the daemon encodes them with libghostty's mouse encoder in the
-  terminal's active format (SGR, X10, UTF-8, URXVT or SGR-pixels). Otherwise wheel scrolls the
-  focused pane's scrollback, and drag selects text. Shift-drag keeps native selection while
-  reporting is active. `MouseTracking` tells the client when the focused pane reports mouse input.
-- **Paste:** `ctrl+v`, `ctrl+shift+v` and `shift+insert` paste clipboard text as a `Paste` message;
+  wheel events as `Mouse`, including the pointer's pixel offset inside the cell; the daemon
+  encodes them with libghostty's mouse encoder in the terminal's active format (SGR, X10, UTF-8,
+  URXVT or SGR-pixels), so SGR-Pixels reports the exact pointer pixel. On DEC 1003 any-event
+  tracking the client also sends button-less hover motion (per cell for cell formats, per pixel
+  for SGR-Pixels); in normal tracking hover motion is not sent. Shift suppresses hover motion and
+  keeps selection reachable. Otherwise wheel scrolls the
+  focused pane's scrollback, and drag selects text; wheeling while a drag is active extends or
+  shrinks the selection by the lines actually scrolled. Shift-drag keeps native selection while
+  reporting is active. `MouseTracking` tells the client when the focused pane reports mouse input
+  and whether any-event hover or SGR-Pixels reporting is active;
+  `PaneLayout` carries every visible pane's inner rectangle in composed cells, so click focus and
+  native drag selection use the daemon's layout instead of inferring dividers from rendered
+  glyphs (application box-drawing output and `border_lines = "double"` cannot confuse hit tests).
+  `PaneViews` also reports each pane's absolute view top and scrollback length for content-anchored
+  selection highlighting and cleanup across scrollback.
+- **Keyboard scrolling:** in normal mode `scroll-up` / `scroll-down` (`leader ctrl+u` /
+  `leader ctrl+d`) move the focused pane's per-viewer view up/down by half its visible height,
+  `scroll-top` (`leader g`) jumps to the oldest line, and `scroll-bottom` (`leader G`) returns to
+  the live bottom. Like wheel scrolling, keyboard scrolling never resizes the session or changes
+  the active size-owner viewer and does not affect copy mode's own `ctrl+u`/`ctrl+d`/`g`/`G`
+  cursor actions. After a scroll action, modified scroll chords stay latched without the leader:
+  after `leader ctrl+d`, repeated `ctrl+d` scrolls down and `ctrl+u` scrolls up until another
+  key or leader sequence. Input and view changes keep their existing scroll resets.
+ - **Paste:** `ctrl+v`, `ctrl+shift+v` and `shift+insert` paste clipboard text as a `Paste` message;
   the daemon bypasses the keymap and wraps the payload in `ESC[200~`…`ESC[201~` only when the
   focused terminal enabled bracketed paste (mode 2004). A clipboard file list (`CF_HDROP`) pastes
-  shell-quoted local paths.
-- **TUI:** selection, clipboard and mouse reporting stay with the host terminal; no custom
-  selection UI exists.
+  shell-quoted local paths; a clipboard image is decoded to PNG and either uploaded (remote SSH)
+  or written to an exclusive `pasted-image-<unix_ms>.png` in the system temp directory and
+  pasted as its shell-quoted local path.
+- **Copy mode and yank:** `copy-mode` (default `leader [`, overridable as `keys.bind.copy-mode`)
+  enters a per-viewer vi copy mode on the focused pane. The copy cursor is a block cursor over
+  the pane's history; arrows or `h`/`j`/`k`/`l` move, `PageUp`/`PageDown` or `Ctrl+B`/`Ctrl+F`
+  page, `Ctrl+U`/`Ctrl+D` half-page, `g`/`G` jump to the oldest/newest line, `H`/`M`/`L` to the
+  top/middle/bottom of the view, `0`/`$`/`Home`/`End` to the line start/end, and `w`/`e`/`b` to
+  the start of the next word, end of the current/next word, or start of the current/previous
+  word (vi-like alphanumeric/underscore and punctuation runs across lines). While any viewer has
+  copy mode active on a pane, that pane's PTY output is paused so the terminal grid and
+  scrollback stay frozen; leaving the last copy mode on the pane resumes pumping and drains
+  buffered output. `v` or `Space`
+  begins a character selection, `V` a linewise selection, and `Ctrl+V` toggles rectangular
+  selection (or starts one); moving extends the selection and `Escape` clears it before a second
+  `Escape` exits. `y` or `Enter` yanks the selection and exits (no selection is a no-op); `q` or
+  `Ctrl+C` cancels. Character and linewise yanks trim trailing blank cells per line and join
+  with `\n`; rectangular yanks preserve the selected column width, padding blank cells with
+  spaces. The selection uses `colors.selection`. The native client writes the text to the system
+  clipboard; the TUI emits an OSC 52 clipboard sequence. Copy-mode keys never reach the pane, and
+  tab/pane focus/layout/size changes cancel copy mode for that viewer only.
+- **TUI:** mouse selection, clipboard paste and mouse reporting stay with the host terminal;
+  keyboard copy mode is rendered in the TUI grid and uses OSC 52 for yank (best effort).
 
 ## Uploads and local path drops
 
@@ -656,13 +763,16 @@ Upload capture lives only in the native client; TUI has no upload capability. Lo
 file-list pastes insert shell-quoted paths (`PastePaths`) into the focused pane; files dropped or
 pasted while attached to a remote SSH target upload as before.
 
-- Windows capture: `WM_DROPFILES` file drops, clipboard `CF_HDROP` file lists and `CF_DIB`
-  clipboard bitmaps (encoded to PNG with `png` and named `pasted-image-<unix_ms>.png`). Local
-  file/directory drops and `CF_HDROP` pastes inject quoted local paths, wrapped in bracketed paste
-  when enabled. Remote file drops and pastes use the source file's basename. Any regular file is
-  accepted: documents, images or plaintext up to the daemon's size limit; directories and
-  unreadable files are rejected for uploads. Clipboard text paste is sent as `Paste` and bypasses
-  the keymap.
+- Windows capture: `WM_DROPFILES` file drops, clipboard `CF_HDROP` file lists, registered `PNG`
+  clipboard images and `CF_DIB`/`CF_DIBV5` clipboard bitmaps (24/32-bit BI_RGB or bitfield masks,
+  encoded to PNG with `png` and named `pasted-image-<unix_ms>.png`). Local file/directory drops
+  and `CF_HDROP` pastes inject quoted local paths, wrapped in bracketed paste when enabled, and a
+  local clipboard image is written exclusively to the system temp directory (same name, suffix
+  on collision) and its quoted path is injected the same way. Remote file drops, file-list
+  pastes and clipboard image pastes upload and use the source basename or
+  `pasted-image-<unix_ms>.png`. Any regular file is accepted: documents, images or plaintext up
+  to the daemon's size limit; directories and unreadable files are rejected for uploads.
+  Clipboard text paste is sent as `Paste` and bypasses the keymap.
 - The daemon (`sodium-core::upload`) creates `upload.remote_dir` if missing, streams chunks to an
   exclusive temp file `.sodium-upload-<random>` (`create_new(true)`), hashes with SHA-256, counts
   bytes, and rejects declared or received size over `upload.max_mb * 1,048,576` before writing
@@ -728,11 +838,14 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
 4. **Native (Windows):** `sodium-gui` (or `sodium --gui` from a terminal, or the Start Menu
    shortcut) opens the minimal Win32 window with standard title bar; `chrome.enabled = false`
    hides decorations;
-   verify configured colours/font/opacity, drag selection with `ctrl+shift+c`/`ctrl+insert`,
+   verify configured colours/font/opacity, copy mode (`ctrl+b [` then `w`/`e`/`b`,
+   `v`/`V`/`ctrl+v`, `y` copies to the clipboard; pane output pauses while copy mode is active),
+   drag selection with `ctrl+shift+c`/`ctrl+insert`,
    click-to-focus between panes, wheel scrollback, mouse reporting to an app that enables mode
-   1002/1006, `ctrl+v`/`shift+insert` bracketed paste, local file drop/file-list paste inserting
-   quoted paths, Kitty image alignment while scrolling, and remote drop/paste upload over
-   `--ssh`. Verify unfocused panes are dimmed, the status row shows configured `#{user}` /
+   1002/1006, `ctrl+v`/`shift+insert` bracketed paste, local file drop/file-list paste and
+   clipboard image paste inserting quoted paths, Kitty image alignment while scrolling, and remote
+   drop/paste upload over `--ssh`. Verify unfocused panes are dimmed, the status row shows
+   configured `#{user}` /
    `#{git_branch}` / `#{git_status}` widgets, and `ctrl+b :` opens the prompt (try `rename-tab
    build` and `rename-session work`; Esc/Ctrl+C cancels). In a pane run `sodium <other-session>`:
    the same window switches to that session and the command exits; exiting/detaching it returns

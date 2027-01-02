@@ -2,20 +2,23 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use tokio::sync::Notify;
+
 use sodium_ghostty_sys::InitError;
 use sodium_proto::{
-    CellMetrics, Mods, MouseAction, MouseButton, MouseTracking, PaneResizeDirection,
-    PaneSwapDirection, ViewportMetrics,
+    CellMetrics, CopyModeAction, MouseEvent, MouseTracking, PaneResizeDirection, PaneSwapDirection,
+    PaneView, ViewportMetrics,
 };
 
 use crate::compositor::{
     self, ComposeOptions, ComposeParams, ComposedGrid, PaneSnapshot, content_rect,
 };
 use crate::config::{BorderLines, Config, Rgb, TabsPosition};
+use crate::copy_mode::{CopyMode, CopyModeEffect};
 use crate::graphics::GraphicsStore;
 use crate::layout::{LayoutError, PaneRect, Rect, placeholder_pane_id};
 use crate::pty::{PtyError, PtyPoll, PtyProcess};
@@ -135,6 +138,7 @@ pub struct Pane {
     cwd: String,
     cwd_from_osc: bool,
     osc_tail: Vec<u8>,
+    snapshot: Snapshot,
 }
 
 impl Pane {
@@ -168,6 +172,44 @@ impl Pane {
 
     pub fn cwd(&self) -> &str {
         &self.cwd
+    }
+
+    fn stored_cwd(&self) -> Option<PathBuf> {
+        (!self.cwd.is_empty()).then(|| PathBuf::from(&self.cwd))
+    }
+
+    /// OSC-reported cwd when present, else the live shell/foreground process cwd, else the pane's
+    /// start cwd.
+    fn resolved_cwd(&self) -> Option<PathBuf> {
+        if self.cwd_from_osc {
+            self.stored_cwd()
+        } else {
+            self.process_id()
+                .and_then(pane_cwd)
+                .or_else(|| self.stored_cwd())
+        }
+    }
+
+    /// Directory for a new pane or tab: a foreground child's cwd wins over the shell's stale cwd,
+    /// while a shell-reported OSC cwd wins when the shell itself changed directory.
+    fn inheritance_cwd(&self) -> Option<PathBuf> {
+        let pid = self.process_id();
+        let osc = if self.cwd_from_osc {
+            self.stored_cwd()
+        } else {
+            None
+        };
+        let stored = if self.cwd_from_osc {
+            None
+        } else {
+            self.stored_cwd()
+        };
+        select_inheritance_cwd(
+            osc,
+            pid.and_then(process_cwd),
+            pid.and_then(foreground_cwd),
+            stored,
+        )
     }
 
     fn observe_cwd(&mut self, bytes: &[u8]) {
@@ -317,6 +359,7 @@ struct PaneFactory {
     configured_shell: Option<String>,
     resolver: ShellResolver,
     next_pane_id: Arc<AtomicU32>,
+    wake: Option<Arc<Notify>>,
 }
 
 impl PaneFactory {
@@ -332,6 +375,7 @@ impl PaneFactory {
             configured_shell,
             resolver: Arc::new(resolver),
             next_pane_id: Arc::new(AtomicU32::new(0)),
+            wake: None,
         }
     }
 
@@ -359,8 +403,8 @@ impl PaneFactory {
         id: u32,
         cols: u16,
         rows: u16,
-        cell_w_px: u16,
-        cell_h_px: u16,
+        cell_metrics: CellMetrics,
+        cwd: Option<&Path>,
     ) -> Result<Pane, SessionError> {
         if cols == 0 || rows == 0 {
             return Err(SessionError::Backend(
@@ -376,16 +420,32 @@ impl PaneFactory {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let (cell_w_px, cell_h_px) = cell_metrics.pixels();
         let mut terminal = TerminalState::new(cols, rows)?;
         terminal.resize(cols, rows, cell_w_px, cell_h_px)?;
         let pane_id = id.to_string();
+        // Kitty-graphics clients (omp, yazi) detect an image-capable terminal from
+        // KITTY_WINDOW_ID when TERM_PROGRAM is unset; keep the id unique per daemon and pane.
+        let kitty_window_id = ((u64::from(std::process::id()) << 32) | u64::from(id)).to_string();
         let envs = [
             ("SODIUM", "1"),
             ("SODIUM_SESSION", session_name),
             ("SODIUM_PANE", pane_id.as_str()),
+            ("KITTY_WINDOW_ID", kitty_window_id.as_str()),
         ];
-        let pty = PtyProcess::spawn_shell_env(&resolved.path, cols, rows, &envs)?;
-        let cwd = std::env::current_dir()
+        let start_cwd = cwd
+            .filter(|path| path.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok());
+        let pty = PtyProcess::spawn_shell_env(
+            &resolved.path,
+            cols,
+            rows,
+            &envs,
+            start_cwd.as_deref(),
+            self.wake.clone(),
+        )?;
+        let cwd = start_cwd
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         Ok(Pane {
@@ -397,6 +457,7 @@ impl PaneFactory {
             cwd,
             cwd_from_osc: false,
             osc_tail: Vec::new(),
+            snapshot: Snapshot::empty(),
         })
     }
 }
@@ -463,6 +524,16 @@ impl Session {
             .collect()
     }
 
+    /// Window title for clients: the active tab's effective title, else `sodium`.
+    pub fn window_title(&self) -> String {
+        let title = self.tabs[self.active_tab].effective_title();
+        if title.is_empty() {
+            "sodium".to_string()
+        } else {
+            title.to_string()
+        }
+    }
+
     /// Rename one tab (1-based index, or the active tab when `None`).
     pub fn rename_tab(&mut self, index: Option<u16>, title: &str) -> Result<u16, SessionError> {
         let title = validate_tab_title(title)?;
@@ -481,19 +552,11 @@ impl Session {
     pub fn status_context(&self) -> StatusContext {
         let tab = &self.tabs[self.active_tab];
         let pane = self.active_pane();
-        let fallback_cwd = || (!pane.cwd.is_empty()).then(|| PathBuf::from(&pane.cwd));
-        let live_cwd = if pane.cwd_from_osc {
-            fallback_cwd()
-        } else {
-            pane.process_id()
-                .and_then(process_cwd)
-                .or_else(fallback_cwd)
-        };
         StatusContext {
             session: self.name.clone(),
             tab_index: self.active_tab as u16 + 1,
             tab_title: tab.effective_title().to_string(),
-            cwd: live_cwd,
+            cwd: pane.resolved_cwd(),
             user: current_user(),
             host: current_host(),
         }
@@ -839,12 +902,20 @@ impl Session {
         let Some(rect) = rect else {
             return MouseTracking::default();
         };
-        let enabled = self
-            .panes
-            .get(&focused)
-            .is_some_and(|pane| pane.terminal.mouse_tracking());
+        let (enabled, hover, pixels) =
+            self.panes
+                .get(&focused)
+                .map_or((false, false, false), |pane| {
+                    (
+                        pane.terminal.mouse_tracking(),
+                        pane.terminal.mouse_hover(),
+                        pane.terminal.mouse_pixels(),
+                    )
+                });
         MouseTracking {
             enabled,
+            hover: enabled && hover,
+            pixels: enabled && pixels,
             row: rect.y,
             col: rect.x,
             rows: rect.height,
@@ -853,14 +924,16 @@ impl Session {
     }
 
     /// Encode and deliver a mouse event to the focused pane when it enabled mouse reporting.
-    pub async fn mouse_input(
-        &mut self,
-        action: MouseAction,
-        button: Option<MouseButton>,
-        mods: Mods,
-        row: u16,
-        col: u16,
-    ) -> Result<(), SessionError> {
+    pub async fn mouse_input(&mut self, event: MouseEvent) -> Result<(), SessionError> {
+        let MouseEvent {
+            action,
+            button,
+            mods,
+            row,
+            col,
+            offset_x_px,
+            offset_y_px,
+        } = event;
         let focused = self.active_pane_id();
         let area = self.content_rect();
         if let Some((outer, _)) = self.tabs[self.active_tab].floating_rects(area)
@@ -897,6 +970,8 @@ impl Session {
                 row: row - rect.y,
                 cell_w_px,
                 cell_h_px,
+                offset_x_px,
+                offset_y_px,
             },
         );
         if !bytes.is_empty() {
@@ -933,14 +1008,233 @@ impl Session {
         Ok(())
     }
 
+    /// Start copy mode on the focused pane, from the viewer's current scroll top or the
+    /// terminal cursor when at the live bottom.
+    pub fn start_copy_mode(&mut self, view_top: Option<usize>) -> Result<CopyMode, SessionError> {
+        let pane_id = self.active_pane_id();
+        let session = self.name.clone();
+        let pane = self
+            .panes
+            .get_mut(&pane_id)
+            .ok_or(SessionError::PaneNotFound {
+                pane: pane_id,
+                session,
+            })?;
+        let snapshot = pane
+            .terminal_mut()
+            .snapshot()
+            .map_err(|error| SessionError::Backend(error.to_string()))?;
+        let rows = snapshot.rows.max(1);
+        let cols = snapshot.cols.max(1);
+        let scrollback = snapshot.scrollback_rows;
+        let (cursor_line, cursor_col, view_top) = match view_top {
+            Some(top) => {
+                let top = top.min(scrollback);
+                (top, 0, top)
+            }
+            None => {
+                let row = usize::from(snapshot.cursor.row.min(snapshot.rows.saturating_sub(1)));
+                let col = usize::from(snapshot.cursor.col.min(snapshot.cols.saturating_sub(1)));
+                (scrollback.saturating_add(row), col, scrollback)
+            }
+        };
+        Ok(CopyMode::new(
+            pane_id,
+            rows,
+            cols,
+            cursor_line,
+            cursor_col,
+            view_top,
+        ))
+    }
+
+    /// Apply one copy-mode action to the pane's terminal, reading word rows on demand.
+    pub fn copy_mode_action(
+        &mut self,
+        copy: &mut CopyMode,
+        action: CopyModeAction,
+    ) -> Result<CopyModeEffect, SessionError> {
+        let session = self.name.clone();
+        let pane = self
+            .panes
+            .get_mut(&copy.pane_id)
+            .ok_or(SessionError::PaneNotFound {
+                pane: copy.pane_id,
+                session,
+            })?;
+        let scrollback = pane
+            .terminal_mut()
+            .scroll_metrics()
+            .map(|(scrollback, _)| scrollback)
+            .map_err(|error| SessionError::Backend(error.to_string()))?;
+        Ok(copy.apply(action, scrollback, |line| {
+            pane.terminal_mut().snapshot_line(line).unwrap_or_default()
+        }))
+    }
+
+    pub fn copy_mode_text(&mut self, copy: &CopyMode) -> Result<String, SessionError> {
+        let Some((first, last)) = copy.selection_line_range() else {
+            return Ok(String::new());
+        };
+        let session = self.name.clone();
+        let pane = self
+            .panes
+            .get_mut(&copy.pane_id)
+            .ok_or(SessionError::PaneNotFound {
+                pane: copy.pane_id,
+                session,
+            })?;
+        let rows = pane
+            .terminal_mut()
+            .snapshot_row_range(first, last)
+            .map_err(|error| SessionError::Backend(error.to_string()))?;
+        Ok(copy.extract_text(&rows, first))
+    }
+
+    /// Extract a native drag selection from the focused pane: absolute inclusive line range,
+    /// terminal-relative column bounds, trailing blanks trimmed per line.
+    pub fn selection_text(
+        &mut self,
+        first_line: usize,
+        first_col: usize,
+        last_line: usize,
+        last_col: usize,
+    ) -> Result<String, SessionError> {
+        if first_line > last_line {
+            return Ok(String::new());
+        }
+        let session = self.name.clone();
+        let pane_id = self.active_pane_id();
+        let pane = self
+            .panes
+            .get_mut(&pane_id)
+            .ok_or(SessionError::PaneNotFound {
+                pane: pane_id,
+                session,
+            })?;
+        let snapshot = pane
+            .terminal_mut()
+            .snapshot()
+            .map_err(|error| SessionError::Backend(error.to_string()))?;
+        let cols = usize::from(snapshot.cols);
+        let total = snapshot
+            .scrollback_rows
+            .saturating_add(usize::from(snapshot.rows));
+        if cols == 0 || total == 0 {
+            return Ok(String::new());
+        }
+        let first = first_line.min(total - 1);
+        let last = last_line.min(total - 1);
+        let max_col = cols - 1;
+        let first_col = first_col.min(max_col);
+        let last_col = last_col.min(max_col);
+        let rows = pane
+            .terminal_mut()
+            .snapshot_row_range(first, last)
+            .map_err(|error| SessionError::Backend(error.to_string()))?;
+        let mut out = String::new();
+        for (offset, row) in rows.iter().enumerate() {
+            let line = first + offset;
+            let from = if line == first { first_col } else { 0 };
+            let to = if line == last { last_col } else { max_col };
+            let mut text = String::new();
+            if from <= to {
+                for cell in row.cells.iter().take(to + 1).skip(from) {
+                    if cell.width == 0 {
+                        continue;
+                    }
+                    if cell.text.is_empty() {
+                        text.push(' ');
+                    } else {
+                        text.push_str(&cell.text);
+                    }
+                }
+            }
+            // Soft-wrapped rows continue without a newline; keep boundary blanks intact.
+            let joins_next = row.wrap && line < last;
+            if !joins_next {
+                let trimmed = text.trim_end().len();
+                text.truncate(trimmed);
+            }
+            out.push_str(&text);
+            if line < last && !row.wrap {
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
+
+    /// Visible pane rectangles with each pane's current absolute scroll view.
+    pub fn pane_views(&self) -> Vec<PaneView> {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        let geometry = tab.geometry(self.content_rect());
+        geometry
+            .panes
+            .iter()
+            .filter_map(|pane_rect| {
+                let pane = self.panes.get(&pane_rect.pane_id)?;
+                Some(PaneView {
+                    row: pane_rect.rect.y,
+                    col: pane_rect.rect.x,
+                    rows: pane_rect.rect.height,
+                    cols: pane_rect.rect.width,
+                    top: pane.snapshot.scrollbar_offset.min(u32::MAX as usize) as u32,
+                    scrollback: pane.snapshot.scrollback_rows.min(u32::MAX as usize) as u32,
+                })
+            })
+            .collect()
+    }
+
+    /// Composed-grid rectangle of the focused pane in the active tab.
+    pub fn focused_pane_rect(&self) -> Option<Rect> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let focused = tab.focused_pane_id();
+        tab.geometry(self.content_rect()).pane(focused)
+    }
+
+    /// Inner rectangles of every visible pane in the active tab, in overlay order.
+    pub fn visible_pane_rects(&self) -> Vec<Rect> {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        tab.geometry(self.content_rect())
+            .panes
+            .into_iter()
+            .map(|pane| pane.rect)
+            .collect()
+    }
+
+    /// Outer rectangle of a visible floating pane covering a non-focused tile pane.
+    pub fn copy_mode_occluder(&self) -> Option<Rect> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let floating = tab.floating_pane_id()?;
+        if floating == tab.focused_pane_id() {
+            return None;
+        }
+        tab.floating_rects(self.content_rect())
+            .map(|(outer, _)| outer)
+    }
+
     /// Compose the active tab at a viewer's absolute scroll top, restoring the shared
     /// terminal to the live bottom afterwards.
     pub fn compose_at_scroll(
         &mut self,
         scroll_top: Option<usize>,
     ) -> Result<ComposedGrid, SessionError> {
+        let mut out = ComposedGrid::empty();
+        self.compose_at_scroll_into(scroll_top, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn compose_at_scroll_into(
+        &mut self,
+        scroll_top: Option<usize>,
+        out: &mut ComposedGrid,
+    ) -> Result<(), SessionError> {
         let Some(top) = scroll_top else {
-            return self.compose();
+            return self.compose_into(out);
         };
         let focused = self.active_pane_id();
         let (scrollback_rows, _) = self
@@ -956,7 +1250,7 @@ impl Session {
                 pane.terminal.scroll_viewport(delta);
             }
         }
-        let result = self.compose();
+        let result = self.compose_into(out);
         if let Some(pane) = self.panes.get_mut(&focused) {
             pane.terminal.scroll_to_bottom();
         }
@@ -965,39 +1259,52 @@ impl Session {
 
     /// Compose the active tab into a cell grid (R9, R35, R66, R67).
     pub fn compose(&mut self) -> Result<ComposedGrid, SessionError> {
+        let mut out = ComposedGrid::empty();
+        self.compose_into(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn compose_into(&mut self, out: &mut ComposedGrid) -> Result<(), SessionError> {
         self.refresh_auto_titles();
         let area = self.content_rect();
-        let tab = &self.tabs[self.active_tab];
-        let geometry = tab.geometry(area);
+        let geometry = {
+            let tab = &self.tabs[self.active_tab];
+            tab.geometry(area)
+        };
         let pane_ids: Vec<u32> = geometry.panes.iter().map(|pane| pane.pane_id).collect();
-        let mut snapshots = Vec::with_capacity(pane_ids.len());
         for pane_id in &pane_ids {
             let Some(pane) = self.panes.get_mut(pane_id) else {
                 continue;
             };
-            let snapshot = pane.terminal.snapshot()?;
-            snapshots.push((*pane_id, snapshot));
+            pane.terminal
+                .snapshot_into(&mut pane.snapshot)
+                .map_err(|error| SessionError::Backend(error.to_string()))?;
         }
         self.graphics.set_visible_panes(&pane_ids);
+        let mut removes_all = Vec::new();
         for pane_rect in &geometry.panes {
-            if let Some((_, snapshot)) = snapshots.iter().find(|(id, _)| *id == pane_rect.pane_id) {
-                let removes = self
-                    .graphics
-                    .sync_pane(pane_rect.pane_id, pane_rect.rect, snapshot);
-                self.push_graphics_removes(removes);
-            }
+            let Some(pane) = self.panes.get(&pane_rect.pane_id) else {
+                continue;
+            };
+            let removes =
+                self.graphics
+                    .sync_pane(pane_rect.pane_id, pane_rect.rect, &pane.snapshot);
+            removes_all.extend(removes);
         }
+        self.push_graphics_removes(removes_all);
         let tab = &self.tabs[self.active_tab];
         if let Some((outer, _)) = tab.floating_rects(area)
             && let Some(floating) = tab.floating_pane_id()
         {
             self.graphics.occlude_placements(outer, floating);
         }
-        let refs: Vec<PaneSnapshot<'_>> = snapshots
+        let refs: Vec<PaneSnapshot<'_>> = pane_ids
             .iter()
-            .map(|(pane_id, snapshot)| PaneSnapshot {
-                pane_id: *pane_id,
-                snapshot,
+            .filter_map(|pane_id| {
+                self.panes.get(pane_id).map(|pane| PaneSnapshot {
+                    pane_id: *pane_id,
+                    snapshot: &pane.snapshot,
+                })
             })
             .collect();
         let tab = &self.tabs[self.active_tab];
@@ -1009,7 +1316,7 @@ impl Session {
             border_lines: self.border_lines,
             pane_active_border: self.pane_active_border,
         };
-        Ok(compositor::compose_with(
+        compositor::compose_into(
             &ComposeParams {
                 cols: self.grid_cols,
                 rows: self.grid_rows,
@@ -1023,7 +1330,9 @@ impl Session {
             },
             &refs,
             &options,
-        ))
+            out,
+        );
+        Ok(())
     }
 
     /// Create a tab with one pane running the resolved shell and activate it (R5, R82).
@@ -1038,15 +1347,15 @@ impl Session {
         if area.is_empty() {
             return Err(SessionError::Layout(LayoutError::NoRoom));
         }
-        let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
         let pane_id = self.factory.allocate_pane_id()?;
+        let cwd = self.active_pane().inheritance_cwd();
         let pane = self.factory.create_pane(
             &self.name,
             pane_id,
             area.width,
             area.height,
-            cell_w_px,
-            cell_h_px,
+            self.cell_metrics,
+            cwd.as_deref(),
         )?;
         self.tabs.push(Tab::new(pane_id));
         self.panes.insert(pane_id, pane);
@@ -1073,15 +1382,15 @@ impl Session {
         if new_rect.is_empty() {
             return Err(SessionError::Layout(LayoutError::NoRoom));
         }
-        let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
         let pane_id = self.factory.allocate_pane_id()?;
+        let cwd = self.active_pane().inheritance_cwd();
         let pane = self.factory.create_pane(
             &self.name,
             pane_id,
             new_rect.width,
             new_rect.height,
-            cell_w_px,
-            cell_h_px,
+            self.cell_metrics,
+            cwd.as_deref(),
         )?;
         self.tabs[self.active_tab]
             .add_pane_with_cell_metrics(pane_id, area, split_metrics)
@@ -1105,15 +1414,15 @@ impl Session {
         if inner.is_empty() {
             return Err(SessionError::Layout(LayoutError::NoRoomFloating));
         }
-        let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
         let pane_id = self.factory.allocate_pane_id()?;
+        let cwd = self.active_pane().inheritance_cwd();
         let pane = self.factory.create_pane(
             &self.name,
             pane_id,
             inner.width,
             inner.height,
-            cell_w_px,
-            cell_h_px,
+            self.cell_metrics,
+            cwd.as_deref(),
         )?;
         self.tabs[self.active_tab]
             .add_floating_pane(pane_id, area)
@@ -1401,6 +1710,11 @@ impl SessionManager {
         })
     }
 
+    /// Wake the daemon pump when a pane's PTY produces or closes its output.
+    pub(crate) fn set_pump_wake(&mut self, wake: Arc<Notify>) {
+        self.factory.wake = Some(wake);
+    }
+
     /// Apply updated daemon-owned configuration to the manager and every live session.
     pub fn apply_config(&mut self, config: &Config, status: Arc<StatusEngine>) {
         self.factory.configured_shell = config.shell.clone();
@@ -1501,9 +1815,14 @@ impl SessionManager {
         let pane_cols = area.width.max(1);
         let pane_rows = area.height.max(1);
         let pane_id = self.factory.allocate_pane_id()?;
-        let pane = self
-            .factory
-            .create_pane(name, pane_id, pane_cols, pane_rows, 0, 0)?;
+        let pane = self.factory.create_pane(
+            name,
+            pane_id,
+            pane_cols,
+            pane_rows,
+            CellMetrics::default(),
+            None,
+        )?;
         let mut session = Session {
             name: name.to_string(),
             tabs: vec![Tab::new(pane_id)],
@@ -1882,6 +2201,127 @@ fn percent_decode(text: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+fn foreground_cwd(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_descendant_cwd(pid)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn pane_cwd(pid: u32) -> Option<PathBuf> {
+    foreground_cwd(pid).or_else(|| process_cwd(pid))
+}
+
+fn select_inheritance_cwd(
+    osc: Option<PathBuf>,
+    shell: Option<PathBuf>,
+    foreground: Option<PathBuf>,
+    stored: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(osc) = osc {
+        if shell.as_deref().is_some_and(|shell| !same_cwd(shell, &osc)) {
+            return Some(osc);
+        }
+        return foreground.or(Some(osc));
+    }
+    foreground.or(shell).or(stored)
+}
+
+fn same_cwd(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn select_descendant_cwd(
+    root: u32,
+    entries: &[(u32, u32)],
+    mut read_cwd: impl FnMut(u32) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut visited = vec![root];
+    let mut pending = vec![(root, 0usize)];
+    let mut best: Option<(usize, PathBuf)> = None;
+    let mut checked = 0usize;
+    while let Some((parent, depth)) = pending.pop() {
+        for &(entry_parent, child) in entries {
+            if entry_parent != parent || visited.contains(&child) {
+                continue;
+            }
+            visited.push(child);
+            let next_depth = depth + 1;
+            if let Some(cwd) = read_cwd(child)
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_depth, _)| next_depth >= *best_depth)
+            {
+                best = Some((next_depth, cwd));
+            }
+            pending.push((child, next_depth));
+            checked += 1;
+            if checked >= 4096 {
+                return best.map(|(_, cwd)| cwd);
+            }
+        }
+    }
+    best.map(|(_, cwd)| cwd)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_descendant_cwd(root_pid: u32) -> Option<PathBuf> {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    unsafe {
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                entries.push((entry.th32_parent_process_id, entry.th32_process_id));
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+    select_descendant_cwd(root_pid, &entries, windows_process_cwd)
 }
 
 /// Read the live working directory of a pane's shell process where the OS exposes it.
@@ -2512,6 +2952,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mouse_tracking_reports_hover_and_sgr_pixel_modes() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("mouse", 80, 24).expect("attach");
+        let session = manager.session_mut("mouse").unwrap();
+        let tracking = session.mouse_tracking();
+        assert!(!tracking.enabled && !tracking.hover && !tracking.pixels);
+        session
+            .active_pane_mut()
+            .terminal_mut()
+            .feed(b"\x1b[?1000h\x1b[?1006h");
+        let tracking = session.mouse_tracking();
+        assert!(tracking.enabled);
+        assert!(!tracking.hover);
+        assert!(!tracking.pixels);
+        session
+            .active_pane_mut()
+            .terminal_mut()
+            .feed(b"\x1b[?1003h\x1b[?1016h");
+        let tracking = session.mouse_tracking();
+        assert!(tracking.enabled);
+        assert!(tracking.hover);
+        assert!(tracking.pixels);
+        manager.close_session("mouse").expect("close");
+    }
+
+    #[tokio::test]
     async fn layout_split_uses_rendered_viewport_pixels_for_portrait_tiles() {
         let mut manager = SessionManager::new(None);
         manager.attach("shots", 150, 38).expect("attach");
@@ -2542,6 +3008,54 @@ mod tests {
         assert_eq!(session.pane(right).unwrap().pty().size().unwrap(), (75, 18));
         assert_eq!(session.pane(below).unwrap().pty().size().unwrap(), (75, 18));
         manager.close_session("shots").expect("close");
+    }
+
+    #[test]
+    fn selection_text_reads_scrollback_bounds_and_trims() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("select", 10, 4).expect("attach");
+        let session = manager.session_mut("select").unwrap();
+        let pane = session.active_pane_id();
+        session
+            .pane_mut(pane)
+            .unwrap()
+            .terminal_mut()
+            .feed(b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5   ");
+        assert_eq!(
+            session.selection_text(0, 0, 5, 9).unwrap(),
+            "l0\nl1\nl2\nl3\nl4\nl5"
+        );
+        assert_eq!(session.selection_text(1, 1, 3, 1).unwrap(), "1\nl2\nl3");
+        assert_eq!(
+            session.selection_text(0, 0, 99, 99).unwrap(),
+            "l0\nl1\nl2\nl3\nl4\nl5"
+        );
+        assert_eq!(session.selection_text(2, 0, 1, 0).unwrap(), "");
+        manager.close_session("select").expect("close");
+    }
+
+    #[test]
+    fn selection_text_joins_soft_wrapped_rows_and_keeps_hard_breaks() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("wrapsel", 10, 4).expect("attach");
+        let session = manager.session_mut("wrapsel").unwrap();
+        let pane = session.active_pane_id();
+        let cols = usize::from(session.pane(pane).unwrap().terminal().cols());
+        let text: String = (0..cols + 3)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        session
+            .pane_mut(pane)
+            .unwrap()
+            .terminal_mut()
+            .feed(format!("{text}\r\nend").as_bytes());
+        let last_col = text.len() - cols - 1;
+        assert_eq!(session.selection_text(0, 0, 1, last_col).unwrap(), text);
+        assert_eq!(
+            session.selection_text(0, 0, 2, 2).unwrap(),
+            format!("{text}\nend")
+        );
+        manager.close_session("wrapsel").expect("close");
     }
 
     #[tokio::test]
@@ -3098,15 +3612,19 @@ mod tests {
         let info = manager.attach("marker", 200, 24).expect("attach");
         let session = manager.session_mut("marker").unwrap();
         #[cfg(windows)]
-        let command =
-            "echo \"M=$($env:SODIUM) S=$($env:SODIUM_SESSION) P=$($env:SODIUM_PANE)\"\r\n";
+        let command = "echo \"M=$($env:SODIUM) S=$($env:SODIUM_SESSION) P=$($env:SODIUM_PANE) K=$($env:KITTY_WINDOW_ID)\"\r\n";
         #[cfg(not(windows))]
-        let command = "echo \"M=$SODIUM S=$SODIUM_SESSION P=$SODIUM_PANE\"\r\n";
+        let command = "echo \"M=$SODIUM S=$SODIUM_SESSION P=$SODIUM_PANE K=$KITTY_WINDOW_ID\"\r\n";
         session
             .write_input(command.as_bytes())
             .await
             .expect("write");
-        wait_for_text(session, &format!("M=1 S=marker P={}", info.pane_id)).await;
+        let kitty_window_id = (u64::from(std::process::id()) << 32) | u64::from(info.pane_id);
+        wait_for_text(
+            session,
+            &format!("M=1 S=marker P={} K={kitty_window_id}", info.pane_id),
+        )
+        .await;
         manager.close_session("marker").expect("close");
     }
 
@@ -3217,6 +3735,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn visible_pane_rects_track_split_and_floating_layout() {
+        let mut manager = SessionManager::new(None);
+        manager.attach("rects", 40, 12).expect("attach");
+        let session = manager.session_mut("rects").unwrap();
+        let area = session.content_rect();
+        assert_eq!(session.visible_pane_rects(), vec![area]);
+
+        manager.new_pane("rects").expect("split");
+        let session = manager.session_mut("rects").unwrap();
+        let split = session.visible_pane_rects();
+        assert_eq!(split.len(), 2);
+        assert!(split.iter().all(|rect| !rect.is_empty()));
+        assert_eq!(split[0].width + split[1].width + 1, area.width);
+        assert_eq!(split[0].height, area.height);
+        assert_eq!(split[1].height, area.height);
+
+        manager.new_floating_pane("rects").expect("floating");
+        let session = manager.session_mut("rects").unwrap();
+        let panes = session.visible_pane_rects();
+        assert_eq!(panes.len(), 3);
+        let (_, inner) = session.tabs[session.active_tab]
+            .floating_rects(area)
+            .expect("floating rect");
+        assert_eq!(panes.last().copied(), Some(inner));
+        manager.close_session("rects").expect("close");
+    }
+
+    #[tokio::test]
     async fn click_grid_at_selects_tab_from_status_row() {
         let mut manager = SessionManager::new(None);
         manager.attach("clicks", 20, 5).expect("attach");
@@ -3289,6 +3835,264 @@ mod tests {
         manager.close_session("tab-status").expect("close");
     }
 
+    #[tokio::test]
+    async fn new_pane_and_tab_inherit_focused_pane_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "sodium-inherit-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let first = base.join("first");
+        let second = base.join("second");
+        std::fs::create_dir_all(&first).expect("first dir");
+        std::fs::create_dir_all(&second).expect("second dir");
+        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+
+        let mut manager = SessionManager::new(None);
+        manager.attach("inherit", 80, 24).expect("attach");
+        {
+            let pane = manager.session_mut("inherit").unwrap().active_pane_mut();
+            pane.cwd = first.to_string_lossy().into_owned();
+            pane.cwd_from_osc = true;
+        }
+        let split = manager.new_pane("inherit").expect("split");
+        {
+            let session = manager.session_mut("inherit").unwrap();
+            let pane = session.pane(split).expect("split pane");
+            assert_eq!(pane.cwd(), first.to_string_lossy().as_ref());
+            if let Some(actual) = process_cwd(pane.pid()) {
+                assert_eq!(canonical(&actual), canonical(&first));
+            }
+            let pane = session.pane_mut(split).expect("split pane");
+            pane.cwd = second.to_string_lossy().into_owned();
+            pane.cwd_from_osc = true;
+        }
+        let tab = manager.new_tab("inherit").expect("new tab");
+        {
+            let session = manager.session_mut("inherit").unwrap();
+            let pane = session.pane(tab.pane_id).expect("tab pane");
+            assert_eq!(pane.cwd(), second.to_string_lossy().as_ref());
+            if let Some(actual) = process_cwd(pane.pid()) {
+                assert_eq!(canonical(&actual), canonical(&second));
+            }
+            let pane = session.active_pane_mut();
+            pane.cwd = base.join("gone").to_string_lossy().into_owned();
+            pane.cwd_from_osc = true;
+        }
+        let fallback = manager.new_pane("inherit").expect("fallback split");
+        {
+            let session = manager.session_mut("inherit").unwrap();
+            let expected = std::env::current_dir().expect("daemon cwd");
+            assert_eq!(
+                session.pane(fallback).expect("fallback pane").cwd(),
+                expected.to_string_lossy().as_ref()
+            );
+        }
+        manager.close_session("inherit").expect("close");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inheritance_cwd_prefers_foreground_child_and_shell_osc() {
+        let home = PathBuf::from("C:/home");
+        let repo = PathBuf::from("C:/repo");
+        assert_eq!(
+            select_inheritance_cwd(
+                Some(home.clone()),
+                Some(home.clone()),
+                Some(repo.clone()),
+                None
+            ),
+            Some(repo.clone())
+        );
+        assert_eq!(
+            select_inheritance_cwd(
+                Some(repo.clone()),
+                Some(home.clone()),
+                Some(home.clone()),
+                None
+            ),
+            Some(repo.clone())
+        );
+        assert_eq!(
+            select_inheritance_cwd(None, Some(home.clone()), Some(repo.clone()), None),
+            Some(repo.clone())
+        );
+        assert_eq!(
+            select_inheritance_cwd(None, Some(home.clone()), None, Some(repo.clone())),
+            Some(home.clone())
+        );
+        assert_eq!(
+            select_inheritance_cwd(Some(repo.clone()), Some(repo.clone()), None, None),
+            Some(repo)
+        );
+        assert_eq!(
+            select_inheritance_cwd(None, None, None, Some(home.clone())),
+            Some(home)
+        );
+    }
+
+    #[tokio::test]
+    async fn new_pane_and_tab_inherit_shell_location_after_cd() {
+        let base = std::env::temp_dir().join(format!(
+            "sodium-shell-cd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).expect("target dir");
+
+        let mut manager = SessionManager::new(None);
+        manager.attach("shell-cd", 120, 24).expect("attach");
+        {
+            let session = manager.session_mut("shell-cd").unwrap();
+            let command = format!("cd \"{}\"\r\n", target.display());
+            session
+                .write_input(command.as_bytes())
+                .await
+                .expect("write cd");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let reached = {
+                let session = manager.session_mut("shell-cd").unwrap();
+                let pane = session.active_pane();
+                pane.cwd_from_osc && same_cwd(Path::new(pane.cwd()), &target)
+            };
+            if reached {
+                break;
+            }
+            let session = manager.session_mut("shell-cd").unwrap();
+            let now = tokio::time::Instant::now();
+            assert!(
+                now < deadline,
+                "shell did not report cwd {}",
+                target.display()
+            );
+            match tokio::time::timeout(deadline - now, session.pump_once()).await {
+                Ok(true) => {}
+                Ok(false) => panic!("shell exited before cd"),
+                Err(_) => panic!("timed out waiting for shell cd"),
+            }
+        }
+
+        let split = manager.new_pane("shell-cd").expect("split");
+        {
+            let session = manager.session_mut("shell-cd").unwrap();
+            let pane = session.pane(split).expect("split pane");
+            assert!(
+                same_cwd(Path::new(pane.cwd()), &target),
+                "split cwd {:?} != {:?}",
+                pane.cwd(),
+                target
+            );
+            if let Some(actual) = process_cwd(pane.pid()) {
+                assert!(same_cwd(&actual, &target), "{actual:?} != {target:?}");
+            }
+        }
+        let tab = manager.new_tab("shell-cd").expect("new tab");
+        {
+            let session = manager.session_mut("shell-cd").unwrap();
+            let pane = session.pane(tab.pane_id).expect("tab pane");
+            assert!(
+                same_cwd(Path::new(pane.cwd()), &target),
+                "tab cwd {:?} != {:?}",
+                pane.cwd(),
+                target
+            );
+            if let Some(actual) = process_cwd(pane.pid()) {
+                assert!(same_cwd(&actual, &target), "{actual:?} != {target:?}");
+            }
+        }
+        manager.close_session("shell-cd").expect("close");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn foreground_child_cwd_inherited_when_shell_did_not_move() {
+        let base = std::env::temp_dir().join(format!(
+            "sodium-child-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).expect("target dir");
+
+        let mut manager = SessionManager::new(None);
+        manager.attach("child-cwd", 120, 24).expect("attach");
+        {
+            let session = manager.session_mut("child-cwd").unwrap();
+            let script = format!(
+                "[Environment]::CurrentDirectory = '{}'; Start-Sleep -Seconds 30",
+                target.display()
+            );
+            let parent = crate::shell::resolve(None).expect("parent shell").path;
+            let parent_stem = parent
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let child = crate::shell::resolve(Some("powershell.exe"))
+                .map(|resolved| resolved.path)
+                .unwrap_or_else(|_| PathBuf::from("powershell.exe"));
+            let child = child.display().to_string().replace('\'', "''");
+            let command = if parent_stem == "pwsh" || parent_stem == "powershell" {
+                format!("& '{child}' -NoLogo -NoProfile -NoExit -Command \"{script}\"\r\n")
+            } else {
+                format!("\"{child}\" -NoLogo -NoProfile -NoExit -Command \"{script}\"\r\n")
+            };
+            session
+                .write_input(command.as_bytes())
+                .await
+                .expect("write child command");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let reached = {
+                let session = manager.session_mut("child-cwd").unwrap();
+                session
+                    .active_pane()
+                    .inheritance_cwd()
+                    .as_deref()
+                    .is_some_and(|cwd| same_cwd(cwd, &target))
+            };
+            if reached {
+                break;
+            }
+            let session = manager.session_mut("child-cwd").unwrap();
+            let now = tokio::time::Instant::now();
+            assert!(
+                now < deadline,
+                "foreground child did not report cwd {}",
+                target.display()
+            );
+            match tokio::time::timeout(deadline - now, session.pump_once()).await {
+                Ok(true) => {}
+                Ok(false) => panic!("shell exited before foreground child ran"),
+                Err(_) => panic!("timed out waiting for foreground child cwd"),
+            }
+        }
+
+        let split = manager.new_pane("child-cwd").expect("split");
+        {
+            let session = manager.session_mut("child-cwd").unwrap();
+            let pane = session.pane(split).expect("split pane");
+            assert!(same_cwd(Path::new(pane.cwd()), &target));
+        }
+        manager.close_session("child-cwd").expect("close");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn process_cwd_reports_this_process_directory() {
         let expected = std::env::current_dir().expect("current dir");
@@ -3296,6 +4100,23 @@ mod tests {
         assert_eq!(
             actual.canonicalize().unwrap_or_else(|_| actual.clone()),
             expected.canonicalize().unwrap_or_else(|_| expected.clone())
+        );
+    }
+
+    #[test]
+    fn descendant_cwd_prefers_the_deepest_child() {
+        let entries = [(1, 2), (2, 3), (1, 4)];
+        let programs = PathBuf::from("C:/Programs");
+        let repo = PathBuf::from("C:/repo");
+        let cwd = select_descendant_cwd(1, &entries, |pid| match pid {
+            2 | 4 => Some(programs.clone()),
+            3 => Some(repo.clone()),
+            _ => None,
+        });
+        assert_eq!(cwd, Some(repo));
+        assert_eq!(
+            select_descendant_cwd(1, &[], |_| Some(programs.clone())),
+            None
         );
     }
 }

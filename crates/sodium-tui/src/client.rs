@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use sodium_core::config::{Config, TabsPosition};
+use sodium_core::copy_mode;
 use sodium_core::keymap::{KeyChord, KeyMapper, KeyOutcome, Keymap};
 use sodium_core::server::{read_client_message, write_client_message};
 use sodium_proto::{
@@ -407,9 +408,15 @@ where
     // Feed any input typed during the 100 ms probe through the normal keymap path.
     let mut initial_events = decoder.feed(&leftover);
 
-    let mut view = SessionView::new(size);
+    let selection_color = sodium_proto::Color::Rgb(
+        config.colors.selection.r,
+        config.colors.selection.g,
+        config.colors.selection.b,
+    );
+    let mut view = SessionView::new(size, selection_color);
     let mut mapper = KeyMapper::new();
     let mut prompt = PromptState::default();
+    let mut copy_mode = false;
     let mut result: Result<(), TuiError> = Ok(());
 
     let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<Size>();
@@ -429,7 +436,16 @@ where
 
         let events = std::mem::take(&mut initial_events);
         if !events.is_empty() {
-            match process_events(events, &keymap, &mut mapper, &mut prompt, &mut writer).await {
+            match process_events(
+                events,
+                &keymap,
+                &mut mapper,
+                &mut prompt,
+                &mut copy_mode,
+                &mut writer,
+            )
+            .await
+            {
                 Ok(EventAction::Continue) => {
                     view.dirty = true;
                     continue;
@@ -459,6 +475,18 @@ where
                         }
                         Message::SessionRenamed { .. } => {
                             view.dirty = true;
+                        }
+                        Message::CopyMode { active } => {
+                            copy_mode = active;
+                            view.dirty = true;
+                        }
+                        Message::Yanked { text } => {
+                            if !text.is_empty()
+                                && let Err(error) = guard.write_all(&osc52_sequence(&text))
+                            {
+                                result = Err(TuiError::Io(error));
+                                break 'outer;
+                            }
                         }
                         Message::ReloadConfig => {
                             match Config::load() {
@@ -513,7 +541,16 @@ where
                     Ok(0) => break 'outer,
                     Ok(count) => {
                         let events = decoder.feed(&input_buf[..count]);
-                        match process_events(events, &keymap, &mut mapper, &mut prompt, &mut writer).await {
+                        match process_events(
+                            events,
+                            &keymap,
+                            &mut mapper,
+                            &mut prompt,
+                            &mut copy_mode,
+                            &mut writer,
+                        )
+                        .await
+                        {
                             Ok(EventAction::Continue) => {
                                 view.dirty = true;
                             }
@@ -554,6 +591,13 @@ where
         Err(error) => Err(error),
     }
     .and_then(|_| restored.map_err(TuiError::Io))
+}
+
+fn osc52_sequence(text: &str) -> Vec<u8> {
+    let mut out = b"\x1b]52;c;".to_vec();
+    out.extend_from_slice(&kitty::base64_encode(text.as_bytes()));
+    out.push(0x07);
+    out
 }
 
 fn proto_tabs_position(position: TabsPosition) -> u8 {
@@ -687,6 +731,7 @@ async fn process_events<W: AsyncWrite + Unpin>(
     keymap: &Keymap,
     mapper: &mut KeyMapper,
     prompt: &mut PromptState,
+    copy_mode: &mut bool,
     writer: &mut W,
 ) -> Result<EventAction, TuiError> {
     for event in events {
@@ -735,6 +780,14 @@ async fn process_events<W: AsyncWrite + Unpin>(
             }
             continue;
         }
+        if *copy_mode {
+            if let DecodedInput::Key(decoded) = event
+                && let Some(action) = copy_mode::chord_action(decoded.chord)
+            {
+                write_client_message(writer, &Message::CopyModeAction(action)).await?;
+            }
+            continue;
+        }
         match event {
             DecodedInput::Bytes(bytes) => {
                 mapper.reset_repeat();
@@ -742,6 +795,9 @@ async fn process_events<W: AsyncWrite + Unpin>(
             }
             DecodedInput::Key(decoded) => match mapper.feed(keymap, decoded.chord) {
                 KeyOutcome::Command(command) => {
+                    if command == Command::CopyMode {
+                        *copy_mode = true;
+                    }
                     write_client_message(writer, &Message::Command(command)).await?;
                     if command == Command::Detach {
                         return Ok(EventAction::Detach);
@@ -763,6 +819,7 @@ async fn process_events<W: AsyncWrite + Unpin>(
 struct SessionView {
     screen: Screen,
     host: Size,
+    selection_color: sodium_proto::Color,
     images: BTreeMap<u32, ImageData>,
     pending_images: BTreeMap<u32, PendingImage>,
     placements: Vec<GraphicsPlace>,
@@ -773,10 +830,11 @@ struct SessionView {
 }
 
 impl SessionView {
-    fn new(host: Size) -> Self {
+    fn new(host: Size, selection_color: sodium_proto::Color) -> Self {
         Self {
             screen: Screen::new(),
             host,
+            selection_color,
             images: BTreeMap::new(),
             pending_images: BTreeMap::new(),
             placements: Vec::new(),
@@ -794,7 +852,8 @@ impl SessionView {
         position: TabsPosition,
         prompt: &PromptState,
     ) -> Result<(), TuiError> {
-        let mut output = render::render_body(&self.screen, self.host);
+        let mut output =
+            render::render_body_with_selection(&self.screen, self.host, Some(self.selection_color));
         if kitty_supported {
             for (image_id, placement_id) in self.rendered_placements.drain(..) {
                 output.extend_from_slice(&kitty::delete_placement_sequence(image_id, placement_id));
@@ -1186,15 +1245,23 @@ mod tests {
         let keymap = Keymap::from_config(&config.keys).expect("keymap");
         let mut mapper = KeyMapper::new();
         let mut prompt = PromptState::default();
+        let mut copy_mode = false;
         let mut writer = Vec::new();
         let mut decoder = InputDecoder::new();
 
         // Leader + ':' opens the prompt and does not forward ':' to the pane.
         let open = decoder.feed(b"\x02:");
         assert_eq!(
-            process_events(open, &keymap, &mut mapper, &mut prompt, &mut writer)
-                .await
-                .expect("open prompt"),
+            process_events(
+                open,
+                &keymap,
+                &mut mapper,
+                &mut prompt,
+                &mut copy_mode,
+                &mut writer
+            )
+            .await
+            .expect("open prompt"),
             EventAction::Continue
         );
         assert!(prompt.active());
@@ -1224,14 +1291,81 @@ mod tests {
         // Backspace, edit, Enter sends CommandLine and closes the prompt.
         let typed = decoder.feed(b"x\x7frename-tab build\r");
         assert_eq!(
-            process_events(typed, &keymap, &mut mapper, &mut prompt, &mut writer)
-                .await
-                .expect("submit prompt"),
+            process_events(
+                typed,
+                &keymap,
+                &mut mapper,
+                &mut prompt,
+                &mut copy_mode,
+                &mut writer
+            )
+            .await
+            .expect("submit prompt"),
             EventAction::Continue
         );
         assert!(!prompt.active());
         let encoded = String::from_utf8_lossy(&writer);
         assert!(encoded.contains("CommandLine") || encoded.contains("rename-tab build"));
         assert!(encoded.contains("rename-tab build"));
+    }
+
+    #[tokio::test]
+    async fn copy_mode_routes_keys_to_actions_and_yank_uses_osc52() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let mut mapper = KeyMapper::new();
+        let mut prompt = PromptState::default();
+        let mut copy_mode = false;
+        let mut writer = Vec::new();
+        let mut decoder = InputDecoder::new();
+
+        let open = decoder.feed(b"\x02[");
+        process_events(
+            open,
+            &keymap,
+            &mut mapper,
+            &mut prompt,
+            &mut copy_mode,
+            &mut writer,
+        )
+        .await
+        .expect("enter copy mode");
+        assert!(copy_mode);
+
+        writer.clear();
+        let keys = decoder.feed(b"v\x1b[By");
+        process_events(
+            keys,
+            &keymap,
+            &mut mapper,
+            &mut prompt,
+            &mut copy_mode,
+            &mut writer,
+        )
+        .await
+        .expect("copy mode keys");
+        let mut bytes = writer.as_slice();
+        let mut actions = Vec::new();
+        while !bytes.is_empty() {
+            let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            let message = sodium_proto::decode_frame(&bytes[..4 + len]).expect("frame");
+            if let Message::CopyModeAction(action) = message {
+                actions.push(action);
+            }
+            bytes = &bytes[4 + len..];
+        }
+        assert_eq!(
+            actions,
+            vec![
+                sodium_proto::CopyModeAction::BeginSelection,
+                sodium_proto::CopyModeAction::Down,
+                sodium_proto::CopyModeAction::Yank,
+            ]
+        );
+        let osc52 = osc52_sequence("hi");
+        let text = String::from_utf8(osc52).expect("utf8");
+        assert!(text.starts_with("\x1b]52;c;"));
+        assert!(text.contains("aGk="));
+        assert!(text.ends_with('\x07'));
     }
 }

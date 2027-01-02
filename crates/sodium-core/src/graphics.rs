@@ -524,6 +524,7 @@ mod tests {
             cols: 10,
             rows: 5,
             cells: Vec::new(),
+            row_wrap: vec![false; 5],
             cursor: crate::terminal::SnapshotCursor {
                 visible: false,
                 row: 0,

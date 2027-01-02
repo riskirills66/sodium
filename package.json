@@ -2,6 +2,7 @@
 	"name": "sodium",
 	"private": true,
 	"scripts": {
+		"build": "bun windows/build.ts",
 		"memwrite": "bun scripts/memory/mem.ts write",
 		"memread": "bun scripts/memory/mem.ts read",
 		"memedit": "bun scripts/memory/mem.ts edit",

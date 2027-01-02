@@ -2,6 +2,7 @@ pub mod command;
 pub mod compositor;
 pub mod config;
 pub mod control;
+pub mod copy_mode;
 pub mod graphics;
 pub mod keymap;
 pub mod layout;

@@ -86,12 +86,21 @@ impl Default for Style {
 }
 
 impl Style {
-    fn from_cell(cell: &Cell) -> Self {
-        Self {
-            fg: cell.fg,
-            bg: cell.bg,
-            attrs: cell.attrs,
+    fn from_cell(cell: &Cell, selection: Option<Color>) -> Self {
+        let mut attrs = cell.attrs;
+        let mut fg = cell.fg;
+        let mut bg = cell.bg;
+        if attrs & attrs::SELECTION != 0 {
+            if attrs & attrs::REVERSE != 0 {
+                std::mem::swap(&mut fg, &mut bg);
+                attrs &= !attrs::REVERSE;
+            }
+            if let Some(color) = selection {
+                bg = color;
+            }
+            attrs &= !attrs::SELECTION;
         }
+        Self { fg, bg, attrs }
     }
 
     fn sgr(&self) -> String {
@@ -155,6 +164,15 @@ fn cursor_style(shape: CursorShape) -> u8 {
 /// The grid is clipped to `host`; host cells outside the grid are cleared to the default
 /// background so stale host content never lingers and wide grids never wrap.
 pub fn render_body(screen: &Screen, host: Size) -> Vec<u8> {
+    render_body_with_selection(screen, host, None)
+}
+
+/// Draw the cell grid, rendering `attrs::SELECTION` cells with `selection` as background.
+pub fn render_body_with_selection(
+    screen: &Screen,
+    host: Size,
+    selection: Option<Color>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     if host.cols == 0 || host.rows == 0 {
         return out;
@@ -173,7 +191,7 @@ pub fn render_body(screen: &Screen, host: Size) -> Vec<u8> {
             if cell.width == 0 {
                 continue;
             }
-            let style = Style::from_cell(cell);
+            let style = Style::from_cell(cell, selection);
             if needs_style || style != current {
                 out.extend_from_slice(style.sgr().as_bytes());
                 current = style;
@@ -247,6 +265,35 @@ mod tests {
             bg,
             attrs,
         }
+    }
+
+    #[test]
+    fn renders_selection_attribute_with_configured_color() {
+        let mut screen = Screen::new();
+        screen
+            .apply_full(&Full {
+                cols: 2,
+                rows: 1,
+                cells: vec![
+                    Cell {
+                        text: "a".to_string(),
+                        width: 1,
+                        fg: Color::Default,
+                        bg: Color::Default,
+                        attrs: attrs::SELECTION,
+                    },
+                    cell("b", Color::Default, Color::Default, 0),
+                ],
+            })
+            .expect("full");
+        let body = String::from_utf8(render_body_with_selection(
+            &screen,
+            Size { cols: 2, rows: 1 },
+            Some(Color::Rgb(1, 2, 3)),
+        ))
+        .expect("utf8");
+        assert!(body.contains("48;2;1;2;3"));
+        assert!(body.contains("b"));
     }
 
     #[test]

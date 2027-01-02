@@ -25,8 +25,8 @@ which one to load. Facts that can go stale carry the date they were recorded.
 
 ## Workspace
 
-Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.1.0` for
-the v0.1 release. Binaries `sodium`, `sodium-gui` and `sodiumd` are built from `crates/sodium-cli`
+Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.5.1`.
+Binaries `sodium`, `sodium-gui` and `sodiumd` are built from `crates/sodium-cli`
 (`src/main.rs`, `src/bin/sodium_gui.rs` and `src/bin/sodiumd.rs`). `sodium-gui` is the
 Windows GUI-subsystem entry point for desktop launches; `sodium` stays console-subsystem for
 CLI/TUI use.
@@ -69,7 +69,12 @@ imports a GUI toolkit, and only `sodium-ghostty-sys` calls libghostty.
 - **Bindings:** `crates/sodium-ghostty-sys/src/bindings.rs` is generated from the pinned
   libghostty header (bindgen header comment: `rust-bindgen 0.73.2`) and checked in. Upgrade the pin
   and regenerate the bindings in one deliberate commit; never hand-edit the ABI.
-- **Loop tooling:** `bun` 1.4 with `package.json` scripts only — memory and live claims. Run
+- **Bun scripts:** `bun` 1.4 with `package.json` scripts drives memory and live claims plus
+  `bun run build`, which builds the release binaries and Windows artifacts under `dist/`:
+  `sodium-<version>-windows-x86_64-setup.exe` (Inno Setup 6, `windows/sodium.iss`) and
+  `sodium-<version>-windows-x86_64-portable.zip`. Build prerequisites are Bun 1.4, Windows SDK
+  `rc.exe` (found from the Windows SDK or `RC`), Inno Setup 6 (`winget install -e --id JRSoftware.InnoSetup`)
+  and the Windows built-in `tar.exe`; users do not need them. Do not add npm dependencies. Run
   `bash scripts/check_gate.sh` from Git Bash; bun needs `C:/...` paths or `cd` into the repo first.
 - **Agent memory** (`scripts/memory/mem.ts`): `bun run memwrite`, `memread`, `memedit`,
   `memdelete`. Configuration is `MEMORY_EMBED_*` in `.env`; without `MEMORY_EMBED_MODEL` every
@@ -152,9 +157,11 @@ Migrations and schema changes — none; the daemon keeps session state in memory
 data or formats exist. If a persistent format lands, record version/upgrade rules here before the
 first shipped data.
 
-Versioning — semver per crate in each crate's `Cargo.toml`, all at `0.1.0` for the v0.1 release:
-bump minor for new user-visible features, patch for fixes, major once the CLI/interface is
-declared stable. Docs, tests and loop-tooling changes do not bump.
+Versioning — semver per crate in each crate's `Cargo.toml`, identical across all six crates
+(currently `0.5.1`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
+new features, patch for fixes, bug fixes, refactors and compatibility additions. Major is never
+bumped by agents — only a human changes it. A feature change bumps minor only; docs, tests and
+loop-tooling-only changes do not bump.
 
 ## Verification
 

@@ -5,7 +5,8 @@
   [![Rust](https://img.shields.io/badge/rust-1.99%20%C2%B7%20edition%202024-ebbcba?logo=rust&logoColor=191724)](Cargo.toml)
   [![Zig](https://img.shields.io/badge/zig-0.17.0-f6c177?logo=zig&logoColor=191724)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
   [![libghostty](https://img.shields.io/badge/libghostty-v1.4.0-9ccfd8)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
-  [![Version](https://img.shields.io/badge/version-0.1.0-c4a7e7)](Cargo.toml)
+  [![Version](https://img.shields.io/badge/version-0.5.1-c4a7e7)](Cargo.toml)
+  [![License](https://img.shields.io/badge/license-MIT-9ccfd8)](LICENSE)
   [![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-31748f)](https://github.com/riskirills66/sodium/actions/workflows/ci.yml)
   [![Na](https://img.shields.io/badge/Na-11-ebbcba?labelColor=191724)](https://github.com/riskirills66/sodium)
 
@@ -24,12 +25,13 @@
 |---|---|
 | **Flat, capable surface** | One cell-rendered status/tab row with optional tmux-style styled tab/status formats (`#[fg=…]`, tokens/filters). No sidebars, dashboards, custom window chrome or session-resurrection daemons. Automatic tab titles follow the program's OSC title (`pwsh`, `zsh`, file names) and fall back to the shell name. |
 | **BSP panes** | One `new-pane` action splits the focused pane along its longer visual side and focuses the new pane. Stable pane ids, one-cell dividers (optional double lines and active-pane border colour via `[panes]`), spatial `focus-left/right/up/down` navigation, cyclic `next-pane`, tiled `resize-pane` (`leader ctrl+arrow` 1 cell, `leader alt+arrow` 5) and `swap-pane` (`leader {`/`}`), full-content `zoom-pane` (`leader z`), and one centered `new-floating-pane` overlay (`leader f`) per tab. |
-| **Two real clients** | A native Win32/GDI window on Windows (standard title bar, drag selection/copy, clipboard image/file upload, per-DPI icon, optional padding) and a fullscreen TUI that runs in any terminal, including over SSH. |
+| **Two real clients** | A native Win32/GDI window on Windows (standard title bar, drag selection/copy across scrollback, clipboard image/file paste, per-DPI icon, optional padding) and a fullscreen TUI that runs in any terminal, including over SSH. |
 | **libghostty-vt engine** | The pinned Ghostty VT core (`v1.4.0`) built from the vendored source with Zig `0.17.0` and checked-in bindings. No runtime loader, no fallback emulator. |
 | **Kitty graphics** | RGBA and PNG images, chunked transfers, virtual Unicode placeholders, placements clipped per pane, scroll-aware; composited natively by GDI or forwarded through the TUI. |
 | **Remote SSH** | `sodium --ssh me@box` attaches or controls a remote daemon over stdio; uploads/drops land in the remote `upload.remote_dir`. Credentials stay with `ssh`. |
 | **Headless control** | `sodium session|tab|pane|command` drives sessions, layout, input, capture and commands with plain line-oriented output — no window, TUI or TTY required. |
 | **tmux-like prompt** | `leader :` opens a one-line prompt (`rename-tab`, `new-tab`, `reload-config`, Lua plugin commands, …) rendered on the status row. |
+| **tmux-style copy mode** | `leader [` enters vi copy mode over scrollback; `w`/`e`/`b` move by words, pane output pauses while copy mode is active, `v`/`V`/`Ctrl+V` select characters, lines or rectangular blocks, and `y` yanks to the clipboard. |
 | **TOML + Lua** | Strict, validated `config.toml`, plus opt-in local `init.lua` overrides and `plugins/*.lua` widgets/commands. Hot-reload with `reload-config` without dropping sessions. |
 | **Deliberately simple** | No AI agents, orchestration, dashboards, plugin marketplaces or cloud accounts. Local scripts stay local, and exited processes are never resurrected. |
 
@@ -48,7 +50,8 @@
 | **Zig 0.17.0** | Builds pinned `libghostty-vt` from the vendored Ghostty source. Set `ZIG=/path/to/zig` if it is not on `PATH`. |
 | **Git** | `git submodule update --init --recursive` for `crates/sodium-ghostty-sys/vendor/ghostty`. |
 | **OpenSSH client** | Only for `--ssh`. |
-| **Bun 1.4** | Only for repository loop tooling (`memread`, claims, gate); not needed to run sodium. |
+| **Bun 1.4** | Repository loop tooling and `bun run build`; not needed to run sodium or run the installer. |
+| **Inno Setup 6** | Builds the Windows setup EXE (`bun run build`); not needed to run sodium. Install with `winget install -e --id JRSoftware.InnoSetup`. |
 
 ### 2. Build
 
@@ -62,8 +65,26 @@ builds `target/release/sodium-gui.exe`, the no-console GUI entry point.
 
 ### 3. Install
 
-Put the binaries in one directory on `PATH`; `sodium` and `sodium-gui` launch their sibling daemon
-`sodiumd` from their own executable directory.
+**Windows package (recommended).** Build the release binaries and both Windows artifacts with:
+
+```sh
+bun run build
+```
+
+Outputs under `dist\`:
+
+- `sodium-0.5.1-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
+  entry and uninstaller in Settings > Apps. Run it directly; no administrator rights or Bun are
+  needed.
+- `sodium-0.5.1-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
+  install or Bun required.
+
+To update, close all sodium windows and sessions and run the new setup EXE. To uninstall, use
+Settings > Apps > sodium; your config in `%APPDATA%\sodium` is kept, so delete that folder manually
+for a full cleanup.
+
+**Manual install.** Put the binaries in one directory on `PATH`; `sodium` and `sodium-gui` launch
+their sibling daemon `sodiumd` from their own executable directory.
 
 ```sh
 # Linux / macOS
@@ -73,7 +94,7 @@ install -m 0755 target/release/sodium target/release/sodiumd ~/.local/bin/
 cp target/release/sodium.exe target/release/sodium-gui.exe target/release/sodiumd.exe ~/.local/bin/
 ```
 
-On Windows you can pin it to the Start Menu with a shortcut to `sodium-gui.exe` (or
+With a manual Windows copy you can pin it to the Start Menu with a shortcut to `sodium-gui.exe` (or
 `sodium.exe --gui`). `sodium-gui.exe` uses the Windows GUI subsystem, so launching it from the
 Start Menu or Explorer creates no console window.
 
@@ -105,7 +126,24 @@ Press the leader, then the second key. Override any action under `[keys.bind]`.
 | Zoom pane | `leader z` | New floating pane | `leader f` |
 | Resize pane 1 cell | `leader ctrl+arrow` (hold to repeat) | Resize pane 5 cells | `leader alt+arrow` (hold to repeat) |
 | Swap pane up / down | `leader {` / `}` | Detach | `leader d` |
-| Focus left / right / up / down | `focus-left/right/up/down` (unbound) | Command prompt | `leader :` |
+| Copy mode | `leader [` | Command prompt | `leader :` |
+| Scroll half page up / down | `leader ctrl+u` / `leader ctrl+d` | Scroll top / bottom | `leader g` / `leader G` |
+| Focus left / right / up / down | `focus-left/right/up/down` (unbound) | | |
+
+Normal-mode keyboard scrolling moves the focused pane's per-viewer scrollback: `leader ctrl+u` /
+`leader ctrl+d` by half a page, `leader g` to the oldest line, and `leader G` back to the live
+bottom. After the first scroll chord, repeated `ctrl+d`/`ctrl+u` keep scrolling without the
+leader until another key. It does not change the active viewer or other viewers, and does not
+affect copy mode's own `g`/`G`/`Ctrl+U`/`Ctrl+D` cursor movement.
+
+In copy mode: arrows/`h`/`j`/`k`/`l` move, `PageUp`/`PageDown` (or `Ctrl+B`/`Ctrl+F`) page,
+`Ctrl+U`/`Ctrl+D` half-page, `g`/`G` top/bottom, `H`/`M`/`L` screen, `0`/`$` line start/end,
+`w`/`e`/`b` word forward/end/back; `v`/`Space` begin character selection, `V` line selection,
+`Ctrl+V` toggles a rectangular block, `y`/`Enter` yanks and exits, `Escape` clears a selection
+then exits, and `q`/`Ctrl+C` cancels. Entering copy mode pauses the focused pane's terminal
+output so the text stays fixed; leaving copy mode resumes it. Line and character yanks trim
+trailing blanks; rectangular yanks pad rows to the block width. The native GUI copies to the
+system clipboard; the TUI uses OSC 52.
 
 Direct chords use `ctrl`/`alt`/`shift` plus letters, digits or named keys; `shift` alone is valid
 with navigation keys (`shift+left`/`shift+right` can switch tabs like tmux `S-Left`/`S-Right`). A
@@ -114,8 +152,10 @@ leader second key may be a single printable punctuation character (e.g. `leader 
 [Keybindings](docs/operations.md#keybindings) for the full grammar and action list.
 
 Native window extras: `ctrl+shift+c` / `ctrl+insert` copy, `ctrl+v` / `ctrl+shift+v` /
-`shift+insert` paste, `ctrl++` / `ctrl+-` zoom, drag to select, drop files or paste a file list to
-upload.
+`shift+insert` paste (text, file lists and clipboard images), `ctrl++` / `ctrl+-` zoom, drag to
+select, drop files or paste a file list/clipboard image: local sessions insert quoted paths (a
+pasted image as a temporary PNG), remote SSH sessions upload. `keys.bind.copy-mode` overrides the
+copy-mode entry binding.
 
 ## Configuration
 
@@ -294,6 +334,12 @@ flowchart LR
 - **[examples/config.toml](examples/config.toml)** — annotated starter configuration.
 - **[specs/sodium/](specs/sodium/)** — requirements, design and task ledger.
 - **[AGENTS.md](AGENTS.md)** — repository rules, workspace map and closed-loop workflow.
+
+## License
+
+sodium is open source under the MIT License; see **[LICENSE](LICENSE)**.
+Third-party notices, including the bundled libghostty-vt/Ghostty license, are in
+**[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)**.
 
 <div align="center">
   <sub>Built with Rust, Zig and pinned libghostty-vt. Rosé Pine palette by design.</sub>

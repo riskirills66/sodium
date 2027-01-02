@@ -83,8 +83,8 @@ the pages, never replaces one.
 
 ## Workspace Crate Map
 
-Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at version
-`0.1.0` for the v0.1 release. Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
+Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at the same
+version (currently `0.5.1`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
 and `sodiumd` live in `crates/sodium-cli`.
 
 |Crate|Owns|
@@ -255,6 +255,8 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
       or docs page made stale updated; touched `SKILL.md` ≤ 4,500 chars (`wc -m`).
 - [ ] Ponytail pass: every line needed, no unrequested abstraction or dependency, shortcuts marked
       `shortcut: <limit>, <when to upgrade>`, new non-trivial logic has one small test.
+- [ ] Version bumped in all six crate `Cargo.toml` files per **Versioning** (minor for new
+      features, patch for fixes/refactors/compatibility additions; never major).
 - [ ] `bash scripts/check_gate.sh` green after the last edit.
 - [ ] Both `bun run live` (no unclaimed conflict) and `bun run release` done on hand-back.
 
@@ -272,8 +274,21 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
 - **Checks:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, plus
   the loop tests — all run by `bash scripts/check_gate.sh`. Clippy warnings fail the gate, so no
   `#[allow(...)]` to escape them; fix the code.
-- **Loop tooling:** `bun` + `package.json` only drive `scripts/memory` and `scripts/live`; do not
-  add JS dependencies or mix JS into the crates.
+- **Windows packaging:** `bun run build` (`windows/build.ts`) runs `cargo build --release`, compiles
+  `windows/sodium.iss` with Inno Setup 6 into `dist/sodium-<version>-windows-x86_64-setup.exe`, and
+  packages `dist/sodium-<version>-windows-x86_64-portable.zip`. End users need neither Bun nor Inno
+  Setup. Build prerequisites: Bun 1.4, Inno Setup 6 (`winget install -e --id JRSoftware.InnoSetup`)
+  and the Windows built-in `tar.exe`. No PowerShell installer scripts.
+- **Loop tooling:** `bun` + `package.json` drive `scripts/memory`, `scripts/live`, and
+  `windows/build.ts`; do not add npm dependencies or mix JS into the crates.
+- **Versioning:** every crate's `Cargo.toml` carries the same `major.minor.patch` version (currently
+  `0.5.1`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
+  - **major** — never bumped by agents; only a human changes it.
+  - **minor** — every time new features are introduced.
+  - **patch** — fixes, bug fixes, refactors and compatibility additions.
+  A change that adds a feature bumps minor only (not minor + patch); docs, tests and
+  loop-tooling-only changes do not bump. Update the version in the README badge and packaging
+  examples and any doc that states it in the same change.
 - **Platforms:** developed on Windows with MSYS bash (`C:/...` paths for bun; `/c/...` also works
   in bash). v0.1 ships the Windows native GUI; Linux and macOS native backends are later
   milestones. Keep the workspace compiling on all three OSes — no OS-specific code without a cfg

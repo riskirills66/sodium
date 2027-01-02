@@ -2,3 +2,5 @@
 - [x] Sodium should also have command like tmux, for example ctrl+b and : to open that command, like rename tabs, rename sessions, etc.. etc..
 - [x] Have sodium lines can be configured line tmux, and have widgets in the lines like current user, current git status, current branch, etc
 - [x] Have lua extensibility for the configurations, make sodium can have plugins
+- [x] Make sodium yank have better vim motions, like w to jump between words, or e jump to last characters, or b to go back per words, it's missing those vim motions, and make sodium yank pause the terminal instead of keeping terinal running
+- [x] Paste image doesn't work, fix it.

@@ -31,7 +31,15 @@ impl Grid {
         }
         self.cols = full.cols;
         self.rows = full.rows;
-        self.cells.clone_from(&full.cells);
+        if self.cells.len() != expected {
+            self.cells.clear();
+            self.cells.reserve(expected);
+            self.cells
+                .resize_with(expected, || Cell::blank(Color::Default, Color::Default));
+        }
+        for (target, source) in self.cells.iter_mut().zip(&full.cells) {
+            copy_cell(target, source);
+        }
         Ok(())
     }
 
@@ -49,7 +57,9 @@ impl Grid {
                 if col >= usize::from(self.cols) {
                     break;
                 }
-                self.cells[row_start + col] = cell.clone();
+                if let Some(target) = self.cells.get_mut(row_start + col) {
+                    copy_cell(target, cell);
+                }
             }
         }
     }
@@ -65,6 +75,15 @@ impl Grid {
         self.cells
             .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
     }
+}
+
+fn copy_cell(target: &mut Cell, source: &Cell) {
+    target.text.clear();
+    target.text.push_str(&source.text);
+    target.width = source.width;
+    target.fg = source.fg;
+    target.bg = source.bg;
+    target.attrs = source.attrs;
 }
 
 /// Configured appearance used by the native renderer.
@@ -199,81 +218,6 @@ impl CellRect {
             height: (bottom - top) as u16,
         })
     }
-}
-
-fn is_divider(text: &str) -> bool {
-    matches!(
-        text,
-        "│" | "─" | "┼" | "├" | "┤" | "┬" | "┴" | "┌" | "┐" | "└" | "┘"
-    )
-}
-
-/// Derive pane rectangles from the box-drawing divider cells of the composed grid.
-pub fn pane_rects(grid: &Grid, tab_bar_row: Option<u16>) -> Vec<CellRect> {
-    if grid.cols == 0 || grid.rows == 0 {
-        return Vec::new();
-    }
-    let cols = usize::from(grid.cols);
-    let rows = usize::from(grid.rows);
-    let mut blocked = vec![false; cols * rows];
-    for row in 0..rows {
-        if tab_bar_row == Some(row as u16) {
-            for col in 0..cols {
-                blocked[row * cols + col] = true;
-            }
-            continue;
-        }
-        for col in 0..cols {
-            if let Some(cell) = grid.cell(row as u16, col as u16) {
-                blocked[row * cols + col] = is_divider(&cell.text);
-            }
-        }
-    }
-    let mut visited = vec![false; cols * rows];
-    let mut rects = Vec::new();
-    for row in 0..rows {
-        for col in 0..cols {
-            let start = row * cols + col;
-            if blocked[start] || visited[start] {
-                continue;
-            }
-            let mut stack = vec![(row, col)];
-            visited[start] = true;
-            let (mut min_col, mut max_col, mut min_row, mut max_row) = (col, col, row, row);
-            let mut count = 0usize;
-            while let Some((y, x)) = stack.pop() {
-                count += 1;
-                min_col = min_col.min(x);
-                max_col = max_col.max(x);
-                min_row = min_row.min(y);
-                max_row = max_row.max(y);
-                let candidates = [
-                    x.checked_sub(1).map(|nx| (nx, y)),
-                    y.checked_sub(1).map(|ny| (x, ny)),
-                    (x + 1 < cols).then_some((x + 1, y)),
-                    (y + 1 < rows).then_some((x, y + 1)),
-                ];
-                for (nx, ny) in candidates.into_iter().flatten() {
-                    let index = ny * cols + nx;
-                    if !blocked[index] && !visited[index] {
-                        visited[index] = true;
-                        stack.push((ny, nx));
-                    }
-                }
-            }
-            let width = max_col - min_col + 1;
-            let height = max_row - min_row + 1;
-            if width * height == count {
-                rects.push(CellRect {
-                    x: min_col as u16,
-                    y: min_row as u16,
-                    width: width as u16,
-                    height: height as u16,
-                });
-            }
-        }
-    }
-    rects
 }
 
 /// Source pixel rectangle of an image after clipping.
@@ -677,47 +621,27 @@ mod tests {
     }
 
     #[test]
-    fn derives_panes_and_clips_images_at_dividers() {
-        // 8x4 grid: tab bar row 0, vertical divider col 3 on rows 1..4, horizontal divider row 2
-        // on cols 4..8.
-        let mut cells = vec![cell(" "); 32];
-        for row in 1..4 {
-            cells[row * 8 + 3] = cell("│");
-        }
-        for col in 4..8 {
-            cells[2 * 8 + col] = cell("─");
-        }
-        let mut grid = Grid::default();
-        grid.apply_full(&Full {
-            cols: 8,
-            rows: 4,
-            cells,
-        })
-        .expect("full");
-        let panes = pane_rects(&grid, Some(0));
-        assert_eq!(
-            panes,
-            vec![
-                CellRect {
-                    x: 0,
-                    y: 1,
-                    width: 3,
-                    height: 3
-                },
-                CellRect {
-                    x: 4,
-                    y: 1,
-                    width: 4,
-                    height: 1
-                },
-                CellRect {
-                    x: 4,
-                    y: 3,
-                    width: 4,
-                    height: 1
-                },
-            ]
-        );
+    fn clips_images_at_pane_rects() {
+        let panes = vec![
+            CellRect {
+                x: 0,
+                y: 1,
+                width: 3,
+                height: 3,
+            },
+            CellRect {
+                x: 4,
+                y: 1,
+                width: 4,
+                height: 1,
+            },
+            CellRect {
+                x: 4,
+                y: 3,
+                width: 4,
+                height: 1,
+            },
+        ];
         let content = CellRect {
             x: 0,
             y: 1,

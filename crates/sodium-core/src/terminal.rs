@@ -36,6 +36,13 @@ impl From<InitError> for CaptureError {
     }
 }
 
+/// One absolute terminal history row captured for copy extraction.
+pub struct SnapshotRow {
+    pub cells: Vec<SnapshotCell>,
+    /// True when this row soft-wraps into the next row, so extraction joins them without a newline.
+    pub wrap: bool,
+}
+
 /// One pane's libghostty terminal state.
 pub struct TerminalState {
     inner: Terminal,
@@ -89,6 +96,10 @@ impl TerminalState {
         self.inner.snapshot()
     }
 
+    pub fn snapshot_into(&mut self, out: &mut Snapshot) -> Result<(), InitError> {
+        self.inner.snapshot_into(out)
+    }
+
     pub fn bracketed_paste(&self) -> bool {
         self.inner.bracketed_paste()
     }
@@ -100,6 +111,16 @@ impl TerminalState {
     /// Whether the terminal application enabled any mouse tracking mode.
     pub fn mouse_tracking(&self) -> bool {
         self.inner.mouse_tracking()
+    }
+
+    /// Whether any-event mouse tracking (DEC 1003) is enabled, so hover motion is reported.
+    pub fn mouse_hover(&self) -> bool {
+        self.inner.mode_enabled(1003, false)
+    }
+
+    /// Whether SGR-Pixels mouse reporting (DEC 1016) is enabled.
+    pub fn mouse_pixels(&self) -> bool {
+        self.inner.mode_enabled(1016, false)
     }
 
     /// Encode a mouse event for the terminal's current tracking mode and output format.
@@ -201,6 +222,116 @@ impl TerminalState {
                 .scroll_viewport((scrollback - original_offset) as i32);
         }
         Ok(format_capture(collected))
+    }
+
+    /// Snapshot an absolute inclusive row range of the terminal history, restoring the
+    /// previous scroll offset afterward.
+    pub fn snapshot_row_range(
+        &mut self,
+        first_line: usize,
+        last_line: usize,
+    ) -> Result<Vec<SnapshotRow>, CaptureError> {
+        if first_line > last_line {
+            return Ok(Vec::new());
+        }
+        let original = self.inner.snapshot()?;
+        let original_offset = original.scrollbar_offset;
+        let scrollback = original.scrollback_rows;
+        let total = scrollback.saturating_add(original.rows as usize);
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let first = first_line.min(total - 1);
+        let last = last_line.min(total - 1);
+        let mut collected: Vec<SnapshotRow> = (first..=last)
+            .map(|_| SnapshotRow {
+                cells: Vec::new(),
+                wrap: false,
+            })
+            .collect();
+        self.inner.scroll_to_bottom();
+        loop {
+            let snapshot = self.inner.snapshot()?;
+            let top = snapshot.scrollbar_offset;
+            let count = snapshot.rows as usize;
+            let end = top.saturating_add(count);
+            if end > first && top <= last {
+                let from = first.max(top);
+                let to = last.min(end.saturating_sub(1));
+                let cols = usize::from(snapshot.cols);
+                for line in from..=to {
+                    let row = line - top;
+                    let start = row * cols;
+                    if let Some(source) = snapshot.cells.get(start..start + cols) {
+                        collected[line - first] = SnapshotRow {
+                            cells: source.to_vec(),
+                            wrap: snapshot.row_wrap.get(row).copied().unwrap_or(false),
+                        };
+                    }
+                }
+            }
+            if top == 0 || top <= first {
+                break;
+            }
+            let step = count.min(top).max(1);
+            self.inner.scroll_viewport(step as i32);
+            if self.inner.snapshot()?.scrollbar_offset >= top {
+                break;
+            }
+        }
+        self.inner.scroll_to_bottom();
+        if original_offset < scrollback {
+            self.inner
+                .scroll_viewport((scrollback - original_offset) as i32);
+        }
+        Ok(collected)
+    }
+
+    /// Snapshot one absolute history line, restoring the previous scroll offset afterward.
+    pub fn snapshot_line(&mut self, line: usize) -> Result<Vec<SnapshotCell>, CaptureError> {
+        let original = self.inner.snapshot()?;
+        let original_offset = original.scrollbar_offset;
+        let scrollback = original.scrollback_rows;
+        let rows = usize::from(original.rows);
+        let cols = usize::from(original.cols);
+        if cols == 0 || line >= scrollback.saturating_add(rows) {
+            return Ok(Vec::new());
+        }
+        if line >= original_offset && line < original_offset.saturating_add(rows) {
+            let start = (line - original_offset) * cols;
+            return Ok(original
+                .cells
+                .get(start..start + cols)
+                .map(<[SnapshotCell]>::to_vec)
+                .unwrap_or_default());
+        }
+        self.inner.scroll_to_bottom();
+        let bottom = self.inner.snapshot()?;
+        let bottom_top = bottom.scrollbar_offset;
+        let cells = if line >= bottom_top {
+            let start = (line - bottom_top) * usize::from(bottom.cols);
+            bottom
+                .cells
+                .get(start..start + cols)
+                .map(<[SnapshotCell]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            self.inner.scroll_viewport((bottom_top - line) as i32);
+            let target = self.inner.snapshot()?;
+            let row = line.saturating_sub(target.scrollbar_offset);
+            let start = row * usize::from(target.cols);
+            target
+                .cells
+                .get(start..start + cols)
+                .map(<[SnapshotCell]>::to_vec)
+                .unwrap_or_default()
+        };
+        self.inner.scroll_to_bottom();
+        if original_offset < scrollback {
+            self.inner
+                .scroll_viewport((scrollback - original_offset) as i32);
+        }
+        Ok(cells)
     }
 }
 
@@ -406,12 +537,71 @@ mod tests {
     }
 
     #[test]
+    fn terminal_snapshot_row_range_reports_soft_wrapped_rows() {
+        let mut state = TerminalState::new(5, 3).expect("terminal");
+        state.feed(b"abcdefgh");
+        let rows = state.snapshot_row_range(0, 1).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].wrap);
+        assert!(!rows[1].wrap);
+        assert_eq!(
+            rows[1]
+                .cells
+                .iter()
+                .filter(|cell| cell.width != 0)
+                .map(|cell| cell.text.as_str())
+                .collect::<String>(),
+            "fgh"
+        );
+    }
+
+    #[test]
+    fn terminal_snapshot_row_range_reads_scrollback_and_restores_offset() {
+        let mut state = TerminalState::new(6, 3).expect("terminal");
+        for index in 1..=10 {
+            if index > 1 {
+                state.feed(b"\r\n");
+            }
+            state.feed(format!("{index}").as_bytes());
+        }
+        state.scroll_viewport(2);
+        let before = state.scroll_metrics().unwrap();
+        let rows = state.snapshot_row_range(1, 8).unwrap();
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .filter(|cell| cell.width != 0)
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(lines, vec!["2", "3", "4", "5", "6", "7", "8", "9"]);
+        assert!(rows.iter().all(|row| !row.wrap));
+        assert_eq!(state.scroll_metrics().unwrap(), before);
+        let line: String = state
+            .snapshot_line(4)
+            .unwrap()
+            .iter()
+            .filter(|cell| cell.width != 0)
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert_eq!(line.trim_end(), "5");
+        assert_eq!(state.scroll_metrics().unwrap(), before);
+    }
+
+    #[test]
     fn terminal_mouse_tracking_encodes_sgr_events() {
         let cell = |col, row| MouseCell {
             col,
             row,
             cell_w_px: 10,
             cell_h_px: 20,
+            offset_x_px: 0,
+            offset_y_px: 0,
         };
         let mut state = TerminalState::new(20, 5).expect("terminal");
         assert!(!state.mouse_tracking());
@@ -475,6 +665,78 @@ mod tests {
         );
         state.feed(b"\x1b[?1002l\x1b[?1000l");
         assert!(!state.mouse_tracking());
+    }
+
+    #[test]
+    fn terminal_mouse_reports_hover_and_pixel_offsets() {
+        let cell = |col, row, offset_x_px, offset_y_px| MouseCell {
+            col,
+            row,
+            cell_w_px: 10,
+            cell_h_px: 20,
+            offset_x_px,
+            offset_y_px,
+        };
+        let mut state = TerminalState::new(20, 5).expect("terminal");
+        state.feed(b"\x1b[?1003h\x1b[?1016h");
+        assert!(state.mouse_tracking());
+        assert!(state.mouse_hover());
+        assert!(state.mouse_pixels());
+        // Hover motion with no button: motion bit 32 + no-button code 3 = 35.
+        // Position is pixel-accurate: col 2 * 10 + 3 = 23, row 1 * 20 + 7 = 27.
+        assert_eq!(
+            state.encode_mouse(MouseAction::Motion, None, Mods::default(), cell(2, 1, 3, 7),),
+            b"\x1b[<35;23;27M"
+        );
+        assert_eq!(
+            state.encode_mouse(
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                Mods::default(),
+                cell(0, 0, 5, 6),
+            ),
+            b"\x1b[<0;5;6M"
+        );
+        // Offsets beyond the cell clamp to its last pixel.
+        assert_eq!(
+            state.encode_mouse(
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                Mods::default(),
+                cell(2, 1, 50, 50),
+            ),
+            b"\x1b[<0;29;39M"
+        );
+
+        // Cell-format reporting ignores offsets and drops motion in normal tracking,
+        // while any-event tracking reports hover motion at cell granularity.
+        let mut cells = TerminalState::new(20, 5).expect("cells");
+        cells.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(cells.mouse_tracking());
+        assert!(!cells.mouse_hover());
+        assert!(!cells.mouse_pixels());
+        assert!(
+            cells
+                .encode_mouse(MouseAction::Motion, None, Mods::default(), cell(2, 1, 5, 7),)
+                .is_empty()
+        );
+        assert_eq!(
+            cells.encode_mouse(
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                Mods::default(),
+                cell(2, 1, 5, 7),
+            ),
+            b"\x1b[<0;3;2M"
+        );
+        cells.feed(b"\x1b[?1003h");
+        assert!(cells.mouse_hover());
+        assert_eq!(
+            cells.encode_mouse(MouseAction::Motion, None, Mods::default(), cell(2, 1, 5, 7),),
+            b"\x1b[<35;3;2M"
+        );
+        cells.feed(b"\x1b[?1003l");
+        assert!(!cells.mouse_hover());
     }
 
     #[test]

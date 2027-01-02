@@ -58,6 +58,9 @@ pub async fn start_local_daemon(endpoint: &Path) -> Result<transport::Stream, Cl
         .stdout(Stdio::null())
         .stderr(daemon_stderr)
         .kill_on_drop(false);
+    if let Some(cwd) = daemon_working_directory() {
+        command.current_dir(cwd);
+    }
     #[cfg(windows)]
     {
         // Keep the daemon off the launcher's console so closing the GUI or its terminal never
@@ -122,6 +125,38 @@ fn detach_stdio_inheritance() {
 
 #[cfg(not(windows))]
 fn detach_stdio_inheritance() {}
+
+fn daemon_working_directory() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let program = daemon_program().ok()?;
+    let program_dir = program.parent()?;
+    Some(resolve_daemon_cwd(cwd, program_dir, home_dir()))
+}
+
+fn resolve_daemon_cwd(cwd: PathBuf, program_dir: &Path, home: Option<PathBuf>) -> PathBuf {
+    let same = match (cwd.canonicalize(), program_dir.canonicalize()) {
+        (Ok(cwd), Ok(program)) => cwd == program,
+        _ => cwd == program_dir,
+    };
+    if same { home.unwrap_or(cwd) } else { cwd }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let drive = std::env::var_os("HOMEDRIVE")?;
+                let path = std::env::var_os("HOMEPATH")?;
+                Some(PathBuf::from(drive).join(path))
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
 
 /// Path to the `sodiumd` binary next to the running executable.
 pub fn daemon_program() -> Result<PathBuf, CliError> {
@@ -303,6 +338,26 @@ mod tests {
             }])
         );
         server.await.expect("server task");
+    }
+
+    #[test]
+    fn daemon_launch_from_program_directory_uses_home() {
+        let base = std::env::temp_dir().join(format!("sodium-cwd-test-{}", std::process::id()));
+        let program = base.join("install");
+        let home = base.join("home");
+        std::fs::create_dir_all(&program).expect("program dir");
+        std::fs::create_dir_all(&home).expect("home dir");
+        assert_eq!(
+            resolve_daemon_cwd(program.clone(), &program, Some(home.clone())),
+            home
+        );
+        let project = base.join("project");
+        assert_eq!(
+            resolve_daemon_cwd(project.clone(), &program, Some(home.clone())),
+            project
+        );
+        assert_eq!(resolve_daemon_cwd(program.clone(), &program, None), program);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

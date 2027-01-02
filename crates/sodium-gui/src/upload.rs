@@ -2,6 +2,7 @@
 //! naming and upload framing (R21–R23, R80).
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use sodium_proto::{MAX_UPLOAD_CHUNK_LEN, Message, UploadStart};
@@ -78,6 +79,40 @@ pub fn pasted_image_name(unix_ms: u64) -> String {
     format!("pasted-image-{unix_ms}.png")
 }
 
+/// Write PNG bytes to a new exclusive `pasted-image-<unix_ms>.png` in the system temp dir.
+pub fn write_pasted_image(png_bytes: &[u8], unix_ms: u64) -> Result<PathBuf, UploadError> {
+    let base = pasted_image_name(unix_ms);
+    let dir = std::env::temp_dir();
+    for attempt in 0u32..1024 {
+        let name = if attempt == 0 {
+            base.clone()
+        } else {
+            let stem = base.strip_suffix(".png").unwrap_or(&base);
+            format!("{stem}-{attempt}.png")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(png_bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(UploadError::Io(error.to_string()));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(UploadError::Io(error.to_string())),
+        }
+    }
+    Err(UploadError::Io(
+        "could not create a unique pasted image file".to_string(),
+    ))
+}
+
 /// Text paste is sent as a paste message so the daemon applies the terminal's bracketed paste
 /// mode and bypasses the keymap.
 pub fn paste_text_message(text: &str) -> Message {
@@ -126,7 +161,8 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     Ok(png_bytes)
 }
 
-/// Decode an uncompressed 24/32-bit `CF_DIB` clipboard bitmap into RGBA and encode it as PNG.
+/// Decode a clipboard `CF_DIB`/`CF_DIBV5` bitmap (24/32-bit BI_RGB or 16/32-bit bitfields)
+/// into RGBA and encode it as PNG.
 pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, UploadError> {
     if dib.len() < 40 {
         return Err(UploadError::UnsupportedImage(
@@ -139,32 +175,73 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, UploadError> {
             "invalid DIB header".to_string(),
         ));
     }
-    let width = i32_le(dib, 4);
+    let width_raw = i32_le(dib, 4);
     let height_raw = i32_le(dib, 8);
     let planes = u16_le(dib, 12);
     let bit_count = u16_le(dib, 14);
     let compression = u32_le(dib, 16);
-    if width <= 0 || height_raw == 0 || planes != 1 || compression != 0 {
+    if width_raw <= 0 || height_raw == 0 || planes != 1 {
         return Err(UploadError::UnsupportedImage(
             "unsupported DIB format".to_string(),
         ));
     }
-    if bit_count != 24 && bit_count != 32 {
+    if !matches!(bit_count, 16 | 24 | 32) {
         return Err(UploadError::UnsupportedImage(
-            "only 24-bit and 32-bit DIB bitmaps are supported".to_string(),
+            "only 16-bit, 24-bit and 32-bit DIB bitmaps are supported".to_string(),
         ));
     }
-    let width = width as usize;
+    let mut mask_bytes = 0usize;
+    let (r_mask, g_mask, b_mask, a_mask) = match compression {
+        0 => {
+            if bit_count == 16 {
+                (0x7c00, 0x03e0, 0x001f, 0)
+            } else if bit_count == 24 {
+                (0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0)
+            } else {
+                (0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000)
+            }
+        }
+        3 | 6 => {
+            if header_size >= 52 {
+                let red = u32_le(dib, 40);
+                let green = u32_le(dib, 44);
+                let blue = u32_le(dib, 48);
+                let alpha = if header_size >= 56 {
+                    u32_le(dib, 52)
+                } else {
+                    0
+                };
+                (red, green, blue, alpha)
+            } else {
+                mask_bytes = if compression == 6 { 16 } else { 12 };
+                if dib.len() < header_size + mask_bytes {
+                    return Err(UploadError::UnsupportedImage(
+                        "truncated DIB masks".to_string(),
+                    ));
+                }
+                let red = u32_le(dib, header_size);
+                let green = u32_le(dib, header_size + 4);
+                let blue = u32_le(dib, header_size + 8);
+                let alpha = if compression == 6 {
+                    u32_le(dib, header_size + 12)
+                } else {
+                    0
+                };
+                (red, green, blue, alpha)
+            }
+        }
+        _ => {
+            return Err(UploadError::UnsupportedImage(
+                "unsupported DIB compression".to_string(),
+            ));
+        }
+    };
+    let width = width_raw as usize;
     let top_down = height_raw < 0;
     let height = height_raw.unsigned_abs() as usize;
     let bytes_per_pixel = usize::from(bit_count / 8);
     let stride = (width * usize::from(bit_count)).div_ceil(32) * 4;
-    let palette_bytes = if bit_count <= 8 {
-        (1usize << bit_count) * 4
-    } else {
-        0
-    };
-    let data_start = header_size + palette_bytes;
+    let data_start = header_size + mask_bytes;
     let needed = stride
         .checked_mul(height)
         .and_then(|size| size.checked_add(data_start))
@@ -174,6 +251,10 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, UploadError> {
             "truncated DIB pixels".to_string(),
         ));
     }
+    let (r_shift, r_width) = mask_bits(r_mask);
+    let (g_shift, g_width) = mask_bits(g_mask);
+    let (b_shift, b_width) = mask_bits(b_mask);
+    let (a_shift, a_width) = mask_bits(a_mask);
     let mut rgba = vec![0u8; width * height * 4];
     let mut has_alpha = false;
     for y in 0..height {
@@ -181,30 +262,63 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, UploadError> {
         let row_start = data_start + source_row * stride;
         for x in 0..width {
             let pixel = row_start + x * bytes_per_pixel;
-            let b = dib[pixel];
-            let g = dib[pixel + 1];
-            let r = dib[pixel + 2];
-            let a = if bytes_per_pixel == 4 {
-                dib[pixel + 3]
-            } else {
-                255
+            let value = match bytes_per_pixel {
+                2 => u32::from(u16::from_le_bytes([dib[pixel], dib[pixel + 1]])),
+                3 => {
+                    u32::from(dib[pixel])
+                        | (u32::from(dib[pixel + 1]) << 8)
+                        | (u32::from(dib[pixel + 2]) << 16)
+                }
+                _ => {
+                    u32::from_le_bytes([dib[pixel], dib[pixel + 1], dib[pixel + 2], dib[pixel + 3]])
+                }
             };
-            if a != 0 {
+            let alpha = if a_width == 0 {
+                255
+            } else {
+                mask_value(value, a_shift, a_width)
+            };
+            if a_width != 0 && alpha != 0 {
                 has_alpha = true;
             }
             let dest = (y * width + x) * 4;
-            rgba[dest] = r;
-            rgba[dest + 1] = g;
-            rgba[dest + 2] = b;
-            rgba[dest + 3] = a;
+            rgba[dest] = mask_value(value, r_shift, r_width);
+            rgba[dest + 1] = mask_value(value, g_shift, g_width);
+            rgba[dest + 2] = mask_value(value, b_shift, b_width);
+            rgba[dest + 3] = alpha;
         }
     }
-    if bytes_per_pixel == 4 && !has_alpha {
+    if !has_alpha {
         for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
     }
     encode_png_rgba(width as u32, height as u32, &rgba)
+}
+
+fn mask_bits(mask: u32) -> (u32, u32) {
+    if mask == 0 {
+        return (0, 0);
+    }
+    let shift = mask.trailing_zeros();
+    let width = (mask >> shift).count_ones();
+    (shift, width)
+}
+
+fn mask_value(pixel: u32, shift: u32, width: u32) -> u8 {
+    if width == 0 {
+        return 0;
+    }
+    let raw = if width >= 32 {
+        pixel >> shift
+    } else {
+        (pixel >> shift) & ((1u32 << width) - 1)
+    };
+    if width >= 8 {
+        (raw >> (width - 8)) as u8
+    } else {
+        (raw * 255 / ((1u32 << width) - 1)) as u8
+    }
 }
 
 fn u16_le(bytes: &[u8], offset: usize) -> u16 {
@@ -361,6 +475,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn decode_png_pixels(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        let decoder = png::Decoder::new(std::io::Cursor::new(png));
+        let mut reader = decoder.read_info().expect("png header");
+        let mut buffer = vec![0u8; reader.output_buffer_size().expect("size")];
+        let info = reader.next_frame(&mut buffer).expect("frame");
+        (
+            info.width,
+            info.height,
+            buffer[..info.buffer_size()].to_vec(),
+        )
+    }
+
     #[test]
     fn names_pasted_images_and_encodes_dib_to_png() {
         assert_eq!(
@@ -392,6 +518,77 @@ mod tests {
         assert!(dib_to_png(b"short").is_err());
         let candidate = UploadCandidate::for_pasted_image(png, 42);
         assert_eq!(candidate.name, "pasted-image-42.png");
+
+        // 40-byte header with BI_BITFIELDS masks following the header, no alpha mask.
+        let mut bitfields = Vec::new();
+        bitfields.extend_from_slice(&40u32.to_le_bytes());
+        bitfields.extend_from_slice(&1i32.to_le_bytes());
+        bitfields.extend_from_slice(&(-1i32).to_le_bytes());
+        bitfields.extend_from_slice(&1u16.to_le_bytes());
+        bitfields.extend_from_slice(&32u16.to_le_bytes());
+        bitfields.extend_from_slice(&3u32.to_le_bytes());
+        bitfields.extend_from_slice(&0u32.to_le_bytes());
+        bitfields.extend_from_slice(&[0u8; 16]);
+        bitfields.extend_from_slice(&0x00ff_0000u32.to_le_bytes());
+        bitfields.extend_from_slice(&0x0000_ff00u32.to_le_bytes());
+        bitfields.extend_from_slice(&0x0000_00ffu32.to_le_bytes());
+        bitfields.extend_from_slice(&[0x33, 0x22, 0x11, 0x00]);
+        let (_, _, pixels) = decode_png_pixels(&dib_to_png(&bitfields).expect("bitfields png"));
+        assert_eq!(pixels, vec![0x11, 0x22, 0x33, 255]);
+
+        // BITMAPV5HEADER masks including alpha by left shifts inside the header.
+        let mut v5 = Vec::new();
+        v5.extend_from_slice(&124u32.to_le_bytes());
+        v5.extend_from_slice(&1i32.to_le_bytes());
+        v5.extend_from_slice(&(-1i32).to_le_bytes());
+        v5.extend_from_slice(&1u16.to_le_bytes());
+        v5.extend_from_slice(&32u16.to_le_bytes());
+        v5.extend_from_slice(&3u32.to_le_bytes());
+        v5.extend_from_slice(&0u32.to_le_bytes());
+        v5.extend_from_slice(&[0u8; 16]);
+        v5.extend_from_slice(&0x0000_00ffu32.to_le_bytes());
+        v5.extend_from_slice(&0x0000_ff00u32.to_le_bytes());
+        v5.extend_from_slice(&0x00ff_0000u32.to_le_bytes());
+        v5.extend_from_slice(&0xff00_0000u32.to_le_bytes());
+        v5.resize(124, 0);
+        v5.extend_from_slice(&[0xdd, 0xcc, 0xbb, 0xaa]);
+        let (_, _, pixels) = decode_png_pixels(&dib_to_png(&v5).expect("v5 png"));
+        assert_eq!(pixels, vec![0xdd, 0xcc, 0xbb, 0xaa]);
+
+        // 16-bit BI_BITFIELDS with RGB565 masks.
+        let mut rgb565 = Vec::new();
+        rgb565.extend_from_slice(&40u32.to_le_bytes());
+        rgb565.extend_from_slice(&1i32.to_le_bytes());
+        rgb565.extend_from_slice(&(-1i32).to_le_bytes());
+        rgb565.extend_from_slice(&1u16.to_le_bytes());
+        rgb565.extend_from_slice(&16u16.to_le_bytes());
+        rgb565.extend_from_slice(&3u32.to_le_bytes());
+        rgb565.extend_from_slice(&0u32.to_le_bytes());
+        rgb565.extend_from_slice(&[0u8; 16]);
+        rgb565.extend_from_slice(&0xf800u32.to_le_bytes());
+        rgb565.extend_from_slice(&0x07e0u32.to_le_bytes());
+        rgb565.extend_from_slice(&0x001fu32.to_le_bytes());
+        rgb565.extend_from_slice(&[0x00, 0xf8, 0, 0]);
+        let (_, _, pixels) = decode_png_pixels(&dib_to_png(&rgb565).expect("rgb565 png"));
+        assert_eq!(pixels, vec![255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn writes_unique_pasted_image_files_without_overwrite() {
+        let stamp = 0x7f00_0000_0000 | u64::from(std::process::id());
+        let first = write_pasted_image(b"first-png", stamp).expect("first image");
+        let second = write_pasted_image(b"second-png", stamp).expect("second image");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).expect("first read"), b"first-png");
+        assert_eq!(std::fs::read(&second).expect("second read"), b"second-png");
+        assert!(
+            first
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("pasted-image-") && name.ends_with(".png"))
+        );
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
     }
 
     #[test]

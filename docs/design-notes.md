@@ -345,7 +345,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   Each viewer has its own scrollback view of the focused pane, pinned to the content it was
   reading as new output arrives, and reset to the live bottom on view changes and grid resizes.
   Attaching never kicks or takes over another viewer. Control connections are not viewers.
-  The wire protocol version is 10.
+  The wire protocol version is 17.
 - **Why** — several windows can watch and drive one session at once without one viewer silently
   replacing another; latest-activity sizing keeps the grid on the viewer being used, and
   per-viewer scrolling lets one viewer read history without moving another's view.
@@ -371,8 +371,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   24 cells, configurable `4..=128`) bounds rendered title text including trailing `...`, so a
   long terminal title cannot consume the whole row; explicit filters are bounded by the same
   limit.
-  The daemon refreshes status tokens from the focused pane (live OS process cwd where exposed,
-  else initial daemon cwd, with OSC 7/OSC 9;9 from the shell overriding) and git status at most
+  The daemon refreshes status tokens from the focused pane (OSC 7/OSC 9;9 where present, else
+  the deepest live descendant process cwd on Windows, else live shell process cwd where
+  exposed, else the pane's starting directory) and git status at most
   twice per second; Lua widgets run in the same refresh. The row is still
   one grid row and never a separate UI widget.
 - **Why** — deterministic layout that never jumps and renders in the client's own font, while
@@ -436,13 +437,26 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 - **Decision** — when `shell` is not configured, resolution follows the platform order starting
   from `$SHELL` (Unix) or `%COMSPEC%` (Windows), then the documented command fallbacks. Shells
-  launch with no arguments in the daemon's current directory (passed explicitly to the PTY spawn).
+  launch with no arguments, except `pwsh`/`powershell`, which launch with `-NoExit -Command` to
+  wrap the prompt and emit OSC 9;9 for the current filesystem location. A session's first pane
+  starts in the daemon's current directory; splits, floating panes and new tabs start in the
+  focused pane's directory: shell OSC 7/OSC 9;9 when it differs from the shell OS cwd, else the
+  deepest live descendant process cwd on Windows, else OSC or the live shell cwd, else the pane's
+  starting directory, falling back to the
+  daemon's current directory when that path is unknown or gone. The CLI starts a daemon in the
+  launcher's directory; when that directory is the daemon's own program directory (installed
+  Start Menu shortcut or portable EXE launch), it uses the user's home directory instead. The
+  installer shortcut also sets `WorkingDir` to `%USERPROFILE%`. The starting directory is passed
+  explicitly to the PTY spawn.
 - **Why** — respects the user's environment and works across Windows, Linux and macOS; the
   explicit cwd prevents ConPTY from starting shells in the user profile instead of the launch
-  directory. PowerShell `Set-Location` does not change its OS process cwd, so pane cwd follows
-  OSC 7/OSC 9;9 when the prompt emits it.
-- **Trap** — hardcoding `execvp("sh")` or `cmd.exe`, ignoring `$SHELL`/`%COMSPEC%`, or passing
-  extra arguments/flags when launching the shell.
+  directory, and inheriting the focused pane's directory matches terminal expectations.
+  PowerShell `Set-Location` does not change its OS process cwd, so sodium's prompt wrapper emits
+  OSC 9;9; a foreground child's cwd (an app launched from the shell after `cd`) wins when the
+  shell's OSC and OS cwd agree.
+- **Trap** — hardcoding `execvp("sh")` or `cmd.exe`, ignoring `$SHELL`/`%COMSPEC%`, passing
+  unneeded arguments/flags to non-PowerShell shells, or spawning splits/tabs in the daemon cwd
+  instead of the focused pane's directory.
 
 ### Missing configured shell falls back
 
@@ -484,18 +498,23 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Uploads
 
-- **Decision** — file drops and clipboard images upload only from the native client and only
-  while attached to a remote SSH target. The daemon streams chunks to a temp file, hashes with
-  SHA-256, enforces size, requires exact length/digest, quotes the remote path for the active
-  shell family, and injects it into the active focused pane, wrapped in bracketed-paste markers
-  only when that terminal has bracketed paste enabled. Any failure injects nothing and reports
-  `upload failed: <detail>`.
+- **Decision** — upload capture lives only in the native client. File drops and pasted file
+  lists on a remote SSH target upload to the remote daemon; in a local session drops and
+  file-list pastes insert shell-quoted local paths. A clipboard image is decoded (registered
+  `PNG` when valid, otherwise `CF_DIB`/`CF_DIBV5` encoded to PNG) and named
+  `pasted-image-<unix_ms>.png`: a remote SSH target uploads it, while a local session writes it
+  exclusively to the system temporary directory and inserts that quoted path. The daemon streams
+  uploaded chunks to a temp file, hashes with SHA-256, enforces size, requires exact
+  length/digest, quotes the remote path for the active shell family, and injects it into the
+  active focused pane, wrapped in bracketed-paste markers only when that terminal has bracketed
+  paste enabled. Any failure injects nothing and reports `upload failed: <detail>`.
 - **Why** — matches the remote-upload requirement; streaming keeps memory bounded, digest and
   active-pane re-checks prevent injecting a path for a failed copy, and shell-family quoting is
-  needed for PowerShell/cmd/fish as well as POSIX shells.
-- **Trap** — enabling local copy or TUI upload, injecting before digest verification, overwriting
-  an existing remote file, always wrapping bracketed paste, or assuming POSIX quoting on every
-  remote shell.
+  needed for PowerShell/cmd/fish as well as POSIX shells. Locally, staging a pasted image as a
+  temp PNG gives pane applications a real file path just like a dropped image.
+- **Trap** — uploading locally instead of inserting an exclusive temp path, injecting before
+  digest verification, overwriting an existing remote file, always wrapping bracketed paste, or
+  assuming POSIX quoting on every remote shell.
 
 ### Upload names
 
@@ -544,8 +563,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Decision** — the native client is kitty-like: a plain OS window with only the platform's
   standard title bar. `chrome.enabled = false` removes title bar, border and window controls.
   v0.1 uses a minimal Win32 window; Linux uses plain GTK4 (no libadwaita) and macOS a small
-  AppKit `NSWindow` bridge (no SwiftUI custom chrome) in later milestones. No custom header bars,
-  toolbars, sidebars or client-drawn controls; GUI failure never blocks attach (TUI fallback).
+  AppKit `NSWindow` bridge (no SwiftUI custom chrome) in later milestones. The native window
+  title follows the active tab's effective title (explicit rename, else automatic OSC 0/2/shell
+  title, else `sodium`). No custom header bars, toolbars, sidebars or client-drawn controls; GUI
+  failure never blocks attach (TUI fallback).
 - **Why** — matches kitty's restraint and keeps GUI code small, while the terminal engine stays
   libghostty.
 - **Trap** — adopting WinUI 3, libadwaita header bars, SwiftUI custom chrome or custom-drawn title
@@ -584,34 +605,111 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Native selection, mouse and copy
 
-- **Decision** — in the native client, dragging selects visible terminal cells within one pane
-  (not tab bar or dividers), highlights them with `colors.selection`, and `ctrl+shift+c` or
-  `ctrl+insert` copies the selected text to the system clipboard; typing a non-copy key or
-  pasting dismisses the selection so stale blocks never stay painted over new terminal input.
-  Left-clicking a visible tab label in the status row selects that tab (matching the configured
-  tab formats and overflow window); clicking blank status areas, separators, left/right status
-  text, or the active tab does nothing. TUI selection/copy stays with the host terminal.
+- **Decision** — in the native client, dragging selects terminal cells within one pane (not tab
+  bar or dividers), highlights them with `colors.selection`, and `ctrl+shift+c` or
+  `ctrl+insert` copies the selected text to the system clipboard. Selection endpoints are stored
+  as absolute scrollback lines plus composed-grid columns: the server's `Message::PaneViews`
+  reports each visible pane's rectangle, absolute view top and scrollback length, so the highlight
+  follows its content when the view or output moves. Wheeling the pane while holding the selection
+  button extends or shrinks the moving end by the lines the view actually scrolled, allowing a
+  drag selection to span several scrollback screens; the copy shortcut sends the ordered
+  pane-relative range in `Message::CopySelection` and the daemon extracts the full range from the
+  focused pane's scrollback (trimming trailing blanks per line and joining soft-wrapped rows back
+  into one continuous line, keeping hard newlines) before replying `Message::Yanked`,
+  which the native client writes to `CF_UNICODETEXT`. Typing a non-copy key, pasting, entering
+  copy mode or resizing dismisses the selection so stale blocks never stay painted over new
+  terminal input. Left-clicking a visible tab label in the status row selects that tab (matching
+  the configured tab formats and overflow window); clicking blank status areas, separators,
+  left/right status text, or the active tab does nothing. Application mouse reporting and its
+  wheel path stay unchanged; Shift keeps native drag/wheel selection. TUI mouse selection/copy
+  stays with the host terminal; keyboard copy mode is the separate daemon-backed path below.
 - **Why** — completes the selection feature instead of leaving a highlight-only half-behavior;
-  host terminals already implement their own selection.
+  host terminals already implement their own selection, and the daemon already owns scrollback
+  snapshots and extraction.
 - **Trap** — leaving selection without copy, adding custom selection menus, letting a drag span
-  panes/tab bar/dividers, building a selection UI in TUI, changing selection state without
-  posting a window repaint so the highlight stays frozen until terminal output triggers a frame,
-  or leaving a selection highlighted after typing replaces the terminal contents.
+  panes/tab bar/dividers, building a selection UI in TUI, keeping viewport-relative selection
+  coordinates so wheel scrolling only re-highlights stale rows or copy misses scrolled-out lines,
+  caching scrollback in the client, changing selection state without posting a window repaint so
+  the highlight stays frozen until terminal output triggers a frame, or leaving a selection
+  highlighted after typing replaces the terminal contents.
+
+### Copy mode and yank
+
+- **Decision** — each attached viewer has its own copy-mode state on `ClientState` for the
+  focused pane; the protocol adds `Command::CopyMode`, `Message::CopyModeAction`, and
+  server-to-client `Message::CopyMode { active }` / `Message::Yanked { text }`. The entry action
+  `copy-mode` defaults to `leader [` (`keys.bind.copy-mode` overrides it). Inside copy mode the
+  client maps a fixed tmux vi table: arrows/`h`/`j`/`k`/`l`, `PageUp`/`PageDown`/`Ctrl+B`/`Ctrl+F`,
+  `Ctrl+U`/`Ctrl+D`, `g`/`G`, `H`/`M`/`L`, `0`/`$`/`Home`/`End`, and `w`/`e`/`b` word
+  forward/end/back across alphanumeric/underscore and punctuation runs; `v`/`Space` begin
+  character selection, `V` line selection, `Ctrl+V` toggles rectangle selection, `Escape` clears
+  a selection or exits, `q`/`Ctrl+C` cancel, and `y`/`Enter` yank and exit. While any viewer has
+  copy mode active on a pane, the daemon skips pumping that pane's PTY output so the terminal
+  grid and scrollback stay frozen for every viewer, resuming and draining buffered output when
+  the last copy mode on that pane ends; the process is not signalled. The daemon composes
+  the selection into the viewer's grid with a new `attrs::SELECTION` bit (painted with the
+  client's `colors.selection`) and replaces the composed cursor with a block copy cursor; the
+  terminal's absolute scrollback lines and `view_top` keep the cursor visible without touching
+  other viewers or the PTY. Character and linewise yanks trim trailing blank cells per line and
+  join rows the terminal soft-wrapped back into one continuous line, keeping hard newlines;
+  rectangular yanks keep every row's selected column width with spaces. The GUI writes
+  `CF_UNICODETEXT`; the TUI emits OSC 52. Tab/pane/layout/size changes and non-copy input cancel
+  copy mode for that viewer.
+- **Why** — tmux users expect visual selection over scrollback with `v`/`V`/`Ctrl+V`/`y`; the
+  server already owns scrollback snapshots and per-viewer scroll state, while the clients own
+  the system/host clipboard and the local selection colour.
+- **Trap** — forwarding copy-mode keys to the PTY, sharing selection or viewport state across
+  viewers, scrolling the shared terminal without restoring its offset, hardcoding a server-side
+  highlight colour, trimming rectangle padding, claiming mouse-driven copy mode (drag selection
+  keeps its existing native path), or leaving a pane paused after copy mode exits or its viewer
+  disconnects. Search, `W`/`E`/`B` WORD motions, numeric prefixes and `copy-pipe` are not built:
+  `shortcut: copy-mode selection is character/line/rectangle over fixed vi movement keys,
+  upgrade when search/counted motion is requested`.
+
+### Keyboard scrollback
+
+- **Decision** — normal-mode actions `scroll-up`/`scroll-down` default to `leader ctrl+u`/
+  `leader ctrl+d` and move only the requesting viewer's `scroll_top` by half the focused pane's
+  terminal rows (minimum 1); `scroll-top`/`scroll-bottom` default to `leader g`/`leader G` and
+  jump to absolute line 0 or back to the live bottom (`None`). They map to appended
+  `Command::{ScrollUp, ScrollDown, ScrollTop, ScrollBottom}` wire variants. Like wheel
+  `Message::Scroll`, these commands update the same per-viewer scroll view, clamp to available
+  scrollback, wake only that viewer, and are excluded from viewer-activity sizing so they never
+  resize the session or change the active size owner. A bare uppercase ASCII letter normalizes
+  to `shift` plus its lowercase key in chord lookup (and `leader G` parses as `shift+g`), so GUI
+  `Shift+G` and TUI uppercase `G` resolve identically. Copy mode keeps its own
+  `Ctrl+U`/`Ctrl+D`/`g`/`G` cursor semantics because its keys are routed before the normal
+  keymap. A scroll action latches `MapperState::ScrollRepeat`: modified scroll chords still
+  bound at the leader (default `Ctrl+D`/`Ctrl+U`) continue without the leader until a plain or
+  unrelated chord resets the latch; leader always starts a fresh leader sequence.
+- **Why** — keyboard users need the same scrollback access as the mouse wheel; reusing
+  `scroll_top` keeps view changes, input resets and multi-viewer isolation consistent.
+- **Trap** — counting scroll commands as viewer activity (stealing size ownership or resizing
+  the session), sharing the offset across viewers or with the terminal, snapping back to bottom
+  after a top/bottom jump, or making uppercase `G` unreachable from the TUI byte stream.
 
 ### Mouse reporting to PTY applications
 
 - **Decision** — the focused pane's terminal mouse state drives reporting. The client sends
-  composed-cell `Mouse` events; the daemon maps them to the pane and encodes them with libghostty's
-  mouse encoder in the terminal's active format. A `MouseTracking` message tells the client when
-  the focused pane reports mouse input and where its pane rectangle is; otherwise wheel events
-  scroll scrollback and drag selects text. Shift-drag always stays native selection. Clicking a
-  pane sends `FocusPane`; left-clicking a visible status-row tab label sends the same message and
-  the daemon selects that tab.
+  `Mouse` events carrying the composed-grid cell plus the pointer's pixel offset inside that cell;
+  the daemon maps them to the pane and encodes them with libghostty's mouse encoder in the
+  terminal's active format, so SGR-Pixels (DEC 1016) reports the real pointer pixel instead of the
+  cell centre. A `MouseTracking` message tells the client when the focused pane reports mouse
+  input, whether any-event tracking (DEC 1003) wants button-less hover motion (`hover`), whether
+  SGR-Pixels wants per-pixel motion (`pixels`), and where its pane rectangle is; `PaneLayout` sends every
+  visible pane's inner rectangle in painted overlay order. Clients hit-test clicks, native drag
+  selection and image clipping against that server layout instead of parsing box-drawing glyphs
+  from the composed grid, so application output and double borders cannot hide panes. Otherwise
+  wheel events scroll scrollback and drag selects text. Shift-drag always stays native selection.
+  Clicking a pane sends `FocusPane`; left-clicking a visible status-row tab label sends the same
+  message and the daemon selects that tab.
 - **Why** — reuses libghostty's mode/format handling (X10, UTF-8, SGR, URXVT, SGR-pixels) instead
   of reimplementing it in the client, keeps selection reachable in mouse-aware apps, and keeps
   keyboard routing aligned with click focus.
 - **Trap** — sending drag gestures both as selection and as mouse reports, hard-coding SGR in the
-  client, or ignoring local pane focus on click.
+  client, ignoring local pane focus on click, or deriving pane hit boxes from glyph heuristics
+  (an app may draw the same box-drawing characters or the configured border style may use
+  double lines).
 
 ### Paste, drop and path insertion
 
@@ -629,7 +727,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 - **Decision** — a CLI launched from an existing terminal outside sodium defaults to TUI;
   launching without an existing terminal or with `--gui` opens the native GUI; `--tui` forces the
-  terminal client. Pane shells get `SODIUM=1`, `SODIUM_SESSION` and `SODIUM_PANE`. Running
+  terminal client. Pane shells get `SODIUM=1`, `SODIUM_SESSION`, `SODIUM_PANE` and a unique
+  `KITTY_WINDOW_ID` (`<daemon-pid> << 32 | pane-id`); launcher `TERM_PROGRAM` and
+  `TERM_PROGRAM_VERSION` are stripped so Kitty-graphics clients (`omp`, `yazi`) detect image
+  support from `KITTY_WINDOW_ID` instead of the host terminal or an image-less identity. Running
   `sodium [attach] [--ssh <target>] [<session>]` inside a native GUI pane sends a local switch
   request over a per-session user pipe/socket; the GUI attaches the target in the same window,
   pushes the old connection onto a return stack, and the CLI exits immediately. `--tui` inside a

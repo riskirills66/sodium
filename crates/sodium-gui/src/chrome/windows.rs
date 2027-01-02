@@ -5,17 +5,20 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sodium_core::config::{Config, Rgb, TabsPosition};
+use sodium_core::copy_mode;
 use sodium_core::keymap::{KeyChord, KeyMapper, Keymap, MapperState};
 use sodium_core::server::{read_client_message, write_client_message};
 use sodium_core::transport::{ClientStream, Listener};
 use sodium_proto::{
     Cell, CellMetrics, Color, Command, KeyCode, Message, Mods, MouseAction, MouseButton,
-    MouseTracking, Resize, UploadResult, ViewportMetrics, attrs, error_code, tabs_position,
+    MouseEvent, MouseTracking, PaneView, Resize, UploadResult, ViewportMetrics, attrs, error_code,
+    tabs_position,
 };
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
@@ -23,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::chrome::{self, layered_alpha};
 use crate::control::{self, ConnectionSpec};
-use crate::render::{CellRect, GraphicsState, Grid, Theme, dim_color, pane_rects, resolve_color};
+use crate::render::{CellRect, GraphicsState, Grid, Theme, dim_color, resolve_color};
 use crate::selection::{self, Selection};
 use crate::upload::{self, UploadCandidate};
 use crate::{GuiError, KeyAction, handle_key_chord};
@@ -32,6 +35,7 @@ type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;
 type Hdc = *mut c_void;
 type Hgdiobj = *mut c_void;
+type Hrgn = *mut c_void;
 type Hbrush = *mut c_void;
 type Hfont = *mut c_void;
 type Hdrop = *mut c_void;
@@ -62,7 +66,7 @@ struct AbcFloat {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Rect {
     left: i32,
     top: i32,
@@ -132,6 +136,15 @@ struct BitmapInfo {
     colors: [u32; 1],
 }
 
+#[repr(C)]
+struct RgnDataHeader {
+    header_size: u32,
+    kind: u32,
+    count: u32,
+    bytes: u32,
+    bounds: Rect,
+}
+
 const SW_SHOW: i32 = 5;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
@@ -145,7 +158,6 @@ const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSCHAR: u32 = 0x0106;
 const WM_APP_UPDATE: u32 = 0x8001;
-const WM_APP_TICK: u32 = 0x8002;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -201,6 +213,7 @@ const VK_SUBTRACT: i32 = 0x6D;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const TRANSPARENT: i32 = 1;
 const DIB_RGB_COLORS: u32 = 0;
@@ -277,9 +290,11 @@ unsafe extern "system" {
     fn GetClipboardData(format: u32) -> Hglobal;
     fn SetClipboardData(format: u32, memory: Hglobal) -> Hglobal;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
     fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
     fn SetWindowLongW(hwnd: Hwnd, index: i32, value: i32) -> i32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
     fn SendMessageW(hwnd: Hwnd, message: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
     fn GetSystemMetrics(index: i32) -> i32;
     fn CreateIconFromResourceEx(
@@ -292,11 +307,6 @@ unsafe extern "system" {
         flags: u32,
     ) -> *mut c_void;
     fn SetProcessDPIAware() -> i32;
-}
-
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmFlush() -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -357,6 +367,9 @@ unsafe extern "system" {
     fn GetTextFaceW(hdc: Hdc, count: i32, face: *mut u16) -> i32;
     fn GetTextExtentPoint32W(hdc: Hdc, text: *const u16, count: i32, size: *mut Size) -> i32;
     fn FillRect(hdc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
+    fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> Hrgn;
+    fn GetUpdateRgn(hwnd: Hwnd, rgn: Hrgn, erase: i32) -> i32;
+    fn GetRegionData(rgn: Hrgn, count: u32, data: *mut RgnDataHeader) -> u32;
     fn StretchDIBits(
         hdc: Hdc,
         x_dest: i32,
@@ -530,6 +543,15 @@ impl Drop for BackBuffer {
     }
 }
 
+/// Pointer position as a composed-grid cell plus the pixel offset inside that cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerCell {
+    row: u16,
+    col: u16,
+    offset_x_px: u16,
+    offset_y_px: u16,
+}
+
 struct WindowState {
     grid: Grid,
     graphics: GraphicsState,
@@ -548,8 +570,10 @@ struct WindowState {
     selection: Option<Selection>,
     dragging: bool,
     mouse_tracking: MouseTracking,
+    pane_layout: Vec<CellRect>,
+    pane_views: Vec<PaneView>,
     app_mouse_button: Option<MouseButton>,
-    last_mouse_cell: Option<(u16, u16)>,
+    last_mouse_motion: Option<PointerCell>,
     wheel_remainder: i32,
     pending_high_surrogate: Option<u16>,
     cell_w: i32,
@@ -566,10 +590,14 @@ struct WindowState {
     should_quit: bool,
     next_upload_id: u32,
     dirty: bool,
+    damage_rows: Vec<Option<(u16, u16)>>,
     suppress_char: bool,
     prompt: Option<String>,
     notice: Option<(String, Instant)>,
-    last_update: Option<Instant>,
+    window_title: String,
+    title_changed: bool,
+    copy_mode: bool,
+    pending_clipboard: Option<String>,
 }
 
 impl WindowState {
@@ -603,8 +631,10 @@ impl WindowState {
             selection: None,
             dragging: false,
             mouse_tracking: MouseTracking::default(),
+            pane_layout: Vec::new(),
+            pane_views: Vec::new(),
             app_mouse_button: None,
-            last_mouse_cell: None,
+            last_mouse_motion: None,
             wheel_remainder: 0,
             pending_high_surrogate: None,
             cell_w: i32::from(cw).max(1),
@@ -621,10 +651,14 @@ impl WindowState {
             should_quit: false,
             next_upload_id: 1,
             dirty: true,
+            damage_rows: Vec::new(),
             suppress_char: false,
             prompt: None,
             notice: None,
-            last_update: None,
+            window_title: "sodium".to_string(),
+            title_changed: false,
+            copy_mode: false,
+            pending_clipboard: None,
         }
     }
 
@@ -638,8 +672,30 @@ impl WindowState {
         }
     }
 
-    fn panes(&self) -> Vec<CellRect> {
-        pane_rects(&self.grid, self.tab_bar_row())
+    fn panes(&self) -> &[CellRect] {
+        &self.pane_layout
+    }
+
+    fn pane_view(&self, pane: CellRect) -> Option<PaneView> {
+        self.pane_views.iter().copied().find(|view| {
+            view.row == pane.y
+                && view.col == pane.x
+                && view.rows == pane.height
+                && view.cols == pane.width
+        })
+    }
+
+    fn pane_top(&self, pane: CellRect) -> Option<usize> {
+        self.pane_view(pane).map(|view| view.top as usize)
+    }
+
+    fn pane_view_mut(&mut self, pane: CellRect) -> Option<&mut PaneView> {
+        self.pane_views.iter_mut().find(|view| {
+            view.row == pane.y
+                && view.col == pane.x
+                && view.rows == pane.height
+                && view.cols == pane.width
+        })
     }
 
     fn mouse_pane_rect(&self) -> Option<CellRect> {
@@ -679,16 +735,41 @@ impl WindowState {
             && self.grid.rows > 0
     }
 
-    fn clamp_mouse_cell(&self, row: u16, col: u16) -> (u16, u16) {
-        let Some(pane) = self.mouse_pane_rect() else {
-            return (row, col);
-        };
-        if pane.width == 0 || pane.height == 0 {
-            return (row, col);
+    fn pointer(&self, x: i32, y: i32) -> PointerCell {
+        grid_pointer(
+            x,
+            y,
+            self.padding(),
+            self.cell_w,
+            self.cell_h,
+            self.grid.cols,
+            self.grid.rows,
+        )
+    }
+
+    fn clamp_mouse_position(&self, position: PointerCell) -> PointerCell {
+        match self.mouse_pane_rect() {
+            Some(pane) => clamp_pointer_to_pane(position, pane, self.cell_w, self.cell_h),
+            None => position,
         }
-        let max_col = pane.x.saturating_add(pane.width - 1);
-        let max_row = pane.y.saturating_add(pane.height - 1);
-        (row.clamp(pane.y, max_row), col.clamp(pane.x, max_col))
+    }
+
+    fn send_mouse(
+        &self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        mods: Mods,
+        position: PointerCell,
+    ) {
+        self.send(Message::Mouse(MouseEvent {
+            action,
+            button,
+            mods,
+            row: position.row,
+            col: position.col,
+            offset_x_px: position.offset_x_px,
+            offset_y_px: position.offset_y_px,
+        }));
     }
 
     fn content_rect(&self) -> CellRect {
@@ -716,31 +797,35 @@ impl WindowState {
     }
 
     fn apply_message(&mut self, message: Message) {
-        if matches!(
-            message,
-            Message::Full(_)
-                | Message::Cells(_)
-                | Message::Cursor(_)
-                | Message::GraphicsImage(_)
-                | Message::GraphicsPlace(_)
-                | Message::GraphicsRemove(_)
-        ) {
-            self.last_update = Some(Instant::now());
-        }
         match message {
             Message::Full(full) => {
                 if self.grid.apply_full(&full).is_ok() {
                     self.selection = None;
                     self.dirty = true;
+                    self.damage_rows.clear();
                 }
             }
             Message::Cells(cells) => {
                 self.grid.apply_cells(&cells);
-                self.dirty = true;
+                for update in &cells.updates {
+                    let width = u16::try_from(update.cells.len()).unwrap_or(u16::MAX);
+                    self.mark_cell_damage(update.row, update.col, width);
+                }
             }
             Message::Cursor(cursor) => {
+                let old = self
+                    .grid
+                    .cursor
+                    .as_ref()
+                    .filter(|cursor| cursor.visible)
+                    .map(|cursor| (cursor.row, cursor.col));
+                if let Some((row, col)) = old {
+                    self.mark_cell_damage(row, col, 1);
+                }
                 self.grid.apply_cursor(&cursor);
-                self.dirty = true;
+                if cursor.visible {
+                    self.mark_cell_damage(cursor.row, cursor.col, 1);
+                }
             }
             Message::GraphicsImage(image) => {
                 if self.graphics.apply_image(&image) {
@@ -757,9 +842,39 @@ impl WindowState {
             }
             Message::MouseTracking(tracking) => {
                 self.mouse_tracking = tracking;
+                self.last_mouse_motion = None;
                 if !tracking.enabled {
                     self.app_mouse_button = None;
-                    self.last_mouse_cell = None;
+                }
+            }
+            Message::PaneLayout { panes } => {
+                self.pane_layout = panes
+                    .into_iter()
+                    .map(|pane| CellRect {
+                        x: pane.col,
+                        y: pane.row,
+                        width: pane.cols,
+                        height: pane.rows,
+                    })
+                    .collect();
+            }
+            Message::PaneViews { panes } => {
+                let old_top = self
+                    .selection
+                    .and_then(|selection| self.pane_view(selection.pane))
+                    .map(|view| view.top);
+                self.pane_views = panes;
+                if let Some(selection) = self.selection {
+                    if let Some(view) = self.pane_view(selection.pane) {
+                        if Some(view.top) != old_top {
+                            let end_row = selection.pane.y.saturating_add(selection.pane.height);
+                            for row in selection.pane.y..end_row {
+                                self.mark_cell_damage(row, selection.pane.x, selection.pane.width);
+                            }
+                        }
+                    } else {
+                        clear_selection_in(self);
+                    }
                 }
             }
             Message::CommandResult {
@@ -795,6 +910,28 @@ impl WindowState {
                         .send(ConnectionCommand::Renamed { old, new: name });
                 }
             }
+            Message::WindowTitle { title } => {
+                let title = if title.is_empty() {
+                    "sodium".to_string()
+                } else {
+                    title
+                };
+                if self.window_title != title {
+                    self.window_title = title;
+                    self.title_changed = true;
+                }
+            }
+            Message::CopyMode { active } => {
+                self.copy_mode = active;
+                if active {
+                    self.selection = None;
+                    self.dragging = false;
+                    self.dirty = true;
+                }
+            }
+            Message::Yanked { text } => {
+                self.pending_clipboard = Some(text);
+            }
             Message::UploadResult(UploadResult {
                 ok: false, message, ..
             }) => {
@@ -810,6 +947,67 @@ impl WindowState {
 
     fn send(&self, message: Message) {
         let _ = self.writer_tx.send((self.current_id, message));
+    }
+
+    fn mark_cell_damage(&mut self, row: u16, col: u16, width: u16) {
+        if self.grid.rows == 0 || self.grid.cols == 0 {
+            self.dirty = true;
+            return;
+        }
+        if row >= self.grid.rows || col >= self.grid.cols {
+            return;
+        }
+        if self.damage_rows.len() != usize::from(self.grid.rows) {
+            self.damage_rows.clear();
+            self.damage_rows.resize(usize::from(self.grid.rows), None);
+        }
+        let end = u32::from(col)
+            .saturating_add(u32::from(width.max(1)))
+            .min(u32::from(self.grid.cols)) as u16;
+        if end <= col {
+            return;
+        }
+        let entry = &mut self.damage_rows[usize::from(row)];
+        *entry = Some(match *entry {
+            Some((start, current_end)) => (start.min(col), current_end.max(end)),
+            None => (col, end),
+        });
+    }
+
+    fn take_damage_rects(&mut self, padding: i32, cell_w: i32, cell_h: i32) -> Vec<Rect> {
+        let rows = usize::from(self.grid.rows).min(self.damage_rows.len());
+        let mut rects = Vec::new();
+        let mut row = 0usize;
+        while row < rows {
+            let Some((mut min_col, mut max_col)) = self.damage_rows[row] else {
+                row += 1;
+                continue;
+            };
+            let start = row;
+            row += 1;
+            while row < rows {
+                let Some((col_start, col_end)) = self.damage_rows[row] else {
+                    break;
+                };
+                min_col = min_col.min(col_start);
+                max_col = max_col.max(col_end);
+                row += 1;
+            }
+            let left = padding + i32::from(min_col) * cell_w;
+            let top = padding + i32::try_from(start).unwrap_or(0) * cell_h;
+            let right = padding + i32::from(max_col) * cell_w;
+            let bottom = padding + i32::try_from(row).unwrap_or(0) * cell_h;
+            if right > left && bottom > top {
+                rects.push(Rect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+            }
+        }
+        self.damage_rows.clear();
+        rects
     }
 
     fn begin_return(&mut self) {
@@ -838,8 +1036,10 @@ impl WindowState {
         self.selection = None;
         self.dragging = false;
         self.mouse_tracking = MouseTracking::default();
+        self.pane_layout.clear();
+        self.pane_views.clear();
         self.app_mouse_button = None;
-        self.last_mouse_cell = None;
+        self.last_mouse_motion = None;
         self.wheel_remainder = 0;
         self.pending_high_surrogate = None;
         self.mapper = KeyMapper::new();
@@ -850,8 +1050,12 @@ impl WindowState {
         self.suppress_char = false;
         self.prompt = None;
         self.notice = None;
-        self.last_update = None;
+        self.window_title = "sodium".to_string();
+        self.title_changed = true;
+        self.copy_mode = false;
+        self.pending_clipboard = None;
         self.dirty = true;
+        self.damage_rows.clear();
     }
 
     fn overlay_status(&self) -> Option<(u16, Vec<Cell>)> {
@@ -1085,18 +1289,27 @@ impl WindowState {
     }
 
     fn upload_pasted_image(&mut self, png_bytes: Vec<u8>) {
-        if !upload::upload_allowed(self.remote_ssh) {
-            return;
-        }
         let unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or(0);
-        let candidate = UploadCandidate::for_pasted_image(png_bytes, unix_ms);
-        let id = self.next_upload_id;
-        self.next_upload_id = self.next_upload_id.wrapping_add(1).max(1);
-        for message in upload::upload_messages(id, &candidate) {
-            self.send(message);
+        if upload::upload_allowed(self.remote_ssh) {
+            let candidate = UploadCandidate::for_pasted_image(png_bytes, unix_ms);
+            let id = self.next_upload_id;
+            self.next_upload_id = self.next_upload_id.wrapping_add(1).max(1);
+            for message in upload::upload_messages(id, &candidate) {
+                self.send(message);
+            }
+            return;
+        }
+        match upload::write_pasted_image(&png_bytes, unix_ms) {
+            Ok(path) => {
+                let path = path.to_string_lossy().into_owned();
+                self.send(Message::PastePaths { paths: vec![path] });
+            }
+            Err(error) => {
+                self.pending_dialog = Some(error.to_string());
+            }
         }
     }
 }
@@ -1107,8 +1320,6 @@ thread_local! {
 
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static UPDATE_POSTED: AtomicBool = AtomicBool::new(false);
-static TICK_POSTED: AtomicBool = AtomicBool::new(false);
-static TICK_STOP: AtomicBool = AtomicBool::new(false);
 
 fn wake_window() {
     let hwnd = WINDOW_HWND.load(Ordering::Acquire);
@@ -1737,28 +1948,6 @@ fn run_window_loop(
     }
     resize_and_send(hwnd);
     wake_window();
-    TICK_STOP.store(false, Ordering::Release);
-    let tick_hwnd = hwnd as usize;
-    let tick_thread = std::thread::spawn(move || {
-        while !TICK_STOP.load(Ordering::Acquire) {
-            // SAFETY: DwmFlush is valid on any thread and returns an HRESULT.
-            let hr = unsafe { DwmFlush() };
-            if TICK_STOP.load(Ordering::Acquire) {
-                break;
-            }
-            if hr < 0 {
-                std::thread::sleep(Duration::from_millis(16));
-            }
-            if !TICK_POSTED.swap(true, Ordering::AcqRel) {
-                // SAFETY: the window handle is checked for validity by PostMessageW.
-                let posted = unsafe { PostMessageW(tick_hwnd as Hwnd, WM_APP_TICK, 0, 0) };
-                if posted == 0 {
-                    TICK_POSTED.store(false, Ordering::Release);
-                    break;
-                }
-            }
-        }
-    });
 
     let mut msg = Msg {
         hwnd: std::ptr::null_mut(),
@@ -1775,13 +1964,18 @@ fn run_window_loop(
             let _ = DispatchMessageW(&msg);
         }
     }
-    TICK_STOP.store(true, Ordering::Release);
-    let _ = tick_thread.join();
-    TICK_POSTED.store(false, Ordering::Release);
     let error = WINDOW_STATE.with(|cell| cell.borrow_mut().take().and_then(|state| state.error));
     match error {
         Some(message) => Err(GuiError::Failed(message)),
         None => Ok(()),
+    }
+}
+
+fn apply_window_title(hwnd: Hwnd, title: &str) {
+    let title = wide(title);
+    // SAFETY: hwnd is valid while the window procedure handles updates; title is NUL-terminated.
+    unsafe {
+        let _ = SetWindowTextW(hwnd, title.as_ptr());
     }
 }
 
@@ -1855,6 +2049,8 @@ fn apply_pending_updates(hwnd: Hwnd) -> Option<String> {
     let mut should_quit = false;
     let mut needs_resize = false;
     let mut style_change = None;
+    let mut title_change = None;
+    let mut clipboard_text = None;
     WINDOW_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(state) = borrow.as_mut() else {
@@ -1922,16 +2118,41 @@ fn apply_pending_updates(hwnd: Hwnd) -> Option<String> {
         if let Some(dialog) = state.pending_dialog.take() {
             show_dialog = Some(dialog);
         }
+        if state.title_changed {
+            state.title_changed = false;
+            title_change = Some(state.window_title.clone());
+        }
+        if let Some(text) = state.pending_clipboard.take() {
+            clipboard_text = Some(text);
+        }
         if state.should_quit {
             should_quit = true;
         } else if state.dirty {
             state.dirty = false;
+            state.damage_rows.clear();
             // SAFETY: hwnd is valid while the window procedure runs.
             unsafe {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
+        } else if !state.damage_rows.is_empty() {
+            let padding = state.padding();
+            let cell_w = state.cell_w.max(1);
+            let cell_h = state.cell_h.max(1);
+            let rects = state.take_damage_rects(padding, cell_w, cell_h);
+            for rect in rects {
+                // SAFETY: hwnd is valid while the window procedure runs.
+                unsafe {
+                    let _ = InvalidateRect(hwnd, &rect, 0);
+                }
+            }
         }
     });
+    if let Some(title) = title_change {
+        apply_window_title(hwnd, &title);
+    }
+    if let Some(text) = clipboard_text {
+        copy_text_to_clipboard(hwnd, &text);
+    }
     if let Some((chrome_enabled, opacity)) = style_change {
         apply_window_style(hwnd, chrome_enabled, opacity);
         needs_resize = true;
@@ -1975,6 +2196,12 @@ unsafe extern "system" fn window_proc(
             }
             WM_ERASEBKGND => 1,
             WM_SIZE => {
+                WINDOW_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.dirty = true;
+                        state.damage_rows.clear();
+                    }
+                });
                 resize_and_send(hwnd);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 0
@@ -1984,19 +2211,6 @@ unsafe extern "system" fn window_proc(
                     let title = wide("sodium");
                     let text = wide(&dialog);
                     MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
-                }
-                0
-            }
-            WM_APP_TICK => {
-                TICK_POSTED.store(false, Ordering::Release);
-                let active = WINDOW_STATE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .and_then(|state| state.last_update)
-                        .is_some_and(|updated| updated.elapsed() < Duration::from_millis(120))
-                });
-                if active {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 0
             }
@@ -2083,7 +2297,9 @@ unsafe extern "system" fn window_proc(
                             char::from_u32(u32::from(unit))
                         };
                         if let Some(character) = character {
-                            if state.prompt.is_some() {
+                            if state.copy_mode {
+                                // Copy-mode keys are consumed on keydown; swallow translation.
+                            } else if state.prompt.is_some() {
                                 if character >= ' '
                                     && character != '\x7f'
                                     && state
@@ -2134,33 +2350,29 @@ fn begin_mouse_button(hwnd: Hwnd, button: MouseButton, x: i32, y: i32) -> bool {
         if !state.in_grid(x, y) {
             return false;
         }
-        let (row, col) = state.grid_cell(x, y);
+        let pointer = state.pointer(x, y);
+        let (row, col) = (pointer.row, pointer.col);
+        let panes = state.pane_layout.clone();
         let status_click = state.tab_bar_row() == Some(row)
             && state.prompt.is_none()
             && button == MouseButton::Left;
-        if status_click || state.panes().iter().any(|pane| pane.contains(col, row)) {
+        if status_click || panes.iter().any(|pane| pane.contains(col, row)) {
             state.send(Message::FocusPane { row, col });
         }
         if state.mouse_targets_app(row, col) && !shift {
             state.selection = None;
             state.dragging = false;
             state.app_mouse_button = Some(button);
-            state.last_mouse_cell = Some((row, col));
-            state.send(Message::Mouse {
-                action: MouseAction::Press,
-                button: Some(button),
-                mods,
-                row,
-                col,
-            });
+            state.last_mouse_motion = Some(pointer);
+            state.send_mouse(MouseAction::Press, Some(button), mods, pointer);
             state.dirty = true;
             return true;
         }
         if button != MouseButton::Left {
             return false;
         }
-        let panes = state.panes();
-        state.selection = selection::begin(&state.grid, &panes, row, col);
+        let next = selection::begin(&state.grid, &panes, row, col, |pane| state.pane_top(pane));
+        state.selection = next;
         state.dragging = state.selection.is_some();
         state.dirty = true;
         state.dragging
@@ -2181,18 +2393,11 @@ fn end_mouse_button(button: MouseButton, x: i32, y: i32) {
         let Some(state) = borrow.as_mut() else {
             return;
         };
-        let (row, col) = state.grid_cell(x, y);
         if state.app_mouse_button == Some(button) {
-            let (row, col) = state.clamp_mouse_cell(row, col);
-            state.send(Message::Mouse {
-                action: MouseAction::Release,
-                button: Some(button),
-                mods,
-                row,
-                col,
-            });
+            let pointer = state.clamp_mouse_position(state.pointer(x, y));
+            state.send_mouse(MouseAction::Release, Some(button), mods, pointer);
             state.app_mouse_button = None;
-            state.last_mouse_cell = None;
+            state.last_mouse_motion = None;
             state.dirty = true;
         } else if button == MouseButton::Left && state.dragging {
             state.dragging = false;
@@ -2207,6 +2412,7 @@ fn end_mouse_button(button: MouseButton, x: i32, y: i32) {
 
 fn move_mouse(x: i32, y: i32) {
     let mods = current_mods();
+    let shift = key_down(VK_SHIFT);
     WINDOW_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(state) = borrow.as_mut() else {
@@ -2215,22 +2421,41 @@ fn move_mouse(x: i32, y: i32) {
         let (row, col) = state.grid_cell(x, y);
         if state.dragging
             && let Some(selection) = state.selection
+            && let Some(top) = state.pane_top(selection.pane)
         {
-            state.selection = Some(selection::update(selection, row, col));
+            state.selection = Some(selection::update(selection, row, col, top));
             state.dirty = true;
         }
+        let pointer = state.pointer(x, y);
         if let Some(button) = state.app_mouse_button {
-            let (row, col) = state.clamp_mouse_cell(row, col);
-            if state.last_mouse_cell != Some((row, col)) {
-                state.last_mouse_cell = Some((row, col));
-                state.send(Message::Mouse {
-                    action: MouseAction::Motion,
-                    button: Some(button),
-                    mods,
-                    row,
-                    col,
-                });
+            let pointer = state.clamp_mouse_position(pointer);
+            if motion_changed(
+                state.last_mouse_motion,
+                pointer,
+                state.mouse_tracking.pixels,
+            ) {
+                state.last_mouse_motion = Some(pointer);
+                state.send_mouse(MouseAction::Motion, Some(button), mods, pointer);
             }
+            return;
+        }
+        let hover = state.in_grid(x, y)
+            && state.mouse_tracking.enabled
+            && state.mouse_tracking.hover
+            && !shift
+            && !state.dragging
+            && state.mouse_targets_app(pointer.row, pointer.col);
+        if hover
+            && motion_changed(
+                state.last_mouse_motion,
+                pointer,
+                state.mouse_tracking.pixels,
+            )
+        {
+            state.last_mouse_motion = Some(pointer);
+            state.send_mouse(MouseAction::Motion, None, mods, pointer);
+        } else if !hover {
+            state.last_mouse_motion = None;
         }
     });
 }
@@ -2259,29 +2484,48 @@ fn handle_mouse_wheel(hwnd: Hwnd, wparam: Wparam, lparam: Lparam) {
         if notches == 0 {
             return;
         }
-        let cell = state.in_grid(x, y).then(|| state.grid_cell(x, y));
-        let to_app = cell.is_some_and(|(row, col)| state.mouse_targets_app(row, col)) && !shift;
+        let pointer = state.in_grid(x, y).then(|| state.pointer(x, y));
+        let to_app = pointer
+            .is_some_and(|pointer| state.mouse_targets_app(pointer.row, pointer.col))
+            && !shift;
         let direction = notches.signum();
-        for _ in 0..notches.abs() {
-            if to_app {
-                let button = if direction > 0 {
-                    MouseButton::WheelUp
-                } else {
-                    MouseButton::WheelDown
-                };
-                let (row, col) = cell.expect("in-grid cell checked above");
-                let (row, col) = state.clamp_mouse_cell(row, col);
-                state.send(Message::Mouse {
-                    action: MouseAction::Press,
-                    button: Some(button),
-                    mods,
-                    row,
-                    col,
-                });
+        if to_app {
+            let pointer = pointer.expect("in-grid pointer checked above");
+            let pointer = state.clamp_mouse_position(pointer);
+            let button = if direction > 0 {
+                MouseButton::WheelUp
             } else {
-                state.send(Message::Scroll {
-                    delta_lines: direction * 3,
-                });
+                MouseButton::WheelDown
+            };
+            for _ in 0..notches.abs() {
+                state.send_mouse(MouseAction::Press, Some(button), mods, pointer);
+            }
+        } else {
+            let delta_lines = direction * 3 * notches.abs();
+            state.send(Message::Scroll { delta_lines });
+            let adjusted = if let Some(selection) = state.selection
+                && let Some(view) = state.pane_view_mut(selection.pane)
+            {
+                let old_top = i64::from(view.top);
+                let scrollback = i64::from(view.scrollback);
+                let new_top = (old_top - i64::from(delta_lines)).clamp(0, scrollback);
+                let moved = new_top - old_top;
+                view.top = new_top as u32;
+                Some((selection, scrollback, moved))
+            } else {
+                None
+            };
+            if let Some((selection, scrollback, moved)) = adjusted {
+                if state.dragging && moved != 0 {
+                    let last_line = usize::try_from(
+                        scrollback + i64::from(selection.pane.height.saturating_sub(1)),
+                    )
+                    .unwrap_or(usize::MAX);
+                    state.selection = Some(selection::scroll_by(selection, moved, last_line));
+                }
+                if moved != 0 {
+                    state.dirty = true;
+                }
             }
         }
     });
@@ -2496,14 +2740,38 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
     if shift {
         mods = mods.union(Mods::SHIFT);
     }
+    let Some((key, strip_shift)) = vk_to_key(vk, shift, ctrl || alt) else {
+        return false;
+    };
+    if strip_shift {
+        mods = Mods(mods.bits() & !Mods::SHIFT.bits());
+    }
+    let chord = KeyChord { mods, key };
+    let copy_mode_active =
+        WINDOW_STATE.with(|cell| cell.borrow().as_ref().is_some_and(|state| state.copy_mode));
+    if copy_mode_active {
+        let action = copy_mode::chord_action(chord);
+        let printable = matches!(key, KeyCode::Char(_) | KeyCode::Space);
+        WINDOW_STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                if printable && !alt {
+                    state.suppress_char = true;
+                }
+                if let Some(action) = action {
+                    state.send(Message::CopyModeAction(action));
+                }
+            }
+        });
+        return true;
+    }
     if ctrl && !alt && vk == VK_C && shift {
         clear_repeat_state();
-        copy_selection_to_clipboard(hwnd);
+        copy_selection();
         return true;
     }
     if ctrl && !alt && vk == VK_INSERT {
         clear_repeat_state();
-        copy_selection_to_clipboard(hwnd);
+        copy_selection();
         return true;
     }
     if ctrl && !alt && vk == VK_V {
@@ -2528,12 +2796,6 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
         zoom_font(hwnd, -ZOOM_STEP);
         return true;
     }
-    let Some((key, strip_shift)) = vk_to_key(vk, shift, ctrl || alt) else {
-        return false;
-    };
-    if strip_shift {
-        mods = Mods(mods.bits() & !Mods::SHIFT.bits());
-    }
     // Any non-copy key dismisses a native selection before it reaches the terminal or keymap.
     clear_selection();
     let printable = matches!(key, KeyCode::Char(_) | KeyCode::Space);
@@ -2552,7 +2814,6 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
         // AltGr reports Ctrl+Alt; let WM_CHAR deliver the composed character once.
         return true;
     }
-    let chord = KeyChord { mods, key };
     let mut detach = false;
     WINDOW_STATE.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
@@ -2565,6 +2826,9 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
                     if command == Command::Detach && !state.return_stack.is_empty() {
                         state.begin_return();
                     } else {
+                        if command == Command::CopyMode {
+                            state.copy_mode = true;
+                        }
                         state.send(Message::Command(command));
                         if command == Command::Detach {
                             detach = true;
@@ -2578,7 +2842,7 @@ fn handle_keydown(hwnd: Hwnd, vk: i32) -> bool {
                     });
                 }
                 KeyAction::Copy => {
-                    copy_selection_to_clipboard(hwnd);
+                    copy_selection();
                 }
                 KeyAction::Prompt => {
                     clear_selection_in(state);
@@ -2622,18 +2886,30 @@ fn clear_selection() {
     });
 }
 
-fn copy_selection_to_clipboard(hwnd: Hwnd) {
-    let text = WINDOW_STATE.with(|cell| {
-        cell.borrow().as_ref().and_then(|state| {
-            let selection = state.selection?;
-            let text = selection::selected_text(&state.grid, selection);
-            (!text.is_empty()).then_some(text)
-        })
+fn copy_selection() {
+    WINDOW_STATE.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(state) = borrow.as_ref() else {
+            return;
+        };
+        let Some(selection) = state.selection else {
+            return;
+        };
+        let (first_line, first_col, last_line, last_col) = selection::copy_range(selection);
+        state.send(Message::CopySelection {
+            first_line,
+            first_col,
+            last_line,
+            last_col,
+        });
     });
-    let Some(text) = text else {
+}
+
+fn copy_text_to_clipboard(hwnd: Hwnd, text: &str) {
+    if text.is_empty() {
         return;
-    };
-    let utf16 = selection::clipboard_utf16(&text);
+    }
+    let utf16 = selection::clipboard_utf16(text);
     let mut units = utf16;
     units.push(0);
     let bytes = units.len() * 2;
@@ -2665,70 +2941,119 @@ fn copy_selection_to_clipboard(hwnd: Hwnd) {
     }
 }
 
+enum ClipboardContent {
+    Text(String),
+    Image(Vec<u8>),
+    Paths(Vec<PathBuf>),
+    None,
+}
+
 fn paste_clipboard(hwnd: Hwnd) {
+    let mut content = ClipboardContent::None;
     // SAFETY: clipboard is opened/closed within this call; handles are checked for null.
     unsafe {
         if OpenClipboard(hwnd) == 0 {
             return;
         }
-        if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            if !handle.is_null() {
-                let pointer = GlobalLock(handle) as *const u16;
-                if !pointer.is_null() {
-                    let units = GlobalSize(handle) / 2;
-                    let slice = std::slice::from_raw_parts(pointer, units);
-                    let text = String::from_utf16_lossy(slice);
-                    let text = text.trim_end_matches('\0').to_string();
-                    GlobalUnlock(handle);
-                    WINDOW_STATE.with(|cell| {
-                        if let Some(state) = cell.borrow_mut().as_mut() {
-                            state.send(upload::paste_text_message(&text));
-                        }
-                    });
-                }
-            }
-            CloseClipboard();
-            return;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+            && let Some(text) = clipboard_text()
+        {
+            content = ClipboardContent::Text(text);
         }
-        if IsClipboardFormatAvailable(CF_DIB) != 0 {
-            let handle = GetClipboardData(CF_DIB);
-            let mut bytes = Vec::new();
-            if !handle.is_null() {
-                let pointer = GlobalLock(handle) as *const u8;
-                if !pointer.is_null() {
-                    let size = GlobalSize(handle);
-                    bytes.extend_from_slice(std::slice::from_raw_parts(pointer, size));
-                    GlobalUnlock(handle);
-                }
-            }
-            CloseClipboard();
-            if let Ok(png_bytes) = upload::dib_to_png(&bytes) {
-                WINDOW_STATE.with(|cell| {
-                    if let Some(state) = cell.borrow_mut().as_mut() {
-                        state.upload_pasted_image(png_bytes);
-                    }
-                });
-            }
-            return;
+        if matches!(content, ClipboardContent::None)
+            && let Some(png_bytes) = clipboard_image()
+        {
+            content = ClipboardContent::Image(png_bytes);
         }
-        if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+        if matches!(content, ClipboardContent::None) && IsClipboardFormatAvailable(CF_HDROP) != 0 {
             let handle = GetClipboardData(CF_HDROP);
             let paths = if handle.is_null() {
                 Vec::new()
             } else {
                 hdrop_paths(handle)
             };
-            CloseClipboard();
-            WINDOW_STATE.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    state.handle_paths(paths);
-                }
-            });
-            return;
+            content = ClipboardContent::Paths(paths);
         }
         CloseClipboard();
     }
+    WINDOW_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            match content {
+                ClipboardContent::Text(text) => state.send(upload::paste_text_message(&text)),
+                ClipboardContent::Image(png_bytes) => state.upload_pasted_image(png_bytes),
+                ClipboardContent::Paths(paths) => state.handle_paths(paths),
+                ClipboardContent::None => {}
+            }
+        }
+    });
+}
+
+fn clipboard_text() -> Option<String> {
+    // SAFETY: the caller holds the clipboard open; handles are checked for null.
+    unsafe {
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            return None;
+        }
+        let pointer = GlobalLock(handle) as *const u16;
+        if pointer.is_null() {
+            return None;
+        }
+        let units = GlobalSize(handle) / 2;
+        let slice = std::slice::from_raw_parts(pointer, units);
+        let end = slice
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..end]);
+        GlobalUnlock(handle);
+        Some(text)
+    }
+}
+
+fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+    // SAFETY: the caller holds the clipboard open; handles are checked for null.
+    unsafe {
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let pointer = GlobalLock(handle) as *const u8;
+        if pointer.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        let bytes = if size == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(pointer, size).to_vec()
+        };
+        GlobalUnlock(handle);
+        Some(bytes)
+    }
+}
+
+fn clipboard_image() -> Option<Vec<u8>> {
+    // SAFETY: the caller holds the clipboard open; handles are checked for null.
+    unsafe {
+        let png_format = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        if png_format != 0
+            && IsClipboardFormatAvailable(png_format) != 0
+            && let Some(bytes) = clipboard_bytes(png_format)
+            && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            return Some(bytes);
+        }
+        for format in [CF_DIB, CF_DIBV5] {
+            if IsClipboardFormatAvailable(format) != 0
+                && let Some(bytes) = clipboard_bytes(format)
+                && let Ok(png_bytes) = upload::dib_to_png(&bytes)
+            {
+                return Some(png_bytes);
+            }
+        }
+    }
+    None
 }
 
 fn hdrop_paths(hdrop: Hdrop) -> Vec<PathBuf> {
@@ -2753,7 +3078,144 @@ fn hdrop_paths(hdrop: Hdrop) -> Vec<PathBuf> {
     paths
 }
 
+fn update_region_rects(hwnd: Hwnd) -> Vec<Rect> {
+    let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    if region.is_null() {
+        return Vec::new();
+    }
+    let kind = unsafe { GetUpdateRgn(hwnd, region, 0) };
+    let mut rects = Vec::new();
+    if kind > 1 {
+        let size = unsafe { GetRegionData(region, 0, std::ptr::null_mut()) };
+        if size > 0 {
+            let mut buffer = vec![0u32; (size as usize).div_ceil(4)];
+            let got = unsafe {
+                GetRegionData(
+                    region,
+                    (buffer.len() * 4) as u32,
+                    buffer.as_mut_ptr().cast::<RgnDataHeader>(),
+                )
+            };
+            if got > 0 {
+                // SAFETY: GetRegionData wrote an RGNDATAHEADER followed by its RECT array.
+                let base = buffer.as_ptr().cast::<u8>();
+                let header = unsafe { &*base.cast::<RgnDataHeader>() };
+                let offset = header.header_size as usize;
+                let count = header.count as usize;
+                if offset <= got as usize
+                    && count <= (got as usize - offset) / std::mem::size_of::<Rect>()
+                {
+                    let entries = unsafe { base.add(offset).cast::<Rect>() };
+                    for index in 0..count {
+                        let rect = unsafe { *entries.add(index) };
+                        if rect.right > rect.left && rect.bottom > rect.top {
+                            rects.push(rect);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: region was created by CreateRectRgn.
+    unsafe {
+        DeleteObject(region);
+    }
+    rects
+}
+
+fn paint_region_for(
+    state: &WindowState,
+    rect: Rect,
+    padding: i32,
+    cell_w: i32,
+    cell_h: i32,
+    client_w: i32,
+    client_h: i32,
+) -> Option<(Rect, Range<u16>, Range<u16>)> {
+    let left = rect.left.max(0).min(client_w);
+    let top = rect.top.max(0).min(client_h);
+    let right = rect.right.max(0).min(client_w);
+    let bottom = rect.bottom.max(0).min(client_h);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let clamped = Rect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let cols = state.grid.cols;
+    let rows = state.grid.rows;
+    if cols == 0 || rows == 0 || cell_w <= 0 || cell_h <= 0 {
+        return Some((clamped, 0..0, 0..0));
+    }
+    let grid_left = padding;
+    let grid_top = padding;
+    let grid_right = padding.saturating_add(i32::from(cols).saturating_mul(cell_w));
+    let grid_bottom = padding.saturating_add(i32::from(rows).saturating_mul(cell_h));
+    let ix0 = left.max(grid_left);
+    let iy0 = top.max(grid_top);
+    let ix1 = right.min(grid_right);
+    let iy1 = bottom.min(grid_bottom);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return Some((clamped, 0..0, 0..0));
+    }
+    let mut col_start = (((ix0 - grid_left) / cell_w).max(0) as u32).min(u32::from(cols)) as u16;
+    let mut col_end =
+        ((((ix1 - grid_left) + cell_w - 1) / cell_w).max(0) as u32).min(u32::from(cols)) as u16;
+    let row_start = (((iy0 - grid_top) / cell_h).max(0) as u32).min(u32::from(rows)) as u16;
+    let row_end =
+        ((((iy1 - grid_top) + cell_h - 1) / cell_h).max(0) as u32).min(u32::from(rows)) as u16;
+    if col_end <= col_start || row_end <= row_start {
+        return Some((clamped, 0..0, 0..0));
+    }
+    loop {
+        let mut expanded = false;
+        if col_start > 0
+            && (row_start..row_end).any(|row| {
+                state
+                    .grid
+                    .cell(row, col_start)
+                    .is_some_and(|cell| cell.width == 0)
+            })
+        {
+            col_start -= 1;
+            expanded = true;
+        }
+        if !expanded && col_end < cols {
+            let mut add = 0u16;
+            for row in row_start..row_end {
+                if let Some(cell) = state.grid.cell(row, col_end - 1)
+                    && cell.width > 1
+                {
+                    add = add.max(u16::from(cell.width - 1));
+                }
+            }
+            if add > 0 {
+                col_end = (u32::from(col_end) + u32::from(add)).min(u32::from(cols)) as u16;
+                expanded = true;
+            }
+        }
+        if !expanded {
+            break;
+        }
+    }
+    let snap_left = padding + i32::from(col_start) * cell_w;
+    let snap_top = padding + i32::from(row_start) * cell_h;
+    let snap_right = padding + i32::from(col_end) * cell_w;
+    let snap_bottom = padding + i32::from(row_end) * cell_h;
+    let fill = Rect {
+        left: left.min(snap_left.max(0)),
+        top: top.min(snap_top.max(0)),
+        right: right.max(snap_right.min(client_w)),
+        bottom: bottom.max(snap_bottom.min(client_h)),
+    };
+    Some((fill, row_start..row_end, col_start..col_end))
+}
+
 fn paint_window(hwnd: Hwnd) {
+    let update_rects = update_region_rects(hwnd);
     let mut paint = PaintStruct {
         hdc: std::ptr::null_mut(),
         erase: 0,
@@ -2782,6 +3244,31 @@ fn paint_window(hwnd: Hwnd) {
         let Some(state) = borrow.as_mut() else {
             return;
         };
+        let mut regions: Vec<(Rect, Range<u16>, Range<u16>)> = Vec::new();
+        if state.graphics.images.is_empty() && !update_rects.is_empty() {
+            let padding = state.padding();
+            let cell_w = state.cell_w.max(1);
+            let cell_h = state.cell_h.max(1);
+            for rect in update_rects {
+                if let Some(region) =
+                    paint_region_for(state, rect, padding, cell_w, cell_h, width, height)
+                {
+                    regions.push(region);
+                }
+            }
+        }
+        if regions.is_empty() {
+            regions.push((
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                },
+                0..state.grid.rows,
+                0..state.grid.cols,
+            ));
+        }
         if state.ensure_backbuffer(hdc, width, height) {
             let (memory, dib) = match state.backbuffer.as_ref() {
                 Some(backbuffer) => (
@@ -2794,13 +3281,24 @@ fn paint_window(hwnd: Hwnd) {
                 ),
                 None => (hdc, None),
             };
-            paint_state(memory, hwnd, state, dib);
-            // SAFETY: both DCs and client dimensions are valid for this paint cycle.
-            unsafe {
-                let _ = BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+            for (fill, rows, cols) in regions {
+                paint_state(memory, state, dib, fill, rows, cols);
+                // SAFETY: both DCs and rectangle are valid for this paint cycle.
+                unsafe {
+                    GdiFlush();
+                    let w = fill.right - fill.left;
+                    let h = fill.bottom - fill.top;
+                    if w > 0 && h > 0 {
+                        let _ = BitBlt(
+                            hdc, fill.left, fill.top, w, h, memory, fill.left, fill.top, SRCCOPY,
+                        );
+                    }
+                }
             }
         } else {
-            paint_state(hdc, hwnd, state, None);
+            for (fill, rows, cols) in regions {
+                paint_state(hdc, state, None, fill, rows, cols);
+            }
         }
     });
     unsafe {
@@ -2949,22 +3447,33 @@ fn render_glyph_bitmap(
     })
 }
 
-fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTarget>) {
+fn paint_state(
+    hdc: Hdc,
+    state: &mut WindowState,
+    dib: Option<DibTarget>,
+    fill: Rect,
+    cell_rows: Range<u16>,
+    cell_cols: Range<u16>,
+) {
     let background = rgb_ref(state.theme.background);
     let cursor_color = rgb_ref(state.theme.cursor);
-    let mut client = Rect::default();
-    // SAFETY: client is a valid out pointer.
+    // SAFETY: hdc and fill are valid for this paint cycle.
     unsafe {
-        let _ = GetClientRect(hwnd, &mut client);
         let brush = CreateSolidBrush(background);
-        FillRect(hdc, &client, brush);
+        FillRect(hdc, &fill, brush);
         DeleteObject(brush);
         SetBkMode(hdc, TRANSPARENT);
         if dib.is_some() {
             GdiFlush();
         }
     }
-    let spans: Vec<(u16, u16, u16)> = state.selection.map(selection::spans).unwrap_or_default();
+    let spans: Vec<(u16, u16, u16)> = match state.selection {
+        Some(selection) => {
+            let top = state.pane_top(selection.pane).unwrap_or(0);
+            selection::spans(selection, top)
+        }
+        None => Vec::new(),
+    };
     let padding = state.padding();
     let cell_w = state.cell_w.max(1);
     let cell_h = state.cell_h.max(1);
@@ -2972,8 +3481,20 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
     let rows = state.grid.rows;
     let paint_cols = drawable_cells(dib, cols, cell_w, false, padding);
     let paint_rows = drawable_cells(dib, rows, cell_h, true, padding);
+    let row_start = cell_rows.start.min(paint_rows);
+    let row_end = cell_rows.end.min(paint_rows);
+    let col_start = cell_cols.start.min(paint_cols);
+    let col_end = cell_cols.end.min(paint_cols);
     let overlay = state.overlay_status();
     let show_cursor = state.prompt.is_none();
+    let cursor_in_region = show_cursor
+        && state.grid.cursor.as_ref().is_some_and(|cursor| {
+            cursor.visible
+                && cursor.row >= row_start
+                && cursor.row < row_end
+                && cursor.col >= col_start
+                && cursor.col < col_end
+        });
     {
         let WindowState {
             grid,
@@ -2988,8 +3509,8 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
         let mut selected_font: Hfont = std::ptr::null_mut();
         let mut previous_font: Hfont = std::ptr::null_mut();
         let mut last_color = u32::MAX;
-        for row in 0..paint_rows {
-            for col in 0..paint_cols {
+        for row in row_start..row_end {
+            for col in col_start..col_end {
                 let overlay_cell = overlay.as_ref().and_then(|(overlay_row, cells)| {
                     (*overlay_row == row)
                         .then(|| cells.get(usize::from(col)))
@@ -3016,10 +3537,11 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
                     fg = dim_color(fg, theme.background, theme.unfocused_dim);
                     bg = dim_color(bg, theme.background, theme.unfocused_dim);
                 }
-                let selected = !spans.is_empty()
-                    && spans.iter().any(|(span_row, start, end)| {
-                        *span_row == row && col >= *start && col <= *end
-                    });
+                let selected = cell.attrs & sodium_proto::attrs::SELECTION != 0
+                    || (!spans.is_empty()
+                        && spans.iter().any(|(span_row, start, end)| {
+                            *span_row == row && col >= *start && col <= *end
+                        }));
                 let bg_color = if selected { theme.selection } else { bg };
                 let x = padding + i32::from(col) * cell_w;
                 let y = padding + i32::from(row) * cell_h;
@@ -3144,7 +3666,7 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
     }
     // Kitty graphics composited at cell coordinates, clipped to each pane rectangle.
     if state.graphics.images.is_empty() {
-        if show_cursor {
+        if cursor_in_region {
             paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
         }
         return;
@@ -3153,7 +3675,7 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
     let content = state.content_rect();
     let visible = state
         .graphics
-        .visible_placements(&panes, content, cell_w, cell_h);
+        .visible_placements(panes, content, cell_w, cell_h);
     for image in visible {
         let Some(stored) = state.graphics.images.get(&image.image_id) else {
             continue;
@@ -3212,7 +3734,7 @@ fn paint_state(hdc: Hdc, hwnd: Hwnd, state: &mut WindowState, dib: Option<DibTar
             );
         }
     }
-    if show_cursor {
+    if cursor_in_region {
         paint_cursor(hdc, state, cell_w, cell_h, rows, cols, cursor_color);
     }
 }
@@ -3237,6 +3759,72 @@ fn grid_cell_at(x: i32, y: i32, padding: i32, cell_w: i32, cell_h: i32) -> (u16,
     let col = ((x - padding) / cell_w.max(1)).clamp(0, i32::from(u16::MAX)) as u16;
     let row = ((y - padding) / cell_h.max(1)).clamp(0, i32::from(u16::MAX)) as u16;
     (row, col)
+}
+
+/// Map a client pixel position to a composed-grid cell and sub-cell pixel offset, clamped to the
+/// grid bounds so pointer positions outside the grid stay in its edge cell.
+fn grid_pointer(
+    x: i32,
+    y: i32,
+    padding: i32,
+    cell_w: i32,
+    cell_h: i32,
+    cols: u16,
+    rows: u16,
+) -> PointerCell {
+    let cw = cell_w.max(1);
+    let ch = cell_h.max(1);
+    let grid_w = i32::from(cols).saturating_mul(cw).max(1);
+    let grid_h = i32::from(rows).saturating_mul(ch).max(1);
+    let gx = (x - padding).clamp(0, grid_w - 1);
+    let gy = (y - padding).clamp(0, grid_h - 1);
+    PointerCell {
+        row: (gy / ch).min(i32::from(u16::MAX)) as u16,
+        col: (gx / cw).min(i32::from(u16::MAX)) as u16,
+        offset_x_px: (gx % cw).min(i32::from(u16::MAX)) as u16,
+        offset_y_px: (gy % ch).min(i32::from(u16::MAX)) as u16,
+    }
+}
+
+/// Clamp a pointer position into the focused pane rectangle, snapping the pixel offset to the
+/// pane edge cell when the cell was clamped.
+fn clamp_pointer_to_pane(
+    mut position: PointerCell,
+    pane: CellRect,
+    cell_w: i32,
+    cell_h: i32,
+) -> PointerCell {
+    if pane.width == 0 || pane.height == 0 {
+        return position;
+    }
+    let max_col = pane.x.saturating_add(pane.width - 1);
+    let max_row = pane.y.saturating_add(pane.height - 1);
+    let last_x = cell_w.max(1).saturating_sub(1).min(i32::from(u16::MAX)) as u16;
+    let last_y = cell_h.max(1).saturating_sub(1).min(i32::from(u16::MAX)) as u16;
+    if position.col < pane.x {
+        position.col = pane.x;
+        position.offset_x_px = 0;
+    } else if position.col > max_col {
+        position.col = max_col;
+        position.offset_x_px = last_x;
+    }
+    if position.row < pane.y {
+        position.row = pane.y;
+        position.offset_y_px = 0;
+    } else if position.row > max_row {
+        position.row = max_row;
+        position.offset_y_px = last_y;
+    }
+    position
+}
+
+/// Cell formats dedupe motion by cell; SGR-Pixels reports every pointer pixel change.
+fn motion_changed(last: Option<PointerCell>, position: PointerCell, pixels: bool) -> bool {
+    match last {
+        None => true,
+        Some(last) if pixels => last != position,
+        Some(last) => last.row != position.row || last.col != position.col,
+    }
 }
 
 fn grid_size_for_client(
@@ -3304,6 +3892,386 @@ fn paint_cursor(
 mod tests {
     use super::*;
     use sodium_core::config::Config;
+
+    #[test]
+    fn grid_pointer_reports_cell_and_subcell_offsets() {
+        assert_eq!(
+            grid_pointer(2 + 25, 2 + 41, 2, 10, 20, 80, 24),
+            PointerCell {
+                row: 2,
+                col: 2,
+                offset_x_px: 5,
+                offset_y_px: 1,
+            }
+        );
+        assert_eq!(
+            grid_pointer(-10, -10, 2, 10, 20, 80, 24),
+            PointerCell {
+                row: 0,
+                col: 0,
+                offset_x_px: 0,
+                offset_y_px: 0,
+            }
+        );
+        assert_eq!(
+            grid_pointer(2 + 80 * 10, 2 + 24 * 20, 2, 10, 20, 80, 24),
+            PointerCell {
+                row: 23,
+                col: 79,
+                offset_x_px: 9,
+                offset_y_px: 19,
+            }
+        );
+    }
+
+    #[test]
+    fn clamp_pointer_to_pane_keeps_offsets_and_snaps_edges() {
+        let pane = CellRect {
+            x: 10,
+            y: 1,
+            width: 20,
+            height: 10,
+        };
+        let inside = PointerCell {
+            row: 5,
+            col: 12,
+            offset_x_px: 4,
+            offset_y_px: 7,
+        };
+        assert_eq!(clamp_pointer_to_pane(inside, pane, 10, 20), inside);
+        let left = PointerCell {
+            row: 5,
+            col: 3,
+            offset_x_px: 8,
+            offset_y_px: 7,
+        };
+        assert_eq!(
+            clamp_pointer_to_pane(left, pane, 10, 20),
+            PointerCell {
+                row: 5,
+                col: 10,
+                offset_x_px: 0,
+                offset_y_px: 7,
+            }
+        );
+        let right = PointerCell {
+            row: 5,
+            col: 40,
+            offset_x_px: 2,
+            offset_y_px: 7,
+        };
+        assert_eq!(
+            clamp_pointer_to_pane(right, pane, 10, 20),
+            PointerCell {
+                row: 5,
+                col: 29,
+                offset_x_px: 9,
+                offset_y_px: 7,
+            }
+        );
+        let below = PointerCell {
+            row: 20,
+            col: 12,
+            offset_x_px: 4,
+            offset_y_px: 3,
+        };
+        assert_eq!(
+            clamp_pointer_to_pane(below, pane, 10, 20),
+            PointerCell {
+                row: 10,
+                col: 12,
+                offset_x_px: 4,
+                offset_y_px: 19,
+            }
+        );
+    }
+
+    #[test]
+    fn motion_changed_is_per_cell_unless_sgr_pixels() {
+        let a = PointerCell {
+            row: 1,
+            col: 2,
+            offset_x_px: 1,
+            offset_y_px: 1,
+        };
+        let b = PointerCell {
+            row: 1,
+            col: 2,
+            offset_x_px: 2,
+            offset_y_px: 1,
+        };
+        let c = PointerCell {
+            row: 1,
+            col: 3,
+            offset_x_px: 0,
+            offset_y_px: 0,
+        };
+        assert!(motion_changed(None, a, false));
+        assert!(!motion_changed(Some(a), b, false));
+        assert!(motion_changed(Some(a), b, true));
+        assert!(motion_changed(Some(a), c, false));
+    }
+
+    #[test]
+    fn local_pasted_image_writes_temp_png_and_pastes_path() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let (writer_tx, mut writer_rx) = unbounded_channel();
+        let (switch_tx, _switch_rx) = unbounded_channel();
+        let (_updates_tx, updates_rx) = channel(1);
+        let mut state = WindowState::new(
+            config,
+            keymap,
+            ConnectionSpec {
+                session: "test".to_string(),
+                ssh: None,
+            },
+            writer_tx,
+            switch_tx,
+            updates_rx,
+        );
+        let bytes = b"\x89PNG\r\n\x1a\nlocal-paste".to_vec();
+        state.upload_pasted_image(bytes.clone());
+        let (_, message) = writer_rx.try_recv().expect("paste paths message");
+        let Message::PastePaths { paths } = message else {
+            panic!("expected PastePaths, got {message:?}");
+        };
+        assert_eq!(paths.len(), 1);
+        let path = PathBuf::from(&paths[0]);
+        assert_eq!(std::fs::read(&path).expect("pasted file"), bytes);
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        assert!(name.starts_with("pasted-image-") && name.ends_with(".png"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn copy_mode_messages_update_state_and_queue_clipboard_text() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let (writer_tx, _writer_rx) = unbounded_channel();
+        let (switch_tx, _switch_rx) = unbounded_channel();
+        let (_updates_tx, updates_rx) = channel(1);
+        let mut state = WindowState::new(
+            config,
+            keymap,
+            ConnectionSpec {
+                session: "test".to_string(),
+                ssh: None,
+            },
+            writer_tx,
+            switch_tx,
+            updates_rx,
+        );
+        state.apply_message(Message::PaneLayout {
+            panes: vec![
+                sodium_proto::PaneRect {
+                    row: 1,
+                    col: 0,
+                    rows: 20,
+                    cols: 40,
+                },
+                sodium_proto::PaneRect {
+                    row: 1,
+                    col: 41,
+                    rows: 20,
+                    cols: 39,
+                },
+            ],
+        });
+        assert_eq!(
+            state.panes(),
+            &[
+                CellRect {
+                    x: 0,
+                    y: 1,
+                    width: 40,
+                    height: 20,
+                },
+                CellRect {
+                    x: 41,
+                    y: 1,
+                    width: 39,
+                    height: 20,
+                },
+            ]
+        );
+        assert!(!state.copy_mode);
+        state.apply_message(Message::CopyMode { active: true });
+        assert!(state.copy_mode);
+        state.apply_message(Message::Yanked {
+            text: "alpha\nbravo".to_string(),
+        });
+        assert_eq!(state.pending_clipboard.as_deref(), Some("alpha\nbravo"));
+        state.reset_for_switch();
+        assert!(!state.copy_mode);
+        assert!(state.pending_clipboard.is_none());
+        assert!(state.panes().is_empty());
+    }
+
+    #[test]
+    fn window_title_message_updates_state_and_falls_back_to_sodium() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let (writer_tx, _writer_rx) = unbounded_channel();
+        let (switch_tx, _switch_rx) = unbounded_channel();
+        let (_updates_tx, updates_rx) = channel(1);
+        let mut state = WindowState::new(
+            config,
+            keymap,
+            ConnectionSpec {
+                session: "test".to_string(),
+                ssh: None,
+            },
+            writer_tx,
+            switch_tx,
+            updates_rx,
+        );
+        assert_eq!(state.window_title, "sodium");
+        state.apply_message(Message::WindowTitle {
+            title: "build logs".to_string(),
+        });
+        assert_eq!(state.window_title, "build logs");
+        assert!(state.title_changed);
+        state.title_changed = false;
+        state.apply_message(Message::WindowTitle {
+            title: "build logs".to_string(),
+        });
+        assert!(!state.title_changed);
+        state.apply_message(Message::WindowTitle {
+            title: String::new(),
+        });
+        assert_eq!(state.window_title, "sodium");
+        assert!(state.title_changed);
+    }
+
+    #[test]
+    fn damage_rows_coalesce_and_full_frame_resets_them() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let (writer_tx, _writer_rx) = unbounded_channel();
+        let (switch_tx, _switch_rx) = unbounded_channel();
+        let (_updates_tx, updates_rx) = channel(1);
+        let mut state = WindowState::new(
+            config,
+            keymap,
+            ConnectionSpec {
+                session: "test".to_string(),
+                ssh: None,
+            },
+            writer_tx,
+            switch_tx,
+            updates_rx,
+        );
+        state.grid.cols = 10;
+        state.grid.rows = 6;
+        state.grid.cells = vec![Cell::blank(Color::Default, Color::Default); 60];
+        state.dirty = false;
+        state.damage_rows.clear();
+
+        state.apply_message(Message::Cells(sodium_proto::Cells {
+            updates: vec![sodium_proto::RowUpdate {
+                row: 1,
+                col: 2,
+                cells: vec![Cell::blank(Color::Default, Color::Default); 2],
+            }],
+        }));
+        assert!(!state.dirty);
+        assert_eq!(
+            state.take_damage_rects(4, 10, 20),
+            vec![Rect {
+                left: 24,
+                top: 24,
+                right: 44,
+                bottom: 44,
+            }]
+        );
+
+        let cursor = |col| {
+            Message::Cursor(sodium_proto::Cursor {
+                visible: true,
+                row: 0,
+                col,
+                shape: sodium_proto::CursorShape::Block,
+            })
+        };
+        state.apply_message(cursor(5));
+        state.apply_message(cursor(6));
+        assert_eq!(
+            state.take_damage_rects(4, 10, 20),
+            vec![Rect {
+                left: 54,
+                top: 4,
+                right: 74,
+                bottom: 24,
+            }]
+        );
+
+        state.apply_message(Message::Cells(sodium_proto::Cells {
+            updates: vec![sodium_proto::RowUpdate {
+                row: 2,
+                col: 0,
+                cells: vec![Cell::blank(Color::Default, Color::Default); 10],
+            }],
+        }));
+        state.apply_message(Message::Full(sodium_proto::Full {
+            cols: 10,
+            rows: 6,
+            cells: vec![Cell::blank(Color::Default, Color::Default); 60],
+        }));
+        assert!(state.dirty);
+        assert!(state.damage_rows.is_empty());
+    }
+
+    #[test]
+    fn paint_region_snaps_to_full_cells() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let (writer_tx, _writer_rx) = unbounded_channel();
+        let (switch_tx, _switch_rx) = unbounded_channel();
+        let (_updates_tx, updates_rx) = channel(1);
+        let mut state = WindowState::new(
+            config,
+            keymap,
+            ConnectionSpec {
+                session: "test".to_string(),
+                ssh: None,
+            },
+            writer_tx,
+            switch_tx,
+            updates_rx,
+        );
+        state.grid.cols = 10;
+        state.grid.rows = 6;
+        let (fill, rows, cols) = paint_region_for(
+            &state,
+            Rect {
+                left: 25,
+                top: 25,
+                right: 26,
+                bottom: 26,
+            },
+            4,
+            10,
+            20,
+            200,
+            200,
+        )
+        .expect("paint region");
+        assert_eq!(rows, 1..2);
+        assert_eq!(cols, 2..3);
+        assert_eq!(
+            fill,
+            Rect {
+                left: 24,
+                top: 24,
+                right: 34,
+                bottom: 44,
+            }
+        );
+    }
 
     #[test]
     fn monospace_alias_expands_to_windows_monospace_fonts() {

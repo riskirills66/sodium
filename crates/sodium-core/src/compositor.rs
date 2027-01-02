@@ -48,6 +48,15 @@ pub struct ComposedGrid {
 }
 
 impl ComposedGrid {
+    pub fn empty() -> Self {
+        ComposedGrid {
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            cursor: None,
+        }
+    }
+
     pub fn cell(&self, row: u16, col: u16) -> Option<&proto::Cell> {
         if row >= self.rows || col >= self.cols {
             return None;
@@ -127,6 +136,18 @@ pub fn compose_with(
     panes: &[PaneSnapshot<'_>],
     options: &ComposeOptions,
 ) -> ComposedGrid {
+    let mut grid = ComposedGrid::empty();
+    compose_into(params, panes, options, &mut grid);
+    grid
+}
+
+/// Compose into `out`, reusing its cell vector and cell text storage.
+pub fn compose_into(
+    params: &ComposeParams<'_>,
+    panes: &[PaneSnapshot<'_>],
+    options: &ComposeOptions,
+    out: &mut ComposedGrid,
+) {
     let ComposeParams {
         cols,
         rows,
@@ -139,7 +160,17 @@ pub fn compose_with(
         floating_pane,
     } = *params;
     let total = cols as usize * rows as usize;
-    let mut cells = vec![blank_cell(); total];
+    out.cols = cols;
+    out.rows = rows;
+    if out.cells.len() != total {
+        out.cells.clear();
+        out.cells.reserve(total);
+        out.cells.resize_with(total, blank_cell);
+    }
+    for cell in &mut out.cells {
+        reset_cell(cell);
+    }
+    let cells = &mut out.cells;
     let content = content_rect(cols, rows, position);
     let geometry = tab_geometry(layout, content, floating_pane, zoomed_pane);
     let focused_rect = geometry.pane(focused_pane);
@@ -171,7 +202,7 @@ pub fn compose_with(
             continue;
         };
         let dim = options.dim_unfocused && pane_rect.pane_id != focused_pane;
-        blit_pane(&mut cells, cols, rows, pane_rect.rect, pane.snapshot, dim);
+        blit_pane(cells, cols, rows, pane_rect.rect, pane.snapshot, dim);
     }
 
     // Mark divider cells and draw box-drawing characters with junctions.
@@ -209,13 +240,13 @@ pub fn compose_with(
                 let right = is_divider(xi + 1, yi);
                 let glyph = divider_glyph(up, down, left, right, orientation, options.border_lines);
                 let active = focused_rect.is_some_and(|rect| borders_rect(rect, x, y));
-                cells[index] = proto::Cell {
-                    text: glyph.to_string(),
-                    width: 1,
-                    fg: active_border_color(active),
-                    bg: proto::Color::Default,
-                    attrs: 0,
-                };
+                let cell = &mut cells[index];
+                cell.text.clear();
+                cell.text.push(glyph);
+                cell.width = 1;
+                cell.fg = active_border_color(active);
+                cell.bg = proto::Color::Default;
+                cell.attrs = 0;
             }
         }
     }
@@ -224,10 +255,10 @@ pub fn compose_with(
     if let Some((pane_id, outer, inner)) = floating {
         if let Some(pane) = panes.iter().find(|pane| pane.pane_id == pane_id) {
             let dim = options.dim_unfocused && pane_id != focused_pane;
-            blit_pane(&mut cells, cols, rows, inner, pane.snapshot, dim);
+            blit_pane(cells, cols, rows, inner, pane.snapshot, dim);
         }
         draw_floating_border(
-            &mut cells,
+            cells,
             cols,
             rows,
             outer,
@@ -286,12 +317,7 @@ pub fn compose_with(
         })
     });
 
-    ComposedGrid {
-        cols,
-        rows,
-        cells,
-        cursor,
-    }
+    out.cursor = cursor;
 }
 
 fn blit_pane(
@@ -312,14 +338,11 @@ fn blit_pane(
             if dest_col >= cols as u32 {
                 continue;
             }
-            let mut source = snapshot
-                .cell(row, col)
-                .map(map_cell)
-                .unwrap_or_else(blank_cell);
-            if dim {
-                source.attrs |= proto::attrs::DIM;
+            let dest = &mut cells[dest_row as usize * cols as usize + dest_col as usize];
+            match snapshot.cell(row, col) {
+                Some(source) => map_cell_into(dest, source, dim),
+                None => reset_cell(dest),
             }
-            cells[dest_row as usize * cols as usize + dest_col as usize] = source;
         }
     }
 }
@@ -396,14 +419,22 @@ fn borders_rect(rect: Rect, x: u16, y: u16) -> bool {
     x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= bottom + 1
 }
 
-fn map_cell(cell: &crate::terminal::SnapshotCell) -> proto::Cell {
-    proto::Cell {
-        text: cell.text.clone(),
-        width: cell.width,
-        fg: map_color(cell.fg),
-        bg: map_color(cell.bg),
-        attrs: cell.attrs,
-    }
+fn reset_cell(cell: &mut proto::Cell) {
+    cell.text.clear();
+    cell.text.push(' ');
+    cell.width = 1;
+    cell.fg = proto::Color::Default;
+    cell.bg = proto::Color::Default;
+    cell.attrs = 0;
+}
+
+fn map_cell_into(cell: &mut proto::Cell, source: &crate::terminal::SnapshotCell, dim: bool) {
+    cell.text.clear();
+    cell.text.push_str(&source.text);
+    cell.width = source.width;
+    cell.fg = map_color(source.fg);
+    cell.bg = map_color(source.bg);
+    cell.attrs = source.attrs | if dim { proto::attrs::DIM } else { 0 };
 }
 
 fn map_color(color: TermColor) -> proto::Color {
@@ -780,6 +811,7 @@ mod tests {
             cols,
             rows,
             cells: vec![cell; cols as usize * rows as usize],
+            row_wrap: vec![false; rows as usize],
             cursor: SnapshotCursor {
                 visible: true,
                 row: 0,

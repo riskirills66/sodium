@@ -70,6 +70,11 @@ pub enum Action {
     SwapPaneDown,
     Detach,
     CommandPrompt,
+    CopyMode,
+    ScrollUp,
+    ScrollDown,
+    ScrollTop,
+    ScrollBottom,
 }
 
 impl Action {
@@ -97,6 +102,11 @@ impl Action {
             Action::SwapPaneDown => "swap-pane-down".to_string(),
             Action::Detach => "detach".to_string(),
             Action::CommandPrompt => "command-prompt".to_string(),
+            Action::CopyMode => "copy-mode".to_string(),
+            Action::ScrollUp => "scroll-up".to_string(),
+            Action::ScrollDown => "scroll-down".to_string(),
+            Action::ScrollTop => "scroll-top".to_string(),
+            Action::ScrollBottom => "scroll-bottom".to_string(),
         }
     }
 
@@ -119,6 +129,11 @@ impl Action {
             "swap-pane-down" => Some(Action::SwapPaneDown),
             "detach" => Some(Action::Detach),
             "command-prompt" => Some(Action::CommandPrompt),
+            "copy-mode" => Some(Action::CopyMode),
+            "scroll-up" => Some(Action::ScrollUp),
+            "scroll-down" => Some(Action::ScrollDown),
+            "scroll-top" => Some(Action::ScrollTop),
+            "scroll-bottom" => Some(Action::ScrollBottom),
             _ => {
                 let resize_actions = [
                     ("resize-left-", Action::ResizeLeft as fn(u16) -> Action),
@@ -154,6 +169,13 @@ impl Action {
                 | Action::ResizeRight(_)
                 | Action::ResizeUp(_)
                 | Action::ResizeDown(_)
+        )
+    }
+
+    fn is_scroll(self) -> bool {
+        matches!(
+            self,
+            Action::ScrollUp | Action::ScrollDown | Action::ScrollTop | Action::ScrollBottom
         )
     }
 
@@ -198,6 +220,11 @@ impl Action {
             },
             Action::Detach => Command::Detach,
             Action::CommandPrompt => return None,
+            Action::CopyMode => Command::CopyMode,
+            Action::ScrollUp => Command::ScrollUp,
+            Action::ScrollDown => Command::ScrollDown,
+            Action::ScrollTop => Command::ScrollTop,
+            Action::ScrollBottom => Command::ScrollBottom,
         })
     }
 }
@@ -350,6 +377,20 @@ fn default_specs() -> BTreeMap<Action, Binding> {
     specs.insert(Action::SwapPaneDown, leader_binding(b'}'));
     specs.insert(Action::Detach, leader_binding(b'd'));
     specs.insert(Action::CommandPrompt, leader_binding(b':'));
+    specs.insert(Action::CopyMode, leader_binding(b'['));
+    specs.insert(
+        Action::ScrollUp,
+        leader_chord(Mods::CTRL, KeyCode::Char(b'u')),
+    );
+    specs.insert(
+        Action::ScrollDown,
+        leader_chord(Mods::CTRL, KeyCode::Char(b'd')),
+    );
+    specs.insert(Action::ScrollTop, leader_binding(b'g'));
+    specs.insert(
+        Action::ScrollBottom,
+        leader_chord(Mods::SHIFT, KeyCode::Char(b'g')),
+    );
     specs
 }
 
@@ -382,6 +423,13 @@ fn parse_leader_chord(raw: &str) -> Result<KeyChord, KeymapError> {
         return Ok(KeyChord {
             mods: Mods::default(),
             key: KeyCode::Char(b'+'),
+        });
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii_uppercase() {
+        return Ok(KeyChord {
+            mods: Mods::SHIFT,
+            key: KeyCode::Char(bytes[0].to_ascii_lowercase()),
         });
     }
     if raw.contains('+') {
@@ -535,7 +583,16 @@ fn key_code(key: KeyCode) -> u32 {
 }
 
 fn chord_code(chord: KeyChord) -> u32 {
-    (u32::from(chord.mods.bits()) << 20) | key_code(chord.key)
+    let (mods, key) = match chord {
+        KeyChord {
+            mods,
+            key: KeyCode::Char(byte),
+        } if mods == Mods::default() && byte.is_ascii_uppercase() => {
+            (Mods::SHIFT, KeyCode::Char(byte.to_ascii_lowercase()))
+        }
+        chord => (chord.mods, chord.key),
+    };
+    (u32::from(mods.bits()) << 20) | key_code(key)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -548,6 +605,8 @@ pub enum MapperState {
         chord: KeyChord,
         command: Command,
     },
+    /// A scroll action stays latched for modified scroll chords without the leader.
+    ScrollRepeat,
 }
 
 /// Result of feeding one chord to the client keymap state machine.
@@ -589,7 +648,10 @@ impl KeyMapper {
     /// Leave repeat mode without forgetting a pending leader (used when literal input bypasses
     /// the keymap, such as plain typing on the native client).
     pub fn reset_repeat(&mut self) {
-        if matches!(self.state, MapperState::Repeat { .. }) {
+        if matches!(
+            self.state,
+            MapperState::Repeat { .. } | MapperState::ScrollRepeat
+        ) {
             self.state = MapperState::Normal;
         }
     }
@@ -628,6 +690,20 @@ impl KeyMapper {
                     self.feed(keymap, chord)
                 }
             }
+            MapperState::ScrollRepeat => {
+                if chord == keymap.leader() {
+                    self.state = MapperState::Leader;
+                    KeyOutcome::Waiting
+                } else if chord.mods != Mods::default()
+                    && let Some(action) = keymap.leader_chord_action(chord)
+                    && action.is_scroll()
+                {
+                    self.action_outcome(chord, action)
+                } else {
+                    self.state = MapperState::Normal;
+                    self.feed(keymap, chord)
+                }
+            }
         }
     }
 
@@ -636,6 +712,8 @@ impl KeyMapper {
             Some(command) => {
                 self.state = if action.is_repeatable() {
                     MapperState::Repeat { chord, command }
+                } else if action.is_scroll() {
+                    MapperState::ScrollRepeat
                 } else {
                     MapperState::Normal
                 };
@@ -737,6 +815,45 @@ mod tests {
             map.leader_action(KeyCode::Char(b':')),
             Some(Action::CommandPrompt)
         );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'[')),
+            Some(Action::CopyMode)
+        );
+        assert_eq!(Action::from_name("copy-mode"), Some(Action::CopyMode));
+        assert_eq!(Action::CopyMode.to_command(), Some(Command::CopyMode));
+        assert_eq!(
+            map.leader_chord_action(chord("ctrl+u")),
+            Some(Action::ScrollUp)
+        );
+        assert_eq!(
+            map.leader_chord_action(chord("ctrl+d")),
+            Some(Action::ScrollDown)
+        );
+        assert_eq!(
+            map.leader_action(KeyCode::Char(b'g')),
+            Some(Action::ScrollTop)
+        );
+        assert_eq!(
+            map.leader_chord_action(chord("shift+g")),
+            Some(Action::ScrollBottom)
+        );
+        assert_eq!(
+            map.leader_chord_action(KeyChord {
+                mods: Mods::default(),
+                key: KeyCode::Char(b'G')
+            }),
+            Some(Action::ScrollBottom)
+        );
+        assert_eq!(Action::from_name("scroll-up"), Some(Action::ScrollUp));
+        assert_eq!(
+            Action::from_name("scroll-bottom"),
+            Some(Action::ScrollBottom)
+        );
+        assert_eq!(
+            Action::ScrollBottom.to_command(),
+            Some(Command::ScrollBottom)
+        );
+
         assert_eq!(Action::from_name("focus-left"), Some(Action::FocusLeft));
         assert_eq!(Action::from_name("focus-right"), Some(Action::FocusRight));
         assert_eq!(Action::from_name("focus-up"), Some(Action::FocusUp));
@@ -772,6 +889,20 @@ mod tests {
         assert_eq!(Action::Detach.to_command(), Some(Command::Detach));
         assert_eq!(Action::NextTab.to_command(), Some(Command::NextTab));
         assert_eq!(Action::PrevTab.to_command(), Some(Command::PrevTab));
+    }
+
+    #[test]
+    fn keymap_leader_uppercase_letter_binds_shift() {
+        let map = Keymap::from_config(&keys(
+            "ctrl+b",
+            &[("scroll-top", "leader g"), ("scroll-bottom", "leader G")],
+        ))
+        .expect("uppercase leader binding");
+        assert_eq!(map.leader_chord_action(chord("g")), Some(Action::ScrollTop));
+        assert_eq!(
+            map.leader_chord_action(chord("shift+g")),
+            Some(Action::ScrollBottom)
+        );
     }
 
     #[test]
@@ -816,6 +947,15 @@ mod tests {
             Some(Command::SwapPane {
                 direction: PaneSwapDirection::Down
             })
+        );
+        let copy = Keymap::from_config(&keys("ctrl+b", &[("copy-mode", "leader ctrl+y")]))
+            .expect("copy-mode override");
+        assert_eq!(
+            copy.leader_chord_action(KeyChord {
+                mods: Mods::CTRL,
+                key: KeyCode::Char(b'y')
+            }),
+            Some(Action::CopyMode)
         );
         assert_eq!(
             Action::from_name("resize-down-5"),
@@ -984,6 +1124,48 @@ mod tests {
             mapper.feed(&direct, direct_chord),
             KeyOutcome::Command(left_command)
         );
+    }
+
+    #[test]
+    fn keymap_scroll_latches_half_page_direction_without_leader() {
+        let map = keymap_default();
+        let leader = map.leader();
+        let ctrl_d = chord("ctrl+d");
+        let ctrl_u = chord("ctrl+u");
+        let mut mapper = KeyMapper::new();
+
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Waiting);
+        assert_eq!(
+            mapper.feed(&map, ctrl_d),
+            KeyOutcome::Command(Command::ScrollDown)
+        );
+        assert_eq!(mapper.state(), MapperState::ScrollRepeat);
+        assert_eq!(
+            mapper.feed(&map, ctrl_d),
+            KeyOutcome::Command(Command::ScrollDown)
+        );
+        assert_eq!(
+            mapper.feed(&map, ctrl_u),
+            KeyOutcome::Command(Command::ScrollUp)
+        );
+        assert_eq!(
+            mapper.feed(&map, chord("ctrl+d")),
+            KeyOutcome::Command(Command::ScrollDown)
+        );
+
+        // Leader still starts a fresh leader chord and plain typing leaves the latch.
+        assert_eq!(mapper.feed(&map, leader), KeyOutcome::Waiting);
+        assert_eq!(
+            mapper.feed(&map, chord("g")),
+            KeyOutcome::Command(Command::ScrollTop)
+        );
+        assert_eq!(mapper.state(), MapperState::ScrollRepeat);
+        let plain = chord("x");
+        assert_eq!(mapper.feed(&map, plain), KeyOutcome::Literal(plain));
+        assert_eq!(mapper.state(), MapperState::Normal);
+        assert_eq!(mapper.feed(&map, ctrl_d), KeyOutcome::Literal(ctrl_d));
+        mapper.reset_repeat();
+        assert_eq!(mapper.state(), MapperState::Normal);
     }
 
     #[test]

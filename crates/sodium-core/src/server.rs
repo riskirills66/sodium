@@ -4,14 +4,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sodium_proto::{
-    Cell, CellMetrics, Cells, Command, ControlResult, ControlValue, Cursor, Error, Full,
-    GraphicsImage, GraphicsPlace, GraphicsRemove, Hello, HelloOk, MAX_FRAME_LEN,
-    MAX_UPLOAD_CHUNK_LEN, Message, MouseTracking, PROTOCOL_VERSION, ProtoError, RowUpdate,
-    UploadResult, ViewportMetrics, decode_frame, encode_frame, error_code, tabs_position,
+    Cell, CellMetrics, Cells, Command, ControlResult, ControlValue, CopyModeAction, Cursor, Error,
+    Full, GraphicsImage, GraphicsPlace, GraphicsRemove, Hello, HelloOk, MAX_FRAME_LEN,
+    MAX_UPLOAD_CHUNK_LEN, Message, MouseTracking, PROTOCOL_VERSION, PaneRect, PaneView, ProtoError,
+    RowUpdate, UploadResult, ViewportMetrics, decode_frame, encode_frame, error_code,
+    tabs_position,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{Mutex, Notify};
@@ -19,6 +20,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::compositor::{ComposedCursor, ComposedGrid};
 use crate::config::{Config, ConfigError, TabsPosition, UploadConfig};
 use crate::control::{ControlCore, ControlError};
+use crate::copy_mode::{CopyMode, CopyModeEffect};
 use crate::session::{
     CloseOutcome, FocusDirection, PanePump, Session, SessionError, SessionManager,
 };
@@ -28,52 +30,10 @@ use crate::transport::{Listener, Stream};
 use crate::upload::{self, UploadError, UploadSink};
 
 const MAX_GRID_CELLS: u32 = 500_000;
-const VIEW_FULL_ROW_FALLBACK: usize = 4096;
 
 static NEXT_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
 
 type SharedWriter = Arc<Mutex<WriteHalf<Stream>>>;
-
-#[cfg(windows)]
-mod high_resolution_timer {
-    #[link(name = "winmm")]
-    unsafe extern "system" {
-        fn timeBeginPeriod(period: u32) -> u32;
-        fn timeEndPeriod(period: u32) -> u32;
-    }
-
-    pub struct Guard;
-
-    impl Guard {
-        pub fn new() -> Self {
-            // SAFETY: winmm is always present on Windows; the period is restored on drop.
-            unsafe {
-                timeBeginPeriod(1);
-            }
-            Self
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            // SAFETY: balances the matching timeBeginPeriod call.
-            unsafe {
-                timeEndPeriod(1);
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-mod high_resolution_timer {
-    pub struct Guard;
-
-    impl Guard {
-        pub fn new() -> Self {
-            Self
-        }
-    }
-}
 
 /// The bound daemon server and its shared state.
 pub struct Server {
@@ -92,8 +52,10 @@ impl Server {
         R: Fn() -> Result<Config, ConfigError> + Send + Sync + 'static,
     {
         let listener = Listener::bind(endpoint)?;
-        let manager = SessionManager::from_config(config)
+        let pump_notify = Arc::new(Notify::new());
+        let mut manager = SessionManager::from_config(config)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        manager.set_pump_wake(pump_notify.clone());
         let shared = Shared {
             sessions: ControlCore::new(manager),
             upload: Arc::new(std::sync::Mutex::new(config.upload.clone())),
@@ -102,6 +64,7 @@ impl Server {
             shutdown: Arc::new(Notify::new()),
             had_session: Arc::new(AtomicBool::new(false)),
             status_tick: Arc::new(std::sync::Mutex::new(None)),
+            pump_notify,
         };
         Ok(Self { listener, shared })
     }
@@ -112,15 +75,11 @@ impl Server {
 
     /// Serve connections and pump PTYs until the last session closes (R77).
     pub async fn run(self) {
-        let _timer = high_resolution_timer::Guard::new();
         let Server { listener, shared } = self;
         let pump_shared = shared.clone();
-        let pump_task = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                pump_shared.pump_all().await;
-            }
-        });
+        let mut status_tick = tokio::time::interval(Duration::from_millis(500));
+        status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        status_tick.tick().await;
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -138,6 +97,12 @@ impl Server {
                     }
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                _ = pump_shared.pump_notify.notified() => {
+                    pump_shared.pump_all().await;
+                }
+                _ = status_tick.tick() => {
+                    pump_shared.pump_all().await;
+                }
                 _ = shared.shutdown.notified() => break,
             }
         }
@@ -152,8 +117,6 @@ impl Server {
         }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
-        pump_task.abort();
-        let _ = pump_task.await;
         drop(listener);
     }
 }
@@ -172,6 +135,7 @@ struct Viewer {
     size: std::sync::Mutex<ViewerSize>,
     activity: u64,
     removes_seq: AtomicU64,
+    copy_pane: AtomicU32,
 }
 
 struct UnregisteredViewer {
@@ -189,6 +153,7 @@ struct Shared {
     shutdown: Arc<Notify>,
     had_session: Arc<AtomicBool>,
     status_tick: Arc<std::sync::Mutex<Option<Instant>>>,
+    pump_notify: Arc<Notify>,
 }
 
 impl Shared {
@@ -208,6 +173,7 @@ impl Shared {
                 size: std::sync::Mutex::new(size),
                 activity: seq,
                 removes_seq: AtomicU64::new(removes_seq),
+                copy_pane: AtomicU32::new(0),
             });
         }
         seq
@@ -284,6 +250,39 @@ impl Shared {
             fallback,
             wakes,
         })
+    }
+
+    /// Record which pane a viewer's copy mode is frozen on (0 = none) and wake the pump on change.
+    fn set_viewer_copy_pane(&self, name: &str, viewer_id: u64, pane_id: u32) {
+        let changed = self.attached.lock().ok().is_some_and(|map| {
+            map.get(name).is_some_and(|viewers| {
+                viewers
+                    .iter()
+                    .find(|viewer| viewer.id == viewer_id)
+                    .is_some_and(|viewer| {
+                        viewer.copy_pane.swap(pane_id, Ordering::SeqCst) != pane_id
+                    })
+            })
+        });
+        if changed {
+            self.pump_notify.notify_one();
+        }
+    }
+
+    fn paused_panes(&self) -> HashSet<(String, u32)> {
+        let Ok(map) = self.attached.lock() else {
+            return HashSet::new();
+        };
+        let mut paused = HashSet::new();
+        for (name, viewers) in map.iter() {
+            for viewer in viewers {
+                let pane_id = viewer.copy_pane.load(Ordering::SeqCst);
+                if pane_id != 0 {
+                    paused.insert((name.clone(), pane_id));
+                }
+            }
+        }
+        paused
     }
 
     fn touch_viewer(&self, name: &str, viewer_id: u64) {
@@ -393,6 +392,8 @@ impl Shared {
     async fn pump_all(&self) {
         let mut changed_names: Vec<String> = Vec::new();
         let mut ended_names: Vec<String> = Vec::new();
+        let mut pumped_output = false;
+        let paused = self.paused_panes();
         let refresh_status = {
             let now = Instant::now();
             match self.status_tick.lock() {
@@ -428,6 +429,9 @@ impl Shared {
                 };
                 let mut closed = Vec::new();
                 for pane_id in pane_ids {
+                    if paused.contains(&(name.clone(), pane_id)) {
+                        continue;
+                    }
                     let Some(pane) = manager
                         .session_mut(&name)
                         .and_then(|session| session.pane_mut(pane_id))
@@ -436,7 +440,10 @@ impl Shared {
                     };
                     match pane.pump_available() {
                         PanePump::Idle => {}
-                        PanePump::Output => changed = true,
+                        PanePump::Output => {
+                            changed = true;
+                            pumped_output = true;
+                        }
                         PanePump::Closed => closed.push(pane_id),
                     }
                 }
@@ -470,6 +477,9 @@ impl Shared {
         }
         if !ended_names.is_empty() {
             self.maybe_shutdown().await;
+        }
+        if pumped_output {
+            self.pump_notify.notify_one();
         }
     }
 }
@@ -545,6 +555,12 @@ impl ClientWake {
     }
 }
 
+struct ClientChrome<'a> {
+    title: &'a str,
+    panes: &'a [PaneRect],
+    views: &'a [PaneView],
+}
+
 struct ClientState {
     name: String,
     wake: Arc<ClientWake>,
@@ -554,11 +570,17 @@ struct ClientState {
     image_sent: HashMap<u32, u64>,
     removes_seq: u64,
     scroll_top: Option<usize>,
+    copy_mode: Option<CopyMode>,
     view_epoch: u64,
     last_grid: Option<ComposedGrid>,
     last_cursor: Option<Cursor>,
     last_places: Vec<GraphicsPlace>,
     last_mouse_tracking: Option<MouseTracking>,
+    last_pane_layout: Option<Vec<PaneRect>>,
+    last_pane_views: Option<Vec<PaneView>>,
+    last_title: Option<String>,
+    last_copy_active: bool,
+    scratch_grid: ComposedGrid,
     uploads: UploadSink,
 }
 
@@ -570,8 +592,31 @@ impl ClientState {
         images: Vec<GraphicsImage>,
         places: Vec<GraphicsPlace>,
         mouse_tracking: MouseTracking,
+        chrome: ClientChrome<'_>,
     ) -> Vec<Message> {
-        let mut messages = build_view_messages(&ViewUpdate {
+        let copy_active = self.copy_mode.is_some();
+        let mut messages = Vec::new();
+        if self.last_pane_layout.as_deref() != Some(chrome.panes) {
+            messages.push(Message::PaneLayout {
+                panes: chrome.panes.to_vec(),
+            });
+        }
+        if self.last_pane_views.as_deref() != Some(chrome.views) {
+            messages.push(Message::PaneViews {
+                panes: chrome.views.to_vec(),
+            });
+        }
+        if self.last_title.as_deref() != Some(chrome.title) {
+            messages.push(Message::WindowTitle {
+                title: chrome.title.to_string(),
+            });
+        }
+        if self.last_copy_active != copy_active {
+            messages.push(Message::CopyMode {
+                active: copy_active,
+            });
+        }
+        messages.extend(build_view_messages(&ViewUpdate {
             kitty_graphics: self.kitty_graphics,
             last_grid: self.last_grid.as_ref(),
             last_cursor: self.last_cursor.as_ref(),
@@ -580,7 +625,7 @@ impl ClientState {
             removes,
             images,
             places,
-        });
+        }));
         if self.last_mouse_tracking != Some(mouse_tracking) {
             messages.push(Message::MouseTracking(mouse_tracking));
         }
@@ -592,6 +637,9 @@ impl ClientState {
         grid: ComposedGrid,
         places: Vec<GraphicsPlace>,
         mouse_tracking: MouseTracking,
+        pane_layout: Vec<PaneRect>,
+        pane_views: Vec<PaneView>,
+        title: String,
     ) {
         self.last_cursor = Some(cursor_message(&grid));
         self.last_grid = Some(grid);
@@ -601,6 +649,36 @@ impl ClientState {
             Vec::new()
         };
         self.last_mouse_tracking = Some(mouse_tracking);
+        self.last_pane_layout = Some(pane_layout);
+        self.last_pane_views = Some(pane_views);
+        self.last_title = Some(title);
+        self.last_copy_active = self.copy_mode.is_some();
+    }
+
+    fn apply_swapped_state(
+        &mut self,
+        places: Vec<GraphicsPlace>,
+        mouse_tracking: MouseTracking,
+        pane_layout: Vec<PaneRect>,
+        pane_views: Vec<PaneView>,
+        title: String,
+    ) {
+        self.last_cursor = Some(cursor_message(&self.scratch_grid));
+        self.last_places = if self.kitty_graphics {
+            places
+        } else {
+            Vec::new()
+        };
+        self.last_mouse_tracking = Some(mouse_tracking);
+        self.last_pane_layout = Some(pane_layout);
+        self.last_pane_views = Some(pane_views);
+        self.last_title = Some(title);
+        self.last_copy_active = self.copy_mode.is_some();
+        let current = std::mem::replace(
+            &mut self.scratch_grid,
+            self.last_grid.take().unwrap_or_else(ComposedGrid::empty),
+        );
+        self.last_grid = Some(current);
     }
 }
 
@@ -700,25 +778,33 @@ fn plan_view(last: Option<&ComposedGrid>, current: &ComposedGrid) -> ViewPlan {
         return ViewPlan::Full;
     }
     let mut updates = Vec::new();
-    let mut changed_cells = 0usize;
-    let mut changed_rows = 0usize;
     for row in 0..current.rows {
-        let mut row_changed = false;
+        let mut first = None;
+        let mut last = 0u16;
         for col in 0..current.cols {
             if previous.cell(row, col) != current.cell(row, col) {
-                row_changed = true;
-                changed_cells += 1;
+                first.get_or_insert(col);
+                last = col;
             }
         }
-        if row_changed {
-            changed_rows += 1;
-            if changed_rows * 2 > current.rows as usize || changed_cells > VIEW_FULL_ROW_FALLBACK {
-                return ViewPlan::Full;
+        if let Some(start) = first {
+            while last + 1 < current.cols
+                && current.cell(row, last).is_some_and(|cell| cell.width > 1)
+            {
+                last += 1;
             }
-            let cells: Vec<Cell> = (0..current.cols)
+            let mut start = start;
+            if start > 0 && current.cell(row, start).is_some_and(|cell| cell.width == 0) {
+                start -= 1;
+            }
+            let cells: Vec<Cell> = (start..=last)
                 .map(|col| current.cell(row, col).cloned().unwrap_or_else(blank_cell))
                 .collect();
-            updates.push(RowUpdate { row, col: 0, cells });
+            updates.push(RowUpdate {
+                row,
+                col: start,
+                cells,
+            });
         }
     }
     ViewPlan::Cells(updates)
@@ -742,12 +828,14 @@ fn cursor_message(grid: &ComposedGrid) -> Cursor {
 }
 
 type ComposedForClient = (
-    ComposedGrid,
     Vec<GraphicsRemove>,
     Vec<GraphicsImage>,
     Vec<GraphicsPlace>,
     MouseTracking,
+    Vec<PaneRect>,
+    Vec<PaneView>,
     u64,
+    String,
 );
 
 fn compose_for_client(
@@ -756,8 +844,16 @@ fn compose_for_client(
     image_sent: &mut HashMap<u32, u64>,
     scroll_top: Option<usize>,
     removes_seq: u64,
+    copy: Option<&CopyMode>,
+    out: &mut ComposedGrid,
 ) -> Result<ComposedForClient, SessionError> {
-    let grid = session.compose_at_scroll(scroll_top)?;
+    session.compose_at_scroll_into(scroll_top, out)?;
+    if let Some(copy) = copy
+        && copy.pane_id == session.active_pane_id()
+        && let Some(pane) = session.focused_pane_rect()
+    {
+        copy.overlay(out, pane, session.copy_mode_occluder());
+    }
     let (removes, next_removes_seq) = session.graphics_removes_since(removes_seq);
     for remove in &removes {
         if remove.remove_image {
@@ -775,13 +871,27 @@ fn compose_for_client(
         Vec::new()
     };
     let mouse_tracking = session.mouse_tracking();
+    let pane_layout = session
+        .visible_pane_rects()
+        .into_iter()
+        .map(|rect| PaneRect {
+            row: rect.y,
+            col: rect.x,
+            rows: rect.height,
+            cols: rect.width,
+        })
+        .collect();
+    let pane_views = session.pane_views();
+    let title = session.window_title();
     Ok((
-        grid,
         removes,
         images,
         places,
         mouse_tracking,
+        pane_layout,
+        pane_views,
         next_removes_seq,
+        title,
     ))
 }
 
@@ -1010,6 +1120,7 @@ async fn handle_attach(
         let attached = manager.attach(&hello.session, hello.cols, hello.rows);
         match attached {
             Ok(info) => {
+                let mut grid = ComposedGrid::empty();
                 let prepared = {
                     let session = manager
                         .session_mut(&hello.session)
@@ -1031,11 +1142,25 @@ async fn handle_attach(
                                 &mut image_sent,
                                 None,
                                 removes_seq,
+                                None,
+                                &mut grid,
                             )
                         })
                 };
                 match prepared {
-                    Ok((grid, removes, images, places, mouse_tracking, removes_seq)) => {
+                    Ok((
+                        removes,
+                        images,
+                        places,
+                        mouse_tracking,
+                        pane_layout,
+                        pane_views,
+                        removes_seq,
+                        title,
+                    )) => {
+                        let view_epoch = manager
+                            .session(&hello.session)
+                            .map_or(0, Session::view_epoch);
                         let viewer_id = shared.register_attached(
                             hello.session.clone(),
                             wake.clone(),
@@ -1053,6 +1178,10 @@ async fn handle_attach(
                             images,
                             places,
                             mouse_tracking,
+                            pane_layout,
+                            pane_views,
+                            title,
+                            view_epoch,
                         ))
                     }
                     Err(error) => {
@@ -1068,17 +1197,29 @@ async fn handle_attach(
             Err(error) => Err(error),
         }
     };
-    let (created, viewer_id, removes_seq, grid, removes, images, places, mouse_tracking) =
-        match initial {
-            Ok(value) => value,
-            Err(error) => {
-                let (code, message) = session_error_to_proto(&error);
-                let _ = wake
-                    .write_messages(&[Message::Error(Error::new(code, message))])
-                    .await;
-                return Ok(());
-            }
-        };
+    let (
+        created,
+        viewer_id,
+        removes_seq,
+        grid,
+        removes,
+        images,
+        places,
+        mouse_tracking,
+        pane_layout,
+        pane_views,
+        window_title,
+        view_epoch,
+    ) = match initial {
+        Ok(value) => value,
+        Err(error) => {
+            let (code, message) = session_error_to_proto(&error);
+            let _ = wake
+                .write_messages(&[Message::Error(Error::new(code, message))])
+                .await;
+            return Ok(());
+        }
+    };
     let upload = shared
         .upload
         .lock()
@@ -1093,23 +1234,47 @@ async fn handle_attach(
         image_sent,
         removes_seq,
         scroll_top: None,
-        view_epoch: 0,
+        copy_mode: None,
+        view_epoch,
         last_grid: None,
         last_cursor: None,
         last_places: Vec::new(),
         last_mouse_tracking: None,
+        last_pane_layout: None,
+        last_pane_views: None,
+        last_title: None,
+        last_copy_active: false,
+        scratch_grid: ComposedGrid::empty(),
         uploads: UploadSink::new(&upload),
     };
     let mut messages = vec![Message::HelloOk(HelloOk {
         tab_bar_rows: 1,
         warning: None,
     })];
-    messages.extend(state.build_messages(&grid, removes, images, places.clone(), mouse_tracking));
+    messages.extend(state.build_messages(
+        &grid,
+        removes,
+        images,
+        places.clone(),
+        mouse_tracking,
+        ClientChrome {
+            title: &window_title,
+            panes: &pane_layout,
+            views: &pane_views,
+        },
+    ));
     if !wake.write_messages(&messages).await.unwrap_or(false) {
         cleanup_attached(&state.name, state.viewer_id, &shared).await;
         return Ok(());
     }
-    state.apply_state(grid, places, mouse_tracking);
+    state.apply_state(
+        grid,
+        places,
+        mouse_tracking,
+        pane_layout,
+        pane_views,
+        window_title,
+    );
     let _ = created;
 
     let mut temp = [0u8; 8192];
@@ -1215,20 +1380,38 @@ async fn remove_viewer(name: &str, viewer_id: u64, shared: &Shared) {
             wake.wake();
         }
     }
+    shared.pump_notify.notify_one();
 }
 
 fn counts_as_activity(message: &Message) -> bool {
-    matches!(
-        message,
+    match message {
         Message::Input { .. }
-            | Message::Key { .. }
-            | Message::Paste { .. }
-            | Message::PastePaths { .. }
-            | Message::Mouse { .. }
-            | Message::FocusPane { .. }
-            | Message::Command(_)
-            | Message::CommandLine { .. }
-    )
+        | Message::Key { .. }
+        | Message::Paste { .. }
+        | Message::PastePaths { .. }
+        | Message::Mouse(_)
+        | Message::FocusPane { .. }
+        | Message::CommandLine { .. } => true,
+        Message::Command(
+            Command::ScrollUp | Command::ScrollDown | Command::ScrollTop | Command::ScrollBottom,
+        ) => false,
+        Message::Command(_) => true,
+        _ => false,
+    }
+}
+
+fn scroll_viewer_by(state: &mut ClientState, scrollback_rows: usize, delta_lines: i64) {
+    let current_top = state
+        .scroll_top
+        .unwrap_or(scrollback_rows)
+        .min(scrollback_rows);
+    let next_top = (current_top as i64 - delta_lines).clamp(0, scrollback_rows as i64) as usize;
+    state.scroll_top = (next_top < scrollback_rows).then_some(next_top);
+}
+
+fn scroll_viewer_to(state: &mut ClientState, scrollback_rows: usize, top: usize) {
+    let top = top.min(scrollback_rows);
+    state.scroll_top = (top < scrollback_rows).then_some(top);
 }
 
 fn apply_viewer_size(session: &mut Session, size: ViewerSize) -> Result<(), SessionError> {
@@ -1263,6 +1446,7 @@ async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
         let epoch = session.view_epoch();
         if state.view_epoch != epoch {
             state.scroll_top = None;
+            state.copy_mode = None;
             state.view_epoch = epoch;
         }
         if state
@@ -1271,6 +1455,10 @@ async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
             .is_some_and(|grid| (grid.cols, grid.rows) != session.grid_size())
         {
             state.scroll_top = None;
+            state.copy_mode = None;
+        }
+        if let Some(copy) = state.copy_mode.as_ref() {
+            state.scroll_top = Some(copy.view_top);
         }
         let scroll_top = state.scroll_top;
         let result = compose_for_client(
@@ -1279,22 +1467,55 @@ async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
             &mut state.image_sent,
             scroll_top,
             state.removes_seq,
+            state.copy_mode.as_ref(),
+            &mut state.scratch_grid,
         );
         match result {
-            Ok((grid, removes, images, places, mouse_tracking, next_seq)) => {
+            Ok((
+                removes,
+                images,
+                places,
+                mouse_tracking,
+                pane_layout,
+                pane_views,
+                next_seq,
+                title,
+            )) => {
                 let min_seq = shared.advance_removes_seq(&state.name, state.viewer_id, next_seq);
                 session.prune_graphics_removes(min_seq);
-                (grid, removes, images, places, mouse_tracking, next_seq)
+                (
+                    removes,
+                    images,
+                    places,
+                    mouse_tracking,
+                    pane_layout,
+                    pane_views,
+                    next_seq,
+                    title,
+                )
             }
             Err(_) => return false,
         }
     };
-    let (grid, removes, images, places, mouse_tracking, next_seq) = composed;
-    let messages = state.build_messages(&grid, removes, images, places.clone(), mouse_tracking);
+    let (removes, images, places, mouse_tracking, pane_layout, pane_views, next_seq, title) =
+        composed;
+    let messages = state.build_messages(
+        &state.scratch_grid,
+        removes,
+        images,
+        places.clone(),
+        mouse_tracking,
+        ClientChrome {
+            title: &title,
+            panes: &pane_layout,
+            views: &pane_views,
+        },
+    );
     match state.wake.write_messages(&messages).await {
         Ok(true) => {
-            state.apply_state(grid, places, mouse_tracking);
+            state.apply_swapped_state(places, mouse_tracking, pane_layout, pane_views, title);
             state.removes_seq = next_seq;
+            sync_copy_pause(state, shared);
             true
         }
         Ok(false) | Err(_) => false,
@@ -1312,9 +1533,29 @@ async fn process_attached(
     shared: &Shared,
     message: Message,
 ) -> AttachedAction {
+    let action = process_attached_message(state, shared, message).await;
+    sync_copy_pause(state, shared);
+    action
+}
+
+fn sync_copy_pause(state: &ClientState, shared: &Shared) {
+    let pane_id = state.copy_mode.as_ref().map_or(0, |copy| copy.pane_id);
+    shared.set_viewer_copy_pane(&state.name, state.viewer_id, pane_id);
+}
+
+async fn process_attached_message(
+    state: &mut ClientState,
+    shared: &Shared,
+    message: Message,
+) -> AttachedAction {
     let live_name = state.wake.session_name();
     if !live_name.is_empty() {
         state.name = live_name;
+    }
+    if state.copy_mode.is_some() && !matches!(&message, Message::CopyModeAction(_)) {
+        state.copy_mode = None;
+        state.scroll_top = None;
+        state.wake.wake();
     }
     if counts_as_activity(&message) {
         shared.touch_viewer(&state.name, state.viewer_id);
@@ -1329,7 +1570,7 @@ async fn process_attached(
             | Message::Key { .. }
             | Message::Paste { .. }
             | Message::PastePaths { .. }
-            | Message::Mouse { .. }
+            | Message::Mouse(_)
             | Message::FocusPane { .. }
     ) {
         state.scroll_top = None;
@@ -1390,6 +1631,45 @@ async fn process_attached(
         }
         Message::Command(command) => handle_command(state, shared, command).await,
         Message::CommandLine { line } => handle_command_line(state, shared, &line).await,
+        Message::CopyModeAction(action) => handle_copy_mode_action(state, shared, action).await,
+        Message::CopySelection {
+            first_line,
+            first_col,
+            last_line,
+            last_col,
+        } => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let Some(session) = manager.session_mut(&state.name) else {
+                    return AttachedAction::Error(
+                        error_code::SESSION_ENDED,
+                        "session ended".to_string(),
+                    );
+                };
+                session.selection_text(
+                    first_line as usize,
+                    usize::from(first_col),
+                    last_line as usize,
+                    usize::from(last_col),
+                )
+            };
+            match result {
+                Ok(text) => {
+                    if matches!(
+                        state.wake.write_messages(&[Message::Yanked { text }]).await,
+                        Ok(true)
+                    ) {
+                        AttachedAction::Continue
+                    } else {
+                        AttachedAction::Close
+                    }
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
         Message::Resize(resize) => {
             if resize.cols == 0
                 || resize.rows == 0
@@ -1465,34 +1745,32 @@ async fn process_attached(
             }
         }
         Message::Scroll { delta_lines } => {
-            let mut manager = shared.sessions.manager().lock().await;
-            let Some(session) = manager.session_mut(&state.name) else {
-                return AttachedAction::Error(
-                    error_code::SESSION_ENDED,
-                    "session ended".to_string(),
-                );
-            };
-            let (scrollback_rows, _) =
-                match session.active_pane_mut().terminal_mut().scroll_metrics() {
-                    Ok(metrics) => metrics,
-                    Err(error) => {
-                        let message = SessionError::Backend(error.to_string());
-                        let (code, message) = session_error_to_proto(&message);
-                        return AttachedAction::Error(code, message);
-                    }
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let Some(session) = manager.session_mut(&state.name) else {
+                    return AttachedAction::Error(
+                        error_code::SESSION_ENDED,
+                        "session ended".to_string(),
+                    );
                 };
-            // A viewer without a stored offset is at the live bottom, whose absolute
-            // first visible line is `scrollback_rows`.
-            let current_top = state
-                .scroll_top
-                .unwrap_or(scrollback_rows)
-                .min(scrollback_rows);
-            let next_top = (current_top as i64 - i64::from(delta_lines))
-                .clamp(0, scrollback_rows as i64) as usize;
-            state.scroll_top = (next_top < scrollback_rows).then_some(next_top);
-            drop(manager);
-            state.wake.wake();
-            AttachedAction::Continue
+                match session.active_pane_mut().terminal_mut().scroll_metrics() {
+                    Ok((scrollback_rows, _)) => {
+                        scroll_viewer_by(state, scrollback_rows, i64::from(delta_lines));
+                        Ok(())
+                    }
+                    Err(error) => Err(SessionError::Backend(error.to_string())),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
         }
         Message::Paste { text } => {
             let result = {
@@ -1568,17 +1846,11 @@ async fn process_attached(
                 }
             }
         }
-        Message::Mouse {
-            action,
-            button,
-            mods,
-            row,
-            col,
-        } => {
+        Message::Mouse(event) => {
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => session.mouse_input(action, button, mods, row, col).await,
+                    Some(session) => session.mouse_input(event).await,
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,
@@ -1707,7 +1979,66 @@ fn upload_failure_message(error: UploadError) -> String {
     error.to_string()
 }
 
-async fn handle_command(state: &ClientState, shared: &Shared, command: Command) -> AttachedAction {
+async fn handle_copy_mode_action(
+    state: &mut ClientState,
+    shared: &Shared,
+    action: CopyModeAction,
+) -> AttachedAction {
+    let Some(mut copy) = state.copy_mode.take() else {
+        return AttachedAction::Continue;
+    };
+    let result: Result<Option<String>, SessionError> = {
+        let mut manager = shared.sessions.manager().lock().await;
+        let Some(session) = manager.session_mut(&state.name) else {
+            return AttachedAction::Error(error_code::SESSION_ENDED, "session ended".to_string());
+        };
+        let effect = match session.copy_mode_action(&mut copy, action) {
+            Ok(effect) => effect,
+            Err(error) => {
+                let (code, message) = session_error_to_proto(&error);
+                return AttachedAction::Error(code, message);
+            }
+        };
+        match effect {
+            CopyModeEffect::Stay => {
+                state.scroll_top = Some(copy.view_top);
+                state.copy_mode = Some(copy);
+                Ok(None)
+            }
+            CopyModeEffect::Exit => {
+                state.scroll_top = None;
+                Ok(None)
+            }
+            CopyModeEffect::Yank => {
+                state.scroll_top = None;
+                session.copy_mode_text(&copy).map(Some)
+            }
+        }
+    };
+    match result {
+        Ok(Some(text)) => {
+            if !matches!(
+                state.wake.write_messages(&[Message::Yanked { text }]).await,
+                Ok(true)
+            ) {
+                return AttachedAction::Close;
+            }
+            state.wake.wake();
+        }
+        Ok(None) => state.wake.wake(),
+        Err(error) => {
+            let (code, message) = session_error_to_proto(&error);
+            return AttachedAction::Error(code, message);
+        }
+    }
+    AttachedAction::Continue
+}
+
+async fn handle_command(
+    state: &mut ClientState,
+    shared: &Shared,
+    command: Command,
+) -> AttachedAction {
     let name = state.name.clone();
     match command {
         Command::Detach => {
@@ -1933,6 +2264,76 @@ async fn handle_command(state: &ClientState, shared: &Shared, command: Command) 
                 }
             };
             finish_close(state, shared, result).await
+        }
+        Command::CopyMode => {
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&name) {
+                    Some(session) => match session.start_copy_mode(state.scroll_top) {
+                        Ok(copy) => Ok((copy, session.view_epoch())),
+                        Err(error) => Err(error),
+                    },
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
+            match result {
+                Ok((copy, view_epoch)) => {
+                    state.scroll_top = Some(copy.view_top);
+                    state.copy_mode = Some(copy);
+                    state.view_epoch = view_epoch;
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
+        }
+        Command::ScrollUp | Command::ScrollDown | Command::ScrollTop | Command::ScrollBottom => {
+            let result: Result<(), SessionError> = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&name) {
+                    Some(session) => {
+                        let pane = session.active_pane_mut();
+                        let rows = pane.terminal().rows();
+                        let metrics = pane.terminal_mut().scroll_metrics();
+                        match metrics {
+                            Ok((scrollback_rows, _)) => {
+                                let step = i64::from((rows / 2).max(1));
+                                match command {
+                                    Command::ScrollUp => {
+                                        scroll_viewer_by(state, scrollback_rows, step);
+                                    }
+                                    Command::ScrollDown => {
+                                        scroll_viewer_by(state, scrollback_rows, -step);
+                                    }
+                                    Command::ScrollTop => {
+                                        scroll_viewer_to(state, scrollback_rows, 0);
+                                    }
+                                    Command::ScrollBottom => {
+                                        scroll_viewer_to(state, scrollback_rows, scrollback_rows);
+                                    }
+                                    _ => {}
+                                }
+                                Ok(())
+                            }
+                            Err(error) => Err(SessionError::Backend(error.to_string())),
+                        }
+                    }
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.wake.wake();
+                    AttachedAction::Continue
+                }
+                Err(error) => {
+                    let (code, message) = session_error_to_proto(&error);
+                    AttachedAction::Error(code, message)
+                }
+            }
         }
     }
 }
@@ -2420,6 +2821,21 @@ mod tests {
                     Message::Full(_) | Message::Cells(_) => {
                         self.screen.apply(&message);
                         return self.screen.text();
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        async fn recv_view_with_views(&mut self) -> (String, Vec<PaneView>) {
+            let mut views = Vec::new();
+            loop {
+                let message = self.recv().await.expect("connection closed");
+                match message {
+                    Message::PaneViews { panes } => views = panes,
+                    Message::Full(_) | Message::Cells(_) => {
+                        self.screen.apply(&message);
+                        return (self.screen.text(), views);
                     }
                     _ => {}
                 }
@@ -3009,6 +3425,108 @@ mod tests {
         )
         .await;
         drop(b);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_copy_selection_reads_scrolled_scrollback() {
+        let endpoint = unique_endpoint("selection-copy");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut viewer = ViewerClient::connect(&endpoint, "select-copy", 20, 6, false).await;
+
+        let pane = {
+            let manager = shared.sessions.manager().lock().await;
+            manager
+                .session("select-copy")
+                .expect("session")
+                .active_pane_id()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let session = manager.session_mut("select-copy").expect("session");
+                pane_text(session, pane)
+            };
+            if !text.trim().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "shell prompt timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        viewer.drain();
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("select-copy").expect("session");
+            let terminal = session.pane_mut(pane).unwrap().terminal_mut();
+            for index in 0..30 {
+                terminal.feed(b"\r\n");
+                terminal.feed(format!("sel-line-{index:02}").as_bytes());
+            }
+        }
+        shared.notify_session("select-copy");
+        let (bottom, views) = viewer.recv_view_with_views().await;
+        assert!(bottom.contains("sel-line-29"), "{bottom}");
+        let view = views
+            .into_iter()
+            .find(|view| view.rows == 5)
+            .expect("pane view metadata");
+        assert!(view.scrollback >= 20, "{view:?}");
+        let live_top = view.top;
+
+        viewer.send(Message::Scroll { delta_lines: 4 }).await;
+        let (scrolled, views) = viewer.recv_view_with_views().await;
+        assert_ne!(scrolled, bottom);
+        let scrolled_view = views
+            .into_iter()
+            .find(|view| view.rows == 5)
+            .expect("scrolled pane view metadata");
+        assert_eq!(scrolled_view.top, live_top - 4);
+
+        let (first_line, last_line) = (scrolled_view.top - 2, scrolled_view.top + 1);
+        viewer
+            .send(Message::CopySelection {
+                first_line,
+                first_col: 0,
+                last_line,
+                last_col: 4,
+            })
+            .await;
+        let Message::Yanked { text } = viewer
+            .recv_until(|message| matches!(message, Message::Yanked { .. }))
+            .await
+        else {
+            unreachable!("recv_until matched Yanked");
+        };
+        assert!(text.contains("sel-line-"), "{text}");
+        let expected = {
+            let mut manager = shared.sessions.manager().lock().await;
+            manager
+                .session_mut("select-copy")
+                .expect("session")
+                .selection_text(first_line as usize, 0, last_line as usize, 4)
+                .expect("selection text")
+        };
+        assert_eq!(text, expected);
+
+        viewer.send(Message::Command(Command::Detach)).await;
+        drop(viewer);
+        let mut control = open_control(&endpoint).await;
+        control_ok(
+            &mut control,
+            1,
+            ControlAction::SessionKill {
+                name: "select-copy".to_string(),
+            },
+        )
+        .await;
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("daemon exits")
@@ -4108,7 +4626,14 @@ mod tests {
             ViewPlan::Cells(Vec::new())
         );
         let changed = grid(vec!["a", "c"]);
-        assert_eq!(plan_view(Some(&previous), &changed), ViewPlan::Full);
+        assert_eq!(
+            plan_view(Some(&previous), &changed),
+            ViewPlan::Cells(vec![RowUpdate {
+                row: 0,
+                col: 1,
+                cells: vec![changed.cells[1].clone()],
+            }])
+        );
         assert_eq!(plan_view(None, &changed), ViewPlan::Full);
 
         let make_grid = |rows: usize, changed_row: Option<usize>| ComposedGrid {
@@ -4144,12 +4669,23 @@ mod tests {
             plan_view(Some(&tall), &make_grid(6, Some(0))),
             ViewPlan::Cells(_)
         ));
-        // More than half the rows changed -> Full fallback.
+        // Changed rows stay Cells updates so the client still repaints only dirty rows.
         let mut mutated = tall.clone();
         for row in 0..4 {
             mutated.cells[row].text = "x".to_string();
         }
-        assert_eq!(plan_view(Some(&tall), &mutated), ViewPlan::Full);
+        assert_eq!(
+            plan_view(Some(&tall), &mutated),
+            ViewPlan::Cells(
+                (0..4)
+                    .map(|row| RowUpdate {
+                        row,
+                        col: 0,
+                        cells: vec![mutated.cells[row as usize].clone()],
+                    })
+                    .collect()
+            )
+        );
         // Dimension change -> Full fallback.
         assert_eq!(plan_view(Some(&tall), &make_grid(5, None)), ViewPlan::Full);
     }
@@ -4794,6 +5330,579 @@ mod tests {
         )
         .await;
         drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_copy_mode_yank_is_private_and_supports_char_line_and_blocks() {
+        use sodium_proto::CopyModeAction as Copy;
+
+        let endpoint = unique_endpoint("copy-mode");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut viewer = ViewerClient::connect(&endpoint, "copy", 40, 8, false).await;
+        let mut other = ViewerClient::connect(&endpoint, "copy", 40, 8, false).await;
+
+        // Wait for the shell's startup output, then install deterministic scrollback.
+        let pane = {
+            let manager = shared.sessions.manager().lock().await;
+            manager.session("copy").expect("session").active_pane_id()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                pane_text(manager.session_mut("copy").expect("session"), pane)
+            };
+            if !text.trim().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "shell prompt timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("copy").expect("session");
+            session
+                .pane_mut(pane)
+                .unwrap()
+                .terminal_mut()
+                .feed(b"\x1b[2J\x1b[Halpha\r\nbravo\r\ncharlie\r\ndelta");
+        }
+        shared.notify_session("copy");
+        let _ = viewer.recv_view().await;
+        let _ = other.recv_view().await;
+
+        viewer.send(Message::Command(Command::CopyMode)).await;
+        assert_eq!(
+            viewer
+                .recv_until(|m| matches!(m, Message::CopyMode { .. }))
+                .await,
+            Message::CopyMode { active: true }
+        );
+        for action in [
+            Copy::HistoryTop,
+            Copy::LineStart,
+            Copy::BeginSelection,
+            Copy::Down,
+            Copy::LineEnd,
+        ] {
+            viewer.send(Message::CopyModeAction(action)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let selected = viewer
+                .screen
+                .cells
+                .iter()
+                .any(|cell| cell.attrs & sodium_proto::attrs::SELECTION != 0);
+            if selected {
+                break;
+            }
+            let message = viewer.recv().await.expect("copy view");
+            match message {
+                Message::Full(full) => viewer.screen.apply(&Message::Full(full)),
+                Message::Cells(cells) => viewer.screen.apply(&Message::Cells(cells)),
+                _ => {}
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "selection highlight did not reach the viewer"
+            );
+        }
+        shared.notify_session("copy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            other
+                .drain()
+                .iter()
+                .all(|m| !matches!(m, Message::CopyMode { active: true })),
+            "copy mode leaked to another viewer"
+        );
+        assert!(
+            other
+                .screen
+                .cells
+                .iter()
+                .all(|cell| cell.attrs & sodium_proto::attrs::SELECTION == 0)
+        );
+
+        viewer.send(Message::CopyModeAction(Copy::Yank)).await;
+        assert_eq!(
+            viewer
+                .recv_until(|m| matches!(m, Message::Yanked { .. }))
+                .await,
+            Message::Yanked {
+                text: "alpha\nbravo".to_string()
+            }
+        );
+        assert!(
+            matches!(
+                viewer
+                    .recv_until(|m| matches!(m, Message::CopyMode { .. }))
+                    .await,
+                Message::CopyMode { active: false }
+            ),
+            "yank must leave copy mode"
+        );
+
+        // Linewise selection over two rows.
+        viewer.send(Message::Command(Command::CopyMode)).await;
+        viewer
+            .recv_until(|m| matches!(m, Message::CopyMode { active: true }))
+            .await;
+        for action in [
+            Copy::HistoryTop,
+            Copy::LineSelection,
+            Copy::Down,
+            Copy::Yank,
+        ] {
+            viewer.send(Message::CopyModeAction(action)).await;
+        }
+        assert_eq!(
+            viewer
+                .recv_until(|m| matches!(m, Message::Yanked { .. }))
+                .await,
+            Message::Yanked {
+                text: "alpha\nbravo".to_string()
+            }
+        );
+
+        // Rectangular selection over columns 1..=3 of alpha/bravo.
+        viewer.send(Message::Command(Command::CopyMode)).await;
+        viewer
+            .recv_until(|m| matches!(m, Message::CopyMode { active: true }))
+            .await;
+        for action in [
+            Copy::HistoryTop,
+            Copy::LineStart,
+            Copy::Right,
+            Copy::ToggleRectangle,
+            Copy::Down,
+            Copy::Right,
+            Copy::Right,
+            Copy::Yank,
+        ] {
+            viewer.send(Message::CopyModeAction(action)).await;
+        }
+        assert_eq!(
+            viewer
+                .recv_until(|m| matches!(m, Message::Yanked { .. }))
+                .await,
+            Message::Yanked {
+                text: "lph\nrav".to_string()
+            }
+        );
+
+        // Cancel exits without yanking.
+        viewer.send(Message::Command(Command::CopyMode)).await;
+        viewer
+            .recv_until(|m| matches!(m, Message::CopyMode { active: true }))
+            .await;
+        viewer.send(Message::CopyModeAction(Copy::Cancel)).await;
+        match viewer
+            .recv_until(|m| matches!(m, Message::CopyMode { .. }))
+            .await
+        {
+            Message::CopyMode { active } => assert!(!active),
+            other => panic!("expected CopyMode, got {other:?}"),
+        }
+        assert!(
+            viewer
+                .drain()
+                .iter()
+                .all(|m| !matches!(m, Message::Yanked { .. }))
+        );
+
+        // Word forward from alpha's first cell lands on bravo's first cell.
+        viewer.send(Message::Command(Command::CopyMode)).await;
+        viewer
+            .recv_until(|m| matches!(m, Message::CopyMode { active: true }))
+            .await;
+        for action in [
+            Copy::HistoryTop,
+            Copy::LineStart,
+            Copy::BeginSelection,
+            Copy::WordForward,
+            Copy::Yank,
+        ] {
+            viewer.send(Message::CopyModeAction(action)).await;
+        }
+        assert_eq!(
+            viewer
+                .recv_until(|m| matches!(m, Message::Yanked { .. }))
+                .await,
+            Message::Yanked {
+                text: "alpha\nb".to_string()
+            }
+        );
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "copy".to_string(),
+            },
+        )
+        .await;
+        drop(viewer);
+        drop(other);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_copy_mode_pauses_pane_output_until_exit() {
+        let endpoint = unique_endpoint("copy-pause");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut viewer = ViewerClient::connect(&endpoint, "pause", 40, 8, false).await;
+        let mut control_stream = open_control(&endpoint).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let session = manager.session_mut("pause").expect("session");
+                let pane = session.active_pane_id();
+                pane_text(session, pane)
+            };
+            if !text.trim().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "shell prompt timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        viewer.send(Message::Command(Command::CopyMode)).await;
+        viewer
+            .recv_until(|m| matches!(m, Message::CopyMode { active: true }))
+            .await;
+        let marker = "copy-pause-marker";
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::PaneInput {
+                session: "pause".to_string(),
+                pane: None,
+                bytes: crate::control::run_input(&format!("echo {marker}")),
+            },
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                let session = manager.session_mut("pause").expect("session");
+                let pane = session.active_pane_id();
+                pane_text(session, pane)
+            };
+            assert!(
+                !text.contains(marker),
+                "pane output must stay paused during copy mode:\n{text}"
+            );
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        viewer
+            .send(Message::CopyModeAction(CopyModeAction::Cancel))
+            .await;
+        match viewer
+            .recv_until(|m| matches!(m, Message::CopyMode { .. }))
+            .await
+        {
+            Message::CopyMode { active } => assert!(!active),
+            other => panic!("expected CopyMode, got {other:?}"),
+        }
+        wait_text(&shared, "pause", None, marker).await;
+
+        control_ok(
+            &mut control_stream,
+            2,
+            ControlAction::SessionKill {
+                name: "pause".to_string(),
+            },
+        )
+        .await;
+        drop(viewer);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_window_title_follows_active_tab_and_osc_title() {
+        let endpoint = unique_endpoint("window-title");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut stream = connect(&endpoint).await;
+        send(
+            &mut stream,
+            Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                session: "titles".to_string(),
+                cols: 40,
+                rows: 6,
+                cell_metrics: CellMetrics::default(),
+                viewport: ViewportMetrics::default(),
+                tabs_position: tabs_position::TOP,
+                kitty_graphics: false,
+            }),
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut stream).await.expect("hello reply"),
+            Message::HelloOk(_)
+        ));
+        let initial = recv_until(&mut stream, |m| matches!(m, Message::WindowTitle { .. })).await;
+        let Message::WindowTitle { title } = initial else {
+            panic!("expected WindowTitle");
+        };
+        let expected = shared
+            .sessions
+            .manager()
+            .lock()
+            .await
+            .session("titles")
+            .unwrap()
+            .window_title();
+        assert_eq!(title, expected);
+        assert!(!title.is_empty());
+
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("titles").unwrap();
+            session
+                .active_pane_mut()
+                .terminal_mut()
+                .feed(b"\x1b]2;build logs\x07");
+        }
+        shared.notify_session("titles");
+        let title = recv_until(&mut stream, |m| matches!(m, Message::WindowTitle { .. })).await;
+        assert_eq!(
+            title,
+            Message::WindowTitle {
+                title: "build logs".to_string()
+            }
+        );
+
+        send(
+            &mut stream,
+            Message::CommandLine {
+                line: "rename-tab manual".to_string(),
+            },
+        )
+        .await;
+        let title = recv_until(&mut stream, |m| matches!(m, Message::WindowTitle { .. })).await;
+        assert_eq!(
+            title,
+            Message::WindowTitle {
+                title: "manual".to_string()
+            }
+        );
+
+        send(&mut stream, Message::Command(Command::NewTab)).await;
+        let title = recv_until(&mut stream, |m| matches!(m, Message::WindowTitle { .. })).await;
+        assert_ne!(
+            title,
+            Message::WindowTitle {
+                title: "manual".to_string()
+            }
+        );
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let session = manager.session_mut("titles").unwrap();
+            session
+                .active_pane_mut()
+                .terminal_mut()
+                .feed(b"\x1b]2;editor\x07");
+        }
+        shared.notify_session("titles");
+        let title = recv_until(&mut stream, |m| matches!(m, Message::WindowTitle { .. })).await;
+        assert_eq!(
+            title,
+            Message::WindowTitle {
+                title: "editor".to_string()
+            }
+        );
+
+        send(&mut stream, Message::Command(Command::SelectTab(1))).await;
+        let title = recv_until(&mut stream, |m| matches!(m, Message::WindowTitle { .. })).await;
+        assert_eq!(
+            title,
+            Message::WindowTitle {
+                title: "manual".to_string()
+            }
+        );
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "titles".to_string(),
+            },
+        )
+        .await;
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_keyboard_scroll_moves_only_the_viewer() {
+        let endpoint = unique_endpoint("keyboard-scroll");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut a = ViewerClient::connect(&endpoint, "keyscroll", 30, 8, false).await;
+        let mut b = ViewerClient::connect(&endpoint, "keyscroll", 40, 10, false).await;
+        wait_grid_size(&shared, "keyscroll", 40, 10).await;
+
+        let pane = {
+            let manager = shared.sessions.manager().lock().await;
+            manager
+                .session("keyscroll")
+                .expect("session")
+                .active_pane_id()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = {
+                let mut manager = shared.sessions.manager().lock().await;
+                pane_text(manager.session_mut("keyscroll").expect("session"), pane)
+            };
+            if !text.trim().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "shell prompt timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let mut manager = shared.sessions.manager().lock().await;
+            let terminal = manager
+                .session_mut("keyscroll")
+                .unwrap()
+                .pane_mut(pane)
+                .unwrap()
+                .terminal_mut();
+            terminal.feed(b"\x1b[2J\x1b[H");
+            for index in 0..20 {
+                if index > 0 {
+                    terminal.feed(b"\r\n");
+                }
+                terminal.feed(format!("line-{index:02}").as_bytes());
+            }
+        }
+        shared.notify_session("keyscroll");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = b.recv_view().await;
+                if text.contains("line-19") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("bottom view");
+
+        a.send(Message::Command(Command::ScrollTop)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = a.recv_view().await;
+                if text.contains("line-00") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("top view");
+        assert_eq!(
+            shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("keyscroll")
+                .unwrap()
+                .grid_size(),
+            (40, 10)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            b.drain()
+                .iter()
+                .all(|m| !matches!(m, Message::Cells(_) | Message::Full(_))),
+            "scrolling one viewer moved another viewer"
+        );
+
+        a.send(Message::Command(Command::ScrollDown)).await;
+        let down = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = a.recv_view().await;
+                if !text.contains("line-00") && text.contains("line-04") {
+                    return text;
+                }
+            }
+        })
+        .await
+        .expect("half-page down view");
+        assert!(!down.contains("line-00"));
+
+        a.send(Message::Command(Command::ScrollBottom)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if a.recv_view().await.contains("line-19") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("bottom view");
+
+        a.send(Message::Command(Command::ScrollUp)).await;
+        let up = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = a.recv_view().await;
+                if !text.contains("line-19") {
+                    return text;
+                }
+            }
+        })
+        .await
+        .expect("half-page up view");
+        assert!(up.contains("line-07"));
+        assert!(!up.contains("line-19"));
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "keyscroll".to_string(),
+            },
+        )
+        .await;
+        drop(a);
+        drop(b);
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("daemon exits")

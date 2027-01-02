@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 17;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_CELL_TEXT_LEN: usize = 16 * 1024;
 pub const MAX_UPLOAD_CHUNK_LEN: usize = 64 * 1024;
@@ -36,6 +36,7 @@ pub mod attrs {
     pub const STRIKETHROUGH: u16 = 1 << 4;
     pub const BLINK: u16 = 1 << 5;
     pub const DIM: u16 = 1 << 6;
+    pub const SELECTION: u16 = 1 << 7;
 }
 
 /// Client-reported terminal cell size in thousandths of a pixel, preserving
@@ -184,14 +185,54 @@ pub enum MouseButton {
     WheelDown,
 }
 
+/// One mouse event for the focused pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub action: MouseAction,
+    pub button: Option<MouseButton>,
+    pub mods: Mods,
+    pub row: u16,
+    pub col: u16,
+    /// Horizontal pixel offset inside the cell (0..cell width).
+    pub offset_x_px: u16,
+    /// Vertical pixel offset inside the cell (0..cell height).
+    pub offset_y_px: u16,
+}
+
 /// Active pane mouse-reporting state and pane rectangle in composed cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MouseTracking {
     pub enabled: bool,
+    /// Any-event tracking (DEC 1003): the client may send hover motion with no button.
+    pub hover: bool,
+    /// SGR-Pixels format (DEC 1016): sub-cell offsets are meaningful and motion is per pixel.
+    pub pixels: bool,
     pub row: u16,
     pub col: u16,
     pub rows: u16,
     pub cols: u16,
+}
+
+/// One visible pane's inner rectangle in composed-grid cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PaneRect {
+    pub row: u16,
+    pub col: u16,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+/// One visible pane's inner rectangle and absolute scroll view in composed-grid cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PaneView {
+    pub row: u16,
+    pub col: u16,
+    pub rows: u16,
+    pub cols: u16,
+    /// Absolute line shown at `row` (0 is the oldest scrollback line).
+    pub top: u32,
+    /// Total scrollback lines available for this pane.
+    pub scrollback: u32,
 }
 
 /// One key token from the reduced chord grammar plus the protocol keys.
@@ -290,6 +331,101 @@ pub enum Command {
     SwapPane {
         direction: PaneSwapDirection,
     },
+    CopyMode,
+    ScrollUp,
+    ScrollDown,
+    ScrollTop,
+    ScrollBottom,
+}
+
+/// One client copy-mode command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyModeAction {
+    Up,
+    Down,
+    Left,
+    Right,
+    LineStart,
+    LineEnd,
+    PageUp,
+    PageDown,
+    HalfPageUp,
+    HalfPageDown,
+    HistoryTop,
+    HistoryBottom,
+    ScreenTop,
+    ScreenMiddle,
+    ScreenBottom,
+    BeginSelection,
+    LineSelection,
+    ToggleRectangle,
+    ClearSelection,
+    Yank,
+    Cancel,
+    WordForward,
+    WordBackward,
+    WordEnd,
+}
+
+impl CopyModeAction {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Up => 0,
+            Self::Down => 1,
+            Self::Left => 2,
+            Self::Right => 3,
+            Self::LineStart => 4,
+            Self::LineEnd => 5,
+            Self::PageUp => 6,
+            Self::PageDown => 7,
+            Self::HalfPageUp => 8,
+            Self::HalfPageDown => 9,
+            Self::HistoryTop => 10,
+            Self::HistoryBottom => 11,
+            Self::ScreenTop => 12,
+            Self::ScreenMiddle => 13,
+            Self::ScreenBottom => 14,
+            Self::BeginSelection => 15,
+            Self::LineSelection => 16,
+            Self::ToggleRectangle => 17,
+            Self::ClearSelection => 18,
+            Self::Yank => 19,
+            Self::Cancel => 20,
+            Self::WordForward => 21,
+            Self::WordBackward => 22,
+            Self::WordEnd => 23,
+        }
+    }
+
+    fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Up,
+            1 => Self::Down,
+            2 => Self::Left,
+            3 => Self::Right,
+            4 => Self::LineStart,
+            5 => Self::LineEnd,
+            6 => Self::PageUp,
+            7 => Self::PageDown,
+            8 => Self::HalfPageUp,
+            9 => Self::HalfPageDown,
+            10 => Self::HistoryTop,
+            11 => Self::HistoryBottom,
+            12 => Self::ScreenTop,
+            13 => Self::ScreenMiddle,
+            14 => Self::ScreenBottom,
+            15 => Self::BeginSelection,
+            16 => Self::LineSelection,
+            17 => Self::ToggleRectangle,
+            18 => Self::ClearSelection,
+            19 => Self::Yank,
+            20 => Self::Cancel,
+            21 => Self::WordForward,
+            22 => Self::WordBackward,
+            23 => Self::WordEnd,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,13 +729,7 @@ pub enum Message {
         row: u16,
         col: u16,
     },
-    Mouse {
-        action: MouseAction,
-        button: Option<MouseButton>,
-        mods: Mods,
-        row: u16,
-        col: u16,
-    },
+    Mouse(MouseEvent),
     MouseTracking(MouseTracking),
     CommandLine {
         line: String,
@@ -615,6 +745,28 @@ pub enum Message {
     ReloadConfig,
     TabsPosition {
         position: u8,
+    },
+    WindowTitle {
+        title: String,
+    },
+    CopyModeAction(CopyModeAction),
+    CopyMode {
+        active: bool,
+    },
+    Yanked {
+        text: String,
+    },
+    PaneLayout {
+        panes: Vec<PaneRect>,
+    },
+    PaneViews {
+        panes: Vec<PaneView>,
+    },
+    CopySelection {
+        first_line: u32,
+        first_col: u16,
+        last_line: u32,
+        last_col: u16,
     },
     UploadStart(UploadStart),
     UploadChunk {
@@ -655,13 +807,20 @@ impl Message {
             Message::Paste { .. } => 23,
             Message::PastePaths { .. } => 24,
             Message::FocusPane { .. } => 25,
-            Message::Mouse { .. } => 26,
+            Message::Mouse(_) => 26,
             Message::MouseTracking(_) => 27,
             Message::CommandLine { .. } => 28,
             Message::CommandResult { .. } => 29,
             Message::SessionRenamed { .. } => 30,
             Message::ReloadConfig => 31,
             Message::TabsPosition { .. } => 32,
+            Message::WindowTitle { .. } => 33,
+            Message::CopyModeAction(_) => 34,
+            Message::CopyMode { .. } => 35,
+            Message::Yanked { .. } => 36,
+            Message::PaneLayout { .. } => 37,
+            Message::CopySelection { .. } => 38,
+            Message::PaneViews { .. } => 39,
             Message::UploadStart(_) => 7,
             Message::UploadChunk { .. } => 8,
             Message::UploadEnd { .. } => 9,
@@ -748,19 +907,13 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
             writer.u16(*row);
             writer.u16(*col);
         }
-        Message::Mouse {
-            action,
-            button,
-            mods,
-            row,
-            col,
-        } => {
-            writer.u8(match action {
+        Message::Mouse(event) => {
+            writer.u8(match event.action {
                 MouseAction::Press => 0,
                 MouseAction::Release => 1,
                 MouseAction::Motion => 2,
             });
-            writer.u8(match button {
+            writer.u8(match event.button {
                 None => 0,
                 Some(MouseButton::Left) => 1,
                 Some(MouseButton::Right) => 2,
@@ -768,12 +921,16 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
                 Some(MouseButton::WheelUp) => 4,
                 Some(MouseButton::WheelDown) => 5,
             });
-            writer.u8(mods.bits());
-            writer.u16(*row);
-            writer.u16(*col);
+            writer.u8(event.mods.bits());
+            writer.u16(event.row);
+            writer.u16(event.col);
+            writer.u16(event.offset_x_px);
+            writer.u16(event.offset_y_px);
         }
         Message::MouseTracking(tracking) => {
             writer.bool(tracking.enabled);
+            writer.bool(tracking.hover);
+            writer.bool(tracking.pixels);
             writer.u16(tracking.row);
             writer.u16(tracking.col);
             writer.u16(tracking.rows);
@@ -792,6 +949,41 @@ pub fn encode_body(message: &Message) -> Vec<u8> {
         Message::SessionRenamed { name } => writer.string(name),
         Message::ReloadConfig => {}
         Message::TabsPosition { position } => writer.u8(*position),
+        Message::WindowTitle { title } => writer.string(title),
+        Message::CopyModeAction(action) => writer.u8(action.as_u8()),
+        Message::CopyMode { active } => writer.bool(*active),
+        Message::Yanked { text } => writer.string(text),
+        Message::PaneLayout { panes } => {
+            writer.u16(panes.len() as u16);
+            for pane in panes {
+                writer.u16(pane.row);
+                writer.u16(pane.col);
+                writer.u16(pane.rows);
+                writer.u16(pane.cols);
+            }
+        }
+        Message::PaneViews { panes } => {
+            writer.u16(panes.len() as u16);
+            for pane in panes {
+                writer.u16(pane.row);
+                writer.u16(pane.col);
+                writer.u16(pane.rows);
+                writer.u16(pane.cols);
+                writer.u32(pane.top);
+                writer.u32(pane.scrollback);
+            }
+        }
+        Message::CopySelection {
+            first_line,
+            first_col,
+            last_line,
+            last_col,
+        } => {
+            writer.u32(*first_line);
+            writer.u16(*first_col);
+            writer.u32(*last_line);
+            writer.u16(*last_col);
+        }
         Message::UploadStart(start) => {
             writer.u32(start.id);
             writer.string(&start.name);
@@ -983,16 +1175,22 @@ pub fn decode_body(body: &[u8]) -> Result<Message, ProtoError> {
             let mods = reader.mods()?;
             let row = reader.u16()?;
             let col = reader.u16()?;
-            Message::Mouse {
+            let offset_x_px = reader.u16()?;
+            let offset_y_px = reader.u16()?;
+            Message::Mouse(MouseEvent {
                 action,
                 button,
                 mods,
                 row,
                 col,
-            }
+                offset_x_px,
+                offset_y_px,
+            })
         }
         27 => Message::MouseTracking(MouseTracking {
             enabled: reader.bool()?,
+            hover: reader.bool()?,
+            pixels: reader.bool()?,
             row: reader.u16()?,
             col: reader.u16()?,
             rows: reader.u16()?,
@@ -1013,6 +1211,64 @@ pub fn decode_body(body: &[u8]) -> Result<Message, ProtoError> {
         32 => Message::TabsPosition {
             position: reader.u8()?,
         },
+        33 => Message::WindowTitle {
+            title: reader.string()?,
+        },
+        34 => {
+            Message::CopyModeAction(CopyModeAction::from_u8(reader.u8()?).ok_or_else(|| {
+                ProtoError::InvalidPayload("unknown copy mode action".to_string())
+            })?)
+        }
+        35 => Message::CopyMode {
+            active: reader.bool()?,
+        },
+        36 => Message::Yanked {
+            text: reader.string()?,
+        },
+        37 => {
+            let count = usize::from(reader.u16()?);
+            if count > 256 {
+                return Err(ProtoError::InvalidPayload(
+                    "too many pane rects".to_string(),
+                ));
+            }
+            let mut panes = Vec::with_capacity(count);
+            for _ in 0..count {
+                panes.push(PaneRect {
+                    row: reader.u16()?,
+                    col: reader.u16()?,
+                    rows: reader.u16()?,
+                    cols: reader.u16()?,
+                });
+            }
+            Message::PaneLayout { panes }
+        }
+        38 => Message::CopySelection {
+            first_line: reader.u32()?,
+            first_col: reader.u16()?,
+            last_line: reader.u32()?,
+            last_col: reader.u16()?,
+        },
+        39 => {
+            let count = usize::from(reader.u16()?);
+            if count > 256 {
+                return Err(ProtoError::InvalidPayload(
+                    "too many pane views".to_string(),
+                ));
+            }
+            let mut panes = Vec::with_capacity(count);
+            for _ in 0..count {
+                panes.push(PaneView {
+                    row: reader.u16()?,
+                    col: reader.u16()?,
+                    rows: reader.u16()?,
+                    cols: reader.u16()?,
+                    top: reader.u32()?,
+                    scrollback: reader.u32()?,
+                });
+            }
+            Message::PaneViews { panes }
+        }
         7 => Message::UploadStart(UploadStart {
             id: reader.u32()?,
             name: reader.string()?,
@@ -1312,6 +1568,11 @@ impl Writer {
                 self.u8(16);
                 self.u8(direction.as_u8());
             }
+            Command::CopyMode => self.u8(17),
+            Command::ScrollUp => self.u8(18),
+            Command::ScrollDown => self.u8(19),
+            Command::ScrollTop => self.u8(20),
+            Command::ScrollBottom => self.u8(21),
         }
     }
 
@@ -1740,6 +2001,11 @@ impl<'a> Reader<'a> {
                 })?;
                 Ok(Command::SwapPane { direction })
             }
+            17 => Ok(Command::CopyMode),
+            18 => Ok(Command::ScrollUp),
+            19 => Ok(Command::ScrollDown),
+            20 => Ok(Command::ScrollTop),
+            21 => Ok(Command::ScrollBottom),
             other => Err(ProtoError::UnknownTag(other)),
         }
     }
@@ -2000,6 +2266,11 @@ mod tests {
             Command::SwapPane {
                 direction: PaneSwapDirection::Down,
             },
+            Command::CopyMode,
+            Command::ScrollUp,
+            Command::ScrollDown,
+            Command::ScrollTop,
+            Command::ScrollBottom,
         ] {
             roundtrip(Message::Command(command));
         }
@@ -2021,20 +2292,24 @@ mod tests {
             paths: vec!["C:\\Temp\\a b.txt".to_string(), "/tmp/c".to_string()],
         });
         roundtrip(Message::FocusPane { row: 4, col: 9 });
-        roundtrip(Message::Mouse {
+        roundtrip(Message::Mouse(MouseEvent {
             action: MouseAction::Press,
             button: Some(MouseButton::Left),
             mods: Mods::CTRL.union(Mods::SHIFT),
             row: 4,
             col: 9,
-        });
-        roundtrip(Message::Mouse {
+            offset_x_px: 3,
+            offset_y_px: 7,
+        }));
+        roundtrip(Message::Mouse(MouseEvent {
             action: MouseAction::Motion,
             button: None,
             mods: Mods::default(),
             row: 0,
             col: 0,
-        });
+            offset_x_px: 0,
+            offset_y_px: 0,
+        }));
         roundtrip(Message::CommandLine {
             line: "rename-tab build".to_string(),
         });
@@ -2055,8 +2330,50 @@ mod tests {
         roundtrip(Message::TabsPosition {
             position: tabs_position::BOTTOM,
         });
+        roundtrip(Message::WindowTitle {
+            title: "build logs".to_string(),
+        });
+        roundtrip(Message::CopyMode { active: true });
+        roundtrip(Message::CopyMode { active: false });
+        roundtrip(Message::Yanked {
+            text: "alpha\nbravo".to_string(),
+        });
+        roundtrip(Message::PaneLayout {
+            panes: vec![
+                PaneRect {
+                    row: 1,
+                    col: 0,
+                    rows: 20,
+                    cols: 40,
+                },
+                PaneRect {
+                    row: 1,
+                    col: 41,
+                    rows: 20,
+                    cols: 39,
+                },
+            ],
+        });
+        roundtrip(Message::PaneViews {
+            panes: vec![PaneView {
+                row: 1,
+                col: 41,
+                rows: 20,
+                cols: 39,
+                top: 7,
+                scrollback: 42,
+            }],
+        });
+        roundtrip(Message::CopySelection {
+            first_line: 12,
+            first_col: 3,
+            last_line: 40,
+            last_col: 17,
+        });
         roundtrip(Message::MouseTracking(MouseTracking {
             enabled: true,
+            hover: true,
+            pixels: true,
             row: 1,
             col: 0,
             rows: 20,
@@ -2555,12 +2872,49 @@ mod tests {
                 },
                 16,
             ),
+            (Command::CopyMode, 17),
+            (Command::ScrollUp, 18),
+            (Command::ScrollDown, 19),
+            (Command::ScrollTop, 20),
+            (Command::ScrollBottom, 21),
         ];
         for (command, tag) in cases {
             let body = encode_body(&Message::Command(command));
             assert_eq!(body[0], 4);
             assert_eq!(body[1], tag, "command tag for {command:?}");
             assert_eq!(decode_body(&body), Ok(Message::Command(command)));
+        }
+    }
+
+    #[test]
+    fn copy_mode_actions_roundtrip() {
+        for action in [
+            CopyModeAction::Up,
+            CopyModeAction::Down,
+            CopyModeAction::Left,
+            CopyModeAction::Right,
+            CopyModeAction::LineStart,
+            CopyModeAction::LineEnd,
+            CopyModeAction::PageUp,
+            CopyModeAction::PageDown,
+            CopyModeAction::HalfPageUp,
+            CopyModeAction::HalfPageDown,
+            CopyModeAction::HistoryTop,
+            CopyModeAction::HistoryBottom,
+            CopyModeAction::ScreenTop,
+            CopyModeAction::ScreenMiddle,
+            CopyModeAction::ScreenBottom,
+            CopyModeAction::BeginSelection,
+            CopyModeAction::LineSelection,
+            CopyModeAction::ToggleRectangle,
+            CopyModeAction::ClearSelection,
+            CopyModeAction::Yank,
+            CopyModeAction::Cancel,
+            CopyModeAction::WordForward,
+            CopyModeAction::WordBackward,
+            CopyModeAction::WordEnd,
+        ] {
+            roundtrip(Message::CopyModeAction(action));
         }
     }
 }
