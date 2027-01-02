@@ -4,12 +4,12 @@
   [![Rust](https://img.shields.io/badge/rust-1.99%20%C2%B7%20edition%202024-ebbcba?logo=rust&logoColor=191724)](Cargo.toml)
   [![Zig](https://img.shields.io/badge/zig-0.17.0-f6c177?logo=zig&logoColor=191724)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
   [![libghostty](https://img.shields.io/badge/libghostty-v1.4.0-9ccfd8)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
-  [![Version](https://img.shields.io/badge/version-0.9.2-c4a7e7)](Cargo.toml)
+  [![Version](https://img.shields.io/badge/version-0.11.0-c4a7e7)](Cargo.toml)
   [![License](https://img.shields.io/badge/license-MIT-9ccfd8)](LICENSE)
   [![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-31748f)](https://github.com/riskirills66/sodium)
   [![Na](https://img.shields.io/badge/Na-11-ebbcba?labelColor=191724)](https://github.com/riskirills66/sodium)
 
-  **A flat, fast terminal multiplexer.** Tabs, BSP panes, a native Windows window, Kitty graphics,
+  **A flat, fast terminal multiplexer.** Tabs, BSP panes, native Windows and Linux windows, Kitty graphics,
   tmux-like keys, Lua plugins and headless CLI control — in one small Rust workspace.
   Periodic-table taste, tmux brain: **sodium** (Na · 11) stays reactive under load without the noise.
 
@@ -24,9 +24,9 @@
 |---|---|
 | **Flat, capable surface** | One cell-rendered status/tab row with optional tmux-style styled tab/status formats (`#[fg=…]`, tokens/filters). No sidebars, dashboards, custom window chrome or session-resurrection daemons. Automatic tab titles follow the program's OSC title (`pwsh`, `zsh`, file names) and fall back to the shell name. |
 | **BSP panes** | One `new-pane` action splits the focused pane along its longer visual side and focuses the new pane. Stable pane ids, one-cell dividers (optional double lines and active-pane border colour via `[panes]`), spatial `focus-left/right/up/down` navigation, cyclic `next-pane`, tiled `resize-pane` (`leader ctrl+arrow` 1 cell, `leader alt+arrow` 5) and `swap-pane` (`leader {`/`}`), full-content `zoom-pane` (`leader z`), and one centered `new-floating-pane` overlay (`leader f`) per tab. |
-| **Two real clients** | A native Win32/GDI window on Windows (standard title bar, drag selection/copy across scrollback, clipboard image/file paste, per-DPI icon, optional padding) and a fullscreen TUI that runs in any terminal, including over SSH. |
+| **Two real clients** | Native GUI clients on Windows (Win32/GDI) and Linux (GTK4/Pango) with the standard title bar, drag selection/copy across scrollback, clipboard image/file paste, per-side padding and Kitty compositing, plus a fullscreen TUI that runs in any terminal, including over SSH. |
 | **libghostty-vt engine** | The pinned Ghostty VT core (`v1.4.0`) built from the vendored source with Zig `0.17.0` and checked-in bindings. No runtime loader, no fallback emulator. |
-| **Kitty graphics** | RGBA and PNG images, chunked transfers, virtual Unicode placeholders, placements clipped per pane, scroll-aware; composited natively by GDI or forwarded through the TUI. |
+| **Kitty graphics** | RGBA and PNG images, chunked transfers, virtual Unicode placeholders, placements clipped per pane, scroll-aware; composited natively by GDI or GTK, or forwarded through the TUI. |
 | **Remote SSH** | `sodium --ssh me@box` attaches or controls a remote daemon over stdio; uploads/drops land in the remote `upload.remote_dir`. Credentials stay with `ssh`. |
 | **Headless control** | `sodium session|tab|pane|command` drives sessions, layout, input, capture and commands with plain line-oriented output — no window, TUI or TTY required. |
 | **tmux-like prompt** | `leader :` opens a one-line prompt (`rename-tab`, `new-tab`, `reload-config`, Lua plugin commands, …) rendered on the status row. |
@@ -52,6 +52,7 @@
 | **OpenSSH client** | Only for `--ssh`. |
 | **Bun 1.4** | Repository loop tooling and `bun run build`; not needed to run sodium or run the installer. |
 | **Inno Setup 6** | Builds the Windows setup EXE (`bun run build`); not needed to run sodium. Install with `winget install -e --id JRSoftware.InnoSetup`. |
+| **GTK 4.10+ development packages** | Linux native GUI build: `libgtk-4-dev` and `pkg-config` on Debian/Ubuntu, `gtk4-devel` on Fedora. |
 
 ### 2. Build
 
@@ -73,10 +74,10 @@ bun run build
 
 Outputs under `dist\`:
 
-- `sodium-0.9.2-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
+- `sodium-0.11.0-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
   entry and uninstaller in Settings > Apps. Run it directly; no administrator rights or Bun are
   needed.
-- `sodium-0.9.2-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
+- `sodium-0.11.0-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
   install or Bun required.
 
 To update, run the new setup EXE. It asks to close sodium client windows to replace their
@@ -106,7 +107,7 @@ Start Menu or Explorer creates no console window.
 ```sh
 sodium              # attach `default` (TUI in an existing terminal)
 sodium work         # attach or create session `work`
-sodium --gui        # native Windows window from a terminal
+sodium --gui        # native window from a terminal (Windows and Linux)
 sodium-gui          # native Windows window without a console
 sodiumd             # run the daemon in the foreground yourself
 ```
@@ -193,7 +194,8 @@ opacity = 1.0
 
 [chrome]
 enabled = true
-padding = 8        # native Windows client inner padding (px); TUI ignores it
+padding = 8        # native client inner padding (px, all sides); TUI ignores it
+# padding_top = 0  # optional per-side overrides: padding_top/right/bottom/left (px, 0..=256)
 
 [tabs]
 position = "top"   # "top" or "bottom"
@@ -328,8 +330,8 @@ flowchart LR
 
 | Platform | Status |
 |---|---|
-| **Windows** | Daemon, headless CLI, TUI and native Win32 client (GDI rendering, Kitty compositing, selection/copy, drop/paste uploads, title-bar icon, padding). |
-| **Linux** | Daemon, headless CLI and TUI; native GTK4 client is a later milestone. The workspace builds and tests on Linux. |
+| **Windows** | Daemon, headless CLI, TUI and native Win32 client (GDI rendering, Kitty compositing, selection/copy, drop/paste uploads, title-bar icon, per-side padding). |
+| **Linux** | Daemon, headless CLI, TUI and native GTK4 client (`sodium --gui`, GTK 4.10+; plain title bar, Pango rendering, Kitty compositing, selection/copy, clipboard and file-drop uploads). Build needs `libgtk-4-dev`/`gtk4-devel` and `pkg-config`. |
 | **macOS** | Daemon, CLI and TUI build; AppKit native client is a later milestone. |
 
 ## Documentation

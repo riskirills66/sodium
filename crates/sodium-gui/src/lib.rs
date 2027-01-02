@@ -1,7 +1,12 @@
-//! Native GUI client: composed grid rendering, Win32 chrome, selection/copy and upload capture
-//! (R15–R18, R21, R31–R33, R40, R41–R46, R64).
+//! Native GUI client: composed grid rendering, native window chrome, selection/copy and upload
+//! capture for the Windows Win32 and Linux GTK4 backends (R15–R18, R21, R31–R33, R40, R41–R46,
+//! R64).
 
 pub mod chrome;
+#[cfg(target_os = "linux")]
+mod client;
+#[cfg(target_os = "linux")]
+mod connection;
 pub mod control;
 pub mod render;
 pub mod selection;
@@ -40,9 +45,9 @@ impl fmt::Display for GuiError {
 
 impl std::error::Error for GuiError {}
 
-/// Whether this build has a native GUI backend (v0.1: Windows only).
+/// Whether this build has a native GUI backend (Windows Win32 or Linux GTK4).
 pub fn available() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "linux"))
 }
 
 /// What a native key chord does after the copy shortcut and client keymap.
@@ -70,8 +75,8 @@ pub fn handle_key_chord(keymap: &Keymap, mapper: &mut KeyMapper, chord: KeyChord
 
 /// Attach the native client. Handshake completes before any window opens.
 ///
-/// On non-Windows targets this immediately reports [`GuiError::Unavailable`] without touching the
-/// stream, so callers fall back to the TUI (R14).
+/// On targets without a native backend this immediately reports [`GuiError::Unavailable`] without
+/// touching the stream, so callers fall back to the TUI (R14).
 pub async fn attach(
     stream: ClientStream,
     session: &str,
@@ -82,7 +87,7 @@ pub async fn attach(
         session: session.to_string(),
         ssh: ssh.map(str::to_owned),
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (stream, spec, config);
         Err(GuiError::Unavailable(
@@ -93,16 +98,36 @@ pub async fn attach(
     {
         let mut stream = stream;
         chrome::windows::init_dpi_awareness();
-        handshake(&mut stream, &spec, config).await?;
+        handshake(&mut stream, &spec, config, platform_cell_metrics(config)).await?;
         chrome::windows::run(stream, config.clone(), spec).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut stream = stream;
+        chrome::linux::init()?;
+        handshake(&mut stream, &spec, config, platform_cell_metrics(config)).await?;
+        chrome::linux::run(stream, config.clone(), spec).await
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+fn platform_cell_metrics(config: &Config) -> sodium_proto::CellMetrics {
+    #[cfg(windows)]
+    {
+        chrome::windows::startup_cell_metrics(config)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        chrome::linux::startup_cell_metrics(config)
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 async fn handshake(
     stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     spec: &ConnectionSpec,
     config: &Config,
+    cell_metrics: sodium_proto::CellMetrics,
 ) -> Result<(), GuiError> {
     use sodium_core::server::{read_client_message, write_client_message};
 
@@ -115,8 +140,8 @@ async fn handshake(
         session: spec.session.clone(),
         cols: 80,
         rows: 24,
-        // Measured before the first frame so even an immediate split uses real DPI metrics.
-        cell_metrics: chrome::windows::startup_cell_metrics(config),
+        // Measured before the first frame so even an immediate split uses real metrics.
+        cell_metrics,
         viewport: sodium_proto::ViewportMetrics::default(),
         tabs_position,
         kitty_graphics: true,
@@ -139,7 +164,7 @@ async fn handshake(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) async fn open_connection(
     spec: &ConnectionSpec,
     config: &Config,
@@ -154,7 +179,7 @@ pub(crate) async fn open_connection(
                 .map_err(|error| format!("connection lost: {error}"))?,
         ),
     };
-    handshake(&mut stream, spec, config)
+    handshake(&mut stream, spec, config, platform_cell_metrics(config))
         .await
         .map_err(|error| error.to_string())?;
     Ok(stream)

@@ -40,11 +40,35 @@ impl Rgb {
     }
 }
 
+/// Inner padding around the native client's rendered grid, in pixels, per side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChromePadding {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+impl ChromePadding {
+    fn uniform(pixels: u32) -> Self {
+        Self {
+            top: pixels,
+            right: pixels,
+            bottom: pixels,
+            left: pixels,
+        }
+    }
+
+    fn is_uniform(self) -> bool {
+        self.top == self.right && self.right == self.bottom && self.bottom == self.left
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromeConfig {
     pub enabled: bool,
     /// Inner padding around the native client's rendered grid, in pixels.
-    pub padding: u32,
+    pub padding: ChromePadding,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,7 +197,7 @@ impl Default for ChromeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            padding: 0,
+            padding: ChromePadding::default(),
         }
     }
 }
@@ -359,16 +383,20 @@ impl Config {
                 config.chrome.enabled = parse_bool(value, "chrome.enabled")?;
             }
             if let Some(value) = section.take("padding") {
-                let padding = match value {
-                    toml::Value::Integer(number) => number,
-                    _ => return Err(wrong_type("chrome.padding", "integer")),
-                };
-                if !(0..=256).contains(&padding) {
-                    return Err(ConfigError::new(
-                        "'chrome.padding' must be an integer between 0 and 256",
-                    ));
-                }
-                config.chrome.padding = padding as u32;
+                config.chrome.padding =
+                    ChromePadding::uniform(parse_padding(value, "chrome.padding")?);
+            }
+            if let Some(value) = section.take("padding_top") {
+                config.chrome.padding.top = parse_padding(value, "chrome.padding_top")?;
+            }
+            if let Some(value) = section.take("padding_right") {
+                config.chrome.padding.right = parse_padding(value, "chrome.padding_right")?;
+            }
+            if let Some(value) = section.take("padding_bottom") {
+                config.chrome.padding.bottom = parse_padding(value, "chrome.padding_bottom")?;
+            }
+            if let Some(value) = section.take("padding_left") {
+                config.chrome.padding.left = parse_padding(value, "chrome.padding_left")?;
             }
             section.finish()?;
         }
@@ -621,10 +649,22 @@ impl Config {
             "enabled".to_string(),
             toml::Value::Boolean(self.chrome.enabled),
         );
-        chrome.insert(
-            "padding".to_string(),
-            toml::Value::Integer(i64::from(self.chrome.padding)),
-        );
+        let padding = self.chrome.padding;
+        if padding.is_uniform() {
+            chrome.insert(
+                "padding".to_string(),
+                toml::Value::Integer(i64::from(padding.top)),
+            );
+        } else {
+            for (key, value) in [
+                ("padding_top", padding.top),
+                ("padding_right", padding.right),
+                ("padding_bottom", padding.bottom),
+                ("padding_left", padding.left),
+            ] {
+                chrome.insert(key.to_string(), toml::Value::Integer(i64::from(value)));
+            }
+        }
         root.insert("chrome".to_string(), table(toml::Value::Table(chrome)));
 
         let mut font = toml::Table::new();
@@ -870,6 +910,19 @@ fn parse_float(value: toml::Value, key: &str) -> Result<f64, ConfigError> {
     }
 }
 
+fn parse_padding(value: toml::Value, key: &str) -> Result<u32, ConfigError> {
+    let number = match value {
+        toml::Value::Integer(number) => number,
+        _ => return Err(wrong_type(key, "integer")),
+    };
+    if !(0..=256).contains(&number) {
+        return Err(ConfigError::new(format!(
+            "'{key}' must be an integer between 0 and 256"
+        )));
+    }
+    Ok(number as u32)
+}
+
 fn parse_color(value: toml::Value, key: &str) -> Result<Rgb, ConfigError> {
     let text = parse_string(value, key)?;
     parse_hex(&text).ok_or_else(|| ConfigError::new(format!("'{key}' must be a #rrggbb color")))
@@ -934,7 +987,7 @@ mod tests {
         let config = Config::load_from(&missing).expect("missing file is defaults");
         assert_eq!(config, Config::default());
         assert!(config.chrome.enabled);
-        assert_eq!(config.chrome.padding, 0);
+        assert_eq!(config.chrome.padding, ChromePadding::default());
         assert_eq!(config.font.family, "monospace");
         assert_eq!(config.font.size, 13.0);
         assert!(config.font.fallback.is_empty());
@@ -972,6 +1025,8 @@ mod tests {
             [chrome]
             enabled = false
             padding = 12
+            padding_top = 0
+            padding_right = 4
 
             [font]
             family = "JetBrains Mono"
@@ -1013,7 +1068,15 @@ mod tests {
             Some("C:\\Program Files\\PowerShell\\pwsh.exe")
         );
         assert!(!config.chrome.enabled);
-        assert_eq!(config.chrome.padding, 12);
+        assert_eq!(
+            config.chrome.padding,
+            ChromePadding {
+                top: 0,
+                right: 4,
+                bottom: 12,
+                left: 12,
+            }
+        );
         assert_eq!(config.font.family, "JetBrains Mono");
         assert_eq!(config.font.size, 15.5);
         assert_eq!(
@@ -1088,6 +1151,8 @@ mod tests {
         assert!(parse_err("chrome = true\n").contains("'chrome'"));
         assert!(parse_err("[chrome]\nenabled = \"yes\"\n").contains("'chrome.enabled'"));
         assert!(parse_err("[chrome]\npadding = \"8\"\n").contains("'chrome.padding'"));
+        assert!(parse_err("[chrome]\npadding_top = \"8\"\n").contains("'chrome.padding_top'"));
+        assert!(parse_err("[chrome]\npadding_right = 1.5\n").contains("'chrome.padding_right'"));
         assert!(parse_err("[font]\nfamily = 1\n").contains("'font.family'"));
         assert!(parse_err("[font]\nsize = \"13\"\n").contains("'font.size'"));
         assert!(parse_err("[font]\nfallback = \"x\"\n").contains("'font.fallback'"));
@@ -1109,6 +1174,50 @@ mod tests {
     fn config_rejects_out_of_range_padding() {
         assert!(parse_err("[chrome]\npadding = -1\n").contains("chrome.padding"));
         assert!(parse_err("[chrome]\npadding = 257\n").contains("chrome.padding"));
+        assert!(parse_err("[chrome]\npadding_left = -1\n").contains("chrome.padding_left"));
+        assert!(parse_err("[chrome]\npadding_bottom = 257\n").contains("chrome.padding_bottom"));
+    }
+
+    #[test]
+    fn config_chrome_padding_directions_parse_and_roundtrip() {
+        let config = parse_ok(
+            "[chrome]\n\
+             padding = 8\n\
+             padding_top = 0\n\
+             padding_left = 16\n",
+        );
+        assert_eq!(
+            config.chrome.padding,
+            ChromePadding {
+                top: 0,
+                right: 8,
+                bottom: 8,
+                left: 16,
+            }
+        );
+        let serialized = toml::to_string(&config.to_table()).expect("serialize config table");
+        assert!(!serialized.contains("padding = 8"));
+        assert!(serialized.contains("padding_top = 0"));
+        let reparsed = Config::parse(&serialized).expect("reparse directional padding");
+        assert_eq!(reparsed.chrome.padding, config.chrome.padding);
+
+        let directional_only = parse_ok("[chrome]\npadding_bottom = 5\n");
+        assert_eq!(
+            directional_only.chrome.padding,
+            ChromePadding {
+                top: 0,
+                right: 0,
+                bottom: 5,
+                left: 0,
+            }
+        );
+        let uniform = parse_ok("[chrome]\npadding = 8\n");
+        let serialized = toml::to_string(&uniform.to_table()).expect("serialize uniform padding");
+        assert!(serialized.contains("padding = 8"));
+        assert_eq!(
+            Config::parse(&serialized).unwrap().chrome.padding,
+            ChromePadding::uniform(8)
+        );
     }
 
     #[test]

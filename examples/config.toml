@@ -32,11 +32,16 @@ unfocused_dim = 0.45
 [background]
 opacity = 1.0
 
-# Native window (Windows client): false hides the title bar, border and window controls.
+# Native GUI window (Windows and Linux clients): false hides the title bar, border and window controls.
 [chrome]
 enabled = true
-# Inner padding in pixels around the native Windows client's grid (TUI ignores it).
+# Inner padding in pixels around the native GUI client's grid (TUI ignores it).
 padding = 0
+# Optional per-side overrides, each 0..=256 px; unset sides inherit padding above.
+# padding_top = 0
+# padding_right = 0
+# padding_bottom = 0
+# padding_left = 0
 
 [tabs]
 position = "top"    # "top" or "bottom"

@@ -54,6 +54,9 @@ pub fn has_title_bar(enabled: bool) -> bool {
     chrome_choice(enabled) == ChromeChoice::Decorated
 }
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 #[cfg(windows)]
 pub mod windows;
 

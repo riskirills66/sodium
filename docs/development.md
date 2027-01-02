@@ -25,7 +25,7 @@ which one to load. Facts that can go stale carry the date they were recorded.
 
 ## Workspace
 
-Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.9.2`.
+Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.11.0`.
 Binaries `sodium`, `sodium-gui` and `sodiumd` are built from `crates/sodium-cli`
 (`src/main.rs`, `src/bin/sodium_gui.rs` and `src/bin/sodiumd.rs`). `sodium-gui` is the
 Windows GUI-subsystem entry point for desktop launches; `sodium` stays console-subsystem for
@@ -101,8 +101,9 @@ The root `[workspace.dependencies]` table and per-crate manifests are the comple
 - `nix` — Unix-only (`signal`, `process`, `user`) process-group signalling in `sodium-core`.
 - `windows` — Windows-only Win32 window, GDI, keyboard, clipboard, drop and shell APIs in
   `sodium-gui`.
-- `gtk4` — declared in `[workspace.dependencies]` for the later Linux native client; no v0.1
-  crate links it.
+- `gtk4` (features `v4_10` on Linux) — plain GTK4 window, input controllers, Pango cell rendering
+  and GDK texture compositing for the Linux native client in `sodium-gui` (`target_os = "linux"`);
+  building on Linux needs GTK 4.10+ development packages and `pkg-config`.
 - `libghostty-vt` — not a crates.io dependency; built from the pinned vendored Ghostty source as
   above.
 
@@ -145,7 +146,7 @@ installed binaries while the host runs; that is a binary cache, not session stat
 format lands, record version/upgrade rules here before the first shipped data.
 
 Versioning — semver per crate in each crate's `Cargo.toml`, identical across all six crates
-(currently `0.9.2`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
+(currently `0.11.0`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
 new features, patch for fixes, bug fixes, refactors and compatibility additions. Major is never
 bumped by agents — only a human changes it. A feature change bumps minor only; docs, tests and
 loop-tooling-only changes do not bump.

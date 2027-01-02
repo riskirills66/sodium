@@ -8,7 +8,7 @@ database, or touches production.
 
 - Root `Cargo.toml` is a virtual workspace with six crates under `crates/`:
   `sodium-ghostty-sys`, `sodium-proto`, `sodium-core`, `sodium-tui`, `sodium-gui`,
-  `sodium-cli`. All are version `0.9.2`.
+  `sodium-cli`. All are version `0.11.0`.
 - Binaries: `sodium` (`crates/sodium-cli/src/main.rs`), `sodium-gui`
   (`crates/sodium-cli/src/bin/sodium_gui.rs`) and `sodiumd`
   (`crates/sodium-cli/src/bin/sodiumd.rs`). Build output is `target/` (ignored):
@@ -22,10 +22,10 @@ database, or touches production.
 
 ## Platform status and prerequisites
 
-|Platform|v0.1 status|Prerequisites / notes|
+|Platform|Status|Prerequisites / notes|
 |---|---|---|
 |Windows|Supported: daemon, TUI, headless CLI, native Windows client|Rust 1.99 toolchain, Zig 0.17.0 (pinned, see below), Git with `git submodule update --init --recursive`. The native client uses built-in Win32/GDI APIs through the `windows` crate; no extra GUI toolkit. `ssh.exe` on `PATH` for `--ssh`.|
-|Linux|Supported: daemon, TUI, headless CLI; the workspace builds and tests on Linux|Rust 1.99, Zig 0.17.0, git submodule, `ssh` on `PATH`. The native GTK4 client is a later milestone: `sodium` falls back to TUI there; GTK4 dev packages are only needed once that backend lands.|
+|Linux|Supported: daemon, TUI, headless CLI, native GTK4 client (`sodium --gui`)|Rust 1.99, Zig 0.17.0, git submodule, `ssh` on `PATH`, GTK 4.10+ development packages (`libgtk-4-dev` and `pkg-config` on Debian/Ubuntu, `gtk4-devel` on Fedora). Without a display or on GTK init failure, attach falls back to TUI.|
 |macOS|Later milestone for the native client|`sodium-gui` reports unavailable, so attach uses TUI. The AppKit `NSWindow` bridge (`swiftc` from `build.rs`) lands with the macOS native client.|
 
 - **libghostty-vt** is mandatory, built from the vendored Ghostty `v1.4.0` commit
@@ -56,7 +56,7 @@ need none of them.
    - `dist\sodium-<version>-windows-x86_64-portable.zip`
 3. Smoke-test using **Smoke tests** below.
 
-Versioning is `0.9.2` across the workspace crates and lives in each crate's `Cargo.toml`.
+Versioning is `0.11.0` across the workspace crates and lives in each crate's `Cargo.toml`.
 Minor bumps for new features, patch for fixes, bug fixes, refactors and compatibility additions;
 major is human-only.
 
@@ -107,7 +107,7 @@ Installer behavior:
 |Command|What it does|
 |---|---|
 |`sodiumd`|Run the public daemon frontend in the foreground. Loads and validates config, binds the public endpoint, proxies each client connection to the private session host (`--host` runs that host and is internal), and exits when the session host exits (removing its public socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments (except the internal `--host`) print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
-|`sodium [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI on Windows. `--tui` forces TUI (nested inside a sodium pane); `--gui` forces the native GUI. `-h`/`--help` prints CLI help and exits 0 without contacting a daemon. Config is loaded before parsing/spawning anything (help is the exception). Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
+|`sodium [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI (Win32 on Windows, GTK4 on Linux). `--tui` forces TUI (nested inside a sodium pane); `--gui` forces the native GUI. `-h`/`--help` prints CLI help and exits 0 without contacting a daemon. Config is loaded before parsing/spawning anything (help is the exception). Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
 |`sodium-gui [--ssh <target>] [<session>]`|Windows GUI-subsystem entry point for the native client; used by the Start Menu/Explorer shortcut. Forces `--gui` and accepts `--ssh` and a session name; `--tui` is a usage error. Launching it creates no console window. The console `sodium` binary remains available for CLI/TUI work and `sodium --gui`.|
 |`sodium bridge`|Internal hidden subcommand used as the remote side of `ssh -T <target> sodium bridge`: ensures the local daemon is running and copies stdin/stdout to/from the daemon socket byte-for-byte. Takes no arguments.|
 
@@ -135,7 +135,7 @@ Local endpoint:
 ### Client mode and session switching
 
 - **Launch mode:** from an existing terminal outside sodium, `sodium [attach]` defaults to TUI on
-  every OS (including Windows). `--gui` forces the native Windows GUI; launching without an
+  every OS (including Windows). `--gui` forces the native GUI; launching without an
   existing terminal (Explorer/shortcut) also opens the native GUI. `--tui` and `--gui` are mutually
   exclusive. On Windows, desktop shortcuts launch `sodium-gui.exe`, a GUI-subsystem binary, so no
   console window is created at all; `sodium --gui` remains the entry point from a terminal.
@@ -191,7 +191,7 @@ Unknown keys or tables anywhere, wrong types, out-of-range values and invalid ke
 
 With no file, all defaults apply. Optional `init.lua` and `plugins/*.lua` live next to
 `config.toml`; see **Lua configuration and plugins** below. Remote ownership: the client's local
-config owns - `chrome.enabled`, `chrome.padding`, `font.*`, `colors.*` (including `colors.unfocused_dim`),
+config owns - `chrome.enabled`, `chrome.padding`, `chrome.padding_*`, `font.*`, `colors.*` (including `colors.unfocused_dim`),
 `background.opacity`, `tabs.position` and `keys.*`; `tabs.position` is sent in the protocol
 handshake and applied session-wide (last reporter wins), so every viewer of a session shows the
 tabs row in the same place. The daemon host's config owns `shell`, `status.*`, `tabs.format`, `tabs.current_format`,
@@ -205,7 +205,7 @@ daemon re-reads its config file, rebuilds status templates and the Lua plugin ho
 `shell` (new panes), `upload.*` (next uploads and attachments), `colors.unfocused_dim`, `panes.*`,
 `status.*`, `tabs.format` and `tabs.current_format` to live sessions, then tells every attached
 viewer to reload its local config. Clients
-re-read their own config and apply `keys.*`, `tabs.position`, `chrome.enabled`, `chrome.padding`, `font.*`,
+re-read their own config and apply `keys.*`, `tabs.position`, `chrome.enabled`, `chrome.padding`, `chrome.padding_*`, `font.*`,
 `colors.*` and `background.opacity` live; a viewer that reports a changed `tabs.position` updates
 the session so every viewer redraws with the tabs row in that position, and the TUI applies
 `keys.*` and `tabs.position`. Invalid
@@ -217,7 +217,11 @@ unchanged; an invalid client config shows the error and keeps the previous clien
 |Key|Type|Default|Validation / behaviour|
 |---|---|---|---|
 |`chrome.enabled`|bool|`true`|`false` hides the native title bar, border and window controls.|
-|`chrome.padding`|integer|`0`|`0..=256`; native Windows client inner padding in pixels around the rendered grid, painted with `colors.background`. Only the GUI is affected; the TUI ignores it. Reloaded live by `reload-config`.|
+|`chrome.padding`|integer|`0`|`0..=256`; native client inner padding in pixels on all four sides of the rendered grid, painted with `colors.background`. Only the native GUI is affected; the TUI ignores it. Reloaded live by `reload-config`.|
+|`chrome.padding_top`|integer|inherits `chrome.padding`|`0..=256`; overrides the top side of `chrome.padding`; same native-client-only, background-painted and live-reload behaviour.|
+|`chrome.padding_right`|integer|inherits `chrome.padding`|`0..=256`; overrides the right side of `chrome.padding`; same native-client-only, background-painted and live-reload behaviour.|
+|`chrome.padding_bottom`|integer|inherits `chrome.padding`|`0..=256`; overrides the bottom side of `chrome.padding`; same native-client-only, background-painted and live-reload behaviour.|
+|`chrome.padding_left`|integer|inherits `chrome.padding`|`0..=256`; overrides the left side of `chrome.padding`; same native-client-only, background-painted and live-reload behaviour.|
 |`font.family`|string|`"monospace"`|non-empty; native renderer font family. On Windows the generic `monospace` alias resolves to an installed fixed-pitch family (Cascadia Mono, Consolas, Lucida Console, Courier New); an explicit family is tried first. Use the installed GDI family name; Nerd Fonts often install abbreviated (for example `CaskaydiaCove NFM`, not `CaskaydiaCove Nerd Font Mono`).|
 |`font.size`|float|`13.0`|finite, `> 0.0`; points.|
 |`font.fallback`|array of strings|`[]`|each non-empty; platform fallback used after this list.|
@@ -692,15 +696,16 @@ attached viewer receives view frames; control connections receive results only.
   crop; both clients draw every row and TUI assigns each rendered row a unique host placement id.
   TUI uses the host terminal's font, theme and cursor/selection appearance; cells are drawn with
   SGR/truecolor.
- - **Native (v0.1 Windows):** handshake completes before the window opens. A minimal Win32 window
-  with only the standard title bar is drawn with Win32 GDI from the daemon's composed cell frames;
+ - **Native (Windows Win32 / Linux GTK4):** handshake completes before the window opens. The
+  Windows backend is a minimal Win32 window with only the standard title bar drawn with Win32 GDI
+  from the daemon's composed cell frames;
   the title bar text follows the viewer's active tab's effective title (explicit rename, else automatic
   OSC 0/2/shell title, else `sodium`); the title bar, Alt+Tab and taskbar use the embedded Rosé
   Pine `>_` icon shipped in `crates/sodium-gui/assets/` (`WM_SETICON` small/big sizes
-  16/24/32/48/256). `chrome.padding`
-  insets the rendered grid from the client edges by that many pixels (background colour fills the
-  gap; grid size, mouse mapping, selection, cursor and Kitty images shift with it); the TUI ignores
-  this client-only setting;
+  16/24/32/48/256). `chrome.padding` sets uniform inner padding in pixels around the rendered
+  grid; `chrome.padding_top`, `padding_right`, `padding_bottom` and `padding_left` override each
+  side independently (background colour fills the gap; grid size, mouse mapping, selection, cursor
+  and Kitty images shift with the sides); the TUI ignores this client-only setting;
   `chrome.enabled = false` removes title bar, border and controls. Desktop launches use
   `sodium-gui.exe`, built with the Windows GUI subsystem, so Windows never allocates a console
   before the window opens. `sodium --gui` from an existing terminal keeps that terminal; if the
@@ -722,7 +727,13 @@ attached viewer receives view frames; control connections receive results only.
   using the supplied pixel rectangle and source crop; placeholder `U+10EEEE` glyph cells are
   suppressed. `GraphicsRemove` with `remove_image = false` clears placements only (scroll,
   move); `remove_image = true` also releases the stored image pixels (eviction/pane close).
-  Linux GTK4 and macOS AppKit backends are later milestones using the same plain-window rule.
+  The Linux GTK4 backend (`crates/sodium-gui/src/chrome/linux.rs`, GTK 4.10+) uses a plain GTK4
+  window with `set_decorated(false)` for `chrome.enabled = false`, GTK widget opacity, and a
+  custom snapshot widget rendering cells with Pango (configured families and fallbacks,
+  bold/italic, underline/strikethrough, reverse/dim/selection colours), GDK memory textures for
+  clipped Kitty images, GTK event controllers for keyboard/mouse/scroll, and the XDG clipboard
+  plus file-list drops into the same upload path; `sodium --gui` opens it. macOS AppKit remains
+  a later milestone using the same plain-window rule.
 
 ## Input, selection and copy
 

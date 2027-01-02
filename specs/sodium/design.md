@@ -29,9 +29,10 @@ docs as much as code.
 
 **v0.1 scope.** The first shippable cut is the daemon, pinned libghostty, tabs with BSP panes,
 TUI client (including Kitty rendering), headless CLI control and a minimal **Windows** native
-client with the native title bar, Kitty compositing and drop/paste uploads. Linux and macOS
-native clients follow in later milestones using the same kitty-like plain-window rule. TUI has no
-upload capability (only native clients intercept OS drops/pastes).
+client with the native title bar, Kitty compositing and drop/paste uploads. The Linux GTK4
+native client uses the same kitty-like plain-window rule and shipped in 0.11.0; macOS AppKit
+remains a later milestone. TUI has no upload capability (only native clients intercept OS
+drops/pastes).
 
 ## Placement
 
@@ -83,8 +84,9 @@ JS to the crate.
 - **Zig** (pinned version) is required to build libghostty; CI installs it. **SSH** uses the user's
   `ssh` binary on `PATH`; `sodium` never handles credentials itself. **PTY/ConPTY** uses the
   `portable-pty` crate (Unix pty + Windows ConPTY); `nix` on Unix supplies process-group signals.
-- **Linux** native client uses GTK4 with a plain window (no libadwaita/header bar); it is a later
-  milestone after v0.1.
+- **Linux** native client uses GTK4 4.10+ with a plain window (no libadwaita/header bar), a custom
+  snapshot widget with Pango cell rendering and GDK texture compositing, GTK event controllers
+  and the XDG clipboard; building requires GTK 4.10+ development packages and `pkg-config`.
 - **macOS** builds a small AppKit `NSWindow` bridge with `swiftc` from `build.rs` (standard title
   bar, no SwiftUI custom chrome); no Swift toolchain means the GUI backend is unavailable and R14
   falls back to TUI. Later milestone.
@@ -130,6 +132,11 @@ are case-insensitive hex. Numbers must be finite.
 | Key | Type | Default | Validation |
 |---|---|---|---|
 | `chrome.enabled` | bool | `true` | — |
+| `chrome.padding` | integer | `0` | `0..=256`; native client grid inner padding in pixels on all four sides |
+| `chrome.padding_top` | integer | inherits `chrome.padding` | `0..=256`; top side override |
+| `chrome.padding_right` | integer | inherits `chrome.padding` | `0..=256`; right side override |
+| `chrome.padding_bottom` | integer | inherits `chrome.padding` | `0..=256`; bottom side override |
+| `chrome.padding_left` | integer | inherits `chrome.padding` | `0..=256`; left side override |
 | `font.family` | string | `"monospace"` | non-empty |
 | `font.size` | float | `13.0` | finite, `> 0.0`; points |
 | `font.fallback` | array of strings | `[]` | each non-empty; platform fallback is used after this list |
@@ -557,13 +564,19 @@ host-owned decoration; cell attributes/colors from the daemon are rendered with 
 sequences, and truecolor is used for RGB cells (R9, R13, R18, R19, R20, R31, R32, R66, R68).
 
 Native GUI specifics (R15–R18, R31–R33, R40): the client is kitty-like — a plain native OS window
-with only the platform's standard title bar. v0.1 ships the Windows backend in
-`chrome/windows.rs`: a minimal Win32 window with the standard title bar (no WinUI 3, no custom
-header bar, toolbar or client-drawn controls); `chrome.enabled = false` strips the title bar,
-border and controls. Linux (`chrome/linux.rs`, plain GTK4 window, no libadwaita) and macOS
-(`chrome/macos.rs` + small AppKit `NSWindow` bridge, no SwiftUI custom chrome) use the same rule
-in later milestones. Chrome enabled uses the OS decorations and system light/dark appearance; no
-glassmorphism, neon borders or custom title bar (R15, R16). `background.opacity` is applied at the
+with only the platform's standard title bar. The Windows backend in `chrome/windows.rs` is a
+minimal Win32 window with the standard title bar (no WinUI 3, no custom header bar, toolbar or
+client-drawn controls); the Linux backend in `chrome/linux.rs` is a plain GTK4 4.10+ window (no
+libadwaita) with a custom snapshot widget rendering cells through Pango, GDK memory textures for
+Kitty images, GTK event controllers for key/mouse/scroll/drop and the XDG clipboard;
+`chrome.enabled = false` maps to `WS_POPUP` on Win32 and `set_decorated(false)` on GTK, stripping
+the title bar, border and controls. `chrome.padding` and its
+`padding_top`/`padding_right`/`padding_bottom`/`padding_left` overrides inset the native rendered
+grid in pixels from each window edge, filled with `colors.background`; the TUI ignores them
+because the host terminal owns its margins. macOS (`chrome/macos.rs` + small AppKit `NSWindow`
+bridge, no SwiftUI custom chrome) remains a later milestone using the same plain-window rule.
+Chrome enabled uses the OS decorations and system light/dark appearance; no glassmorphism, neon
+borders or custom title bar (R15, R16). `background.opacity` is applied at the
 window/compositor level (layered-window alpha on Win32, GTK widget opacity, NSWindow `alphaValue`),
 with 0.0 fully transparent and 1.0 opaque (R17, R33). The v0.1 Windows renderer draws the composed
 cell grid with Win32 GDI (`TextOutW`/`StretchDIBits`) from daemon frames because libghostty-vt
@@ -604,8 +617,9 @@ function keys, modified keys such as `shift+enter` encoded per the pane's keyboa
 
 Upload capture (R21, R23) lives only in the native client (TUI has no upload capability): Windows
 `WM_DROPFILES` drop, `CF_HDROP` file lists and registered `PNG`/`CF_DIB`/`CF_DIBV5` clipboard
-images; later GTK4 file-list drag + clipboard file/image and macOS drag types + `NSPasteboard`.
-Local drops and `CF_HDROP` file-list pastes send `PastePaths` and insert shell-quoted local paths
+images, GTK4 file-list drops + `text/uri-list` clipboard files + clipboard images (GDK texture
+encoded to PNG) on Linux; macOS drag types + `NSPasteboard` remain later milestones.
+Local drops and `CF_HDROP`/URI-list file pastes send `PastePaths` and insert shell-quoted local paths
 (R88); a local clipboard image is written exclusively to the system temp directory as
 `pasted-image-<unix_ms>.png` and its path is inserted the same way; any regular file (documents,
 images, plaintext) or clipboard image dropped or pasted while attached to a remote SSH target is
@@ -697,7 +711,7 @@ next frame/view attached viewers receive.
 ## Style
 
 No web stylesheet or design tokens. The native window is kitty-like: the platform's own standard
-title bar (Win32 in v0.1; plain GTK4 and AppKit later) in system light/dark appearance; no custom
+title bar (Win32 on Windows, plain GTK4 on Linux; AppKit later) in system light/dark appearance; no custom
 header bars, toolbars, glassmorphism, neon borders or extra panels (R10, R15–R17). Terminal and
 tab-bar colours come only from the built-in
 defaults or config (R32); the only hardcoded colours are the built-in defaults in the config
@@ -722,7 +736,7 @@ Dependencies are deliberately limited to what the brief's features need:
 | `png` | ghostty-sys, GUI | decode Kitty PNG payloads through libghostty's sys callback; encode clipboard bitmaps for upload |
 | `portable-pty` | core | reliable Unix PTY and Windows ConPTY creation/resize/child handling |
 | `nix` | core, Unix target only | process-group signalling for pane/session close (R7, R52, R56) |
-| `gtk4` | GUI, Linux target only (later milestone) | plain native GTK4 window with standard title bar (R15) |
+| `gtk4` (feature `v4_10`) | GUI, Linux target only | plain native GTK4 window, input controllers, Pango cell rendering and GDK textures (R15) |
 | `windows` | GUI, Windows target only (v0.1) | minimal Win32 window with standard title bar (R15, R16) |
 | AppKit bridge (`swiftc` in `build.rs`) | GUI, macOS only (later milestone) | plain NSWindow with standard title bar (R15) |
 
@@ -746,10 +760,9 @@ local upload, shell-prompt-independent non-blocking `pane run`).
   Linux and macOS when the corresponding target-only dependencies are present.
 - `sodium-proto` stays std-only; libghostty calls stay inside `sodium-ghostty-sys`; libghostty is
   the only terminal engine, built from the pinned source (R78).
-- CI runs the gate on Windows and Linux for v0.1 (Linux CI installs GTK4 dev packages only when
-  the Linux backend lands), with the pinned Zig toolchain building libghostty; macOS CI is added
-  with the AppKit backend. The remote bridge is exercised over stdio in tests without a real SSH
-  host.
+- CI runs the gate on Windows and Linux (Linux CI installs GTK 4.10+ development packages), with
+  the pinned Zig toolchain building libghostty; macOS CI is added with the AppKit backend. The
+  remote bridge is exercised over stdio in tests without a real SSH host.
 - Do not add JS into the crate; `package.json` remains loop tooling only.
 - Docs and `AGENTS.md` stay true to the tree; changed file paths are claimed/released with
   `bun run claim`/`release`; durable facts go to `bun run memwrite` only when no file states them.
@@ -801,8 +814,8 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | upload names | single sanitized component, suffix `-1`, `-2` before the extension | reject bad names; overwrite | safe inside remote dir and never loses data |
 | images | daemon stores decoded RGBA, protocol sends chunks, TUI forwards Kitty `a=t`/`a=p`, native composites | forward raw PTY bytes to clients | one tracking source (libghostty in daemon), both clients stay aligned including scrollback |
 | Kitty detection | TUI sends a query and waits up to 100 ms | TERM sniffing only | detects actual advertised support; degrades cleanly |
-| window chrome | kitty-like: plain OS window with only the standard native title bar; `chrome.enabled=false` hides it; Windows uses a minimal Win32 window in v0.1; Linux/macOS later | WinUI 3, libadwaita header bars, SwiftUI custom chrome, custom-drawn title bars | matches kitty's restraint and keeps GUI code small; GUI failure never blocks attach (R15–R17) |
-| native client scope | v0.1 Windows minimal native client + TUI + headless CLI; Linux/macOS native clients later | all platform backends in v0.1; deferring all native clients | upload and native Kitty require a native surface in v0.1; only one backend is built first |
+| window chrome | kitty-like: plain OS window with only the standard native title bar; `chrome.enabled=false` hides it; Windows uses a minimal Win32 window, Linux plain GTK4; macOS later | WinUI 3, libadwaita header bars, SwiftUI custom chrome, custom-drawn title bars | matches kitty's restraint and keeps GUI code small; GUI failure never blocks attach (R15–R17) |
+| native client scope | Windows Win32 client, Linux GTK4 client (0.11.0) + TUI + headless CLI; macOS AppKit later | all platform backends in v0.1; deferring all native clients | upload and native Kitty require a native surface; the second backend reuses the shared render/selection/upload modules |
 | upload size | default 20 MiB via `upload.max_mb`, configurable 1..=4096 | fixed 1 GiB; unlimited | user-facing default that covers docs/images/plaintext without surprising disk use (R80) |
 | TUI capabilities | Kitty forwarding (clipped per pane), no OS drop/paste upload | upload from TUI | host terminal owns clipboard/drops; TUI cannot intercept OS files |
 | native selection | drag highlight with `colors.selection`; `ctrl+shift+c`/`ctrl+insert` copy selected text to the system clipboard; click focuses panes; TUI selection/copy stays with the host terminal | highlight-only selection; custom selection menus | completes the selection feature instead of leaving a half-behaviour (R40, R64, R85, R89) |
@@ -829,9 +842,9 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 - **Session/name/cap validation.** Invalid names, duplicate sessions, unknown ids, over-limit
   captures/uploads, image eviction and tab/pane caps are unit-tested; the CLI prints errors to
   stderr and changes nothing.
-- **Native window availability.** v0.1's Windows client is a minimal Win32 window; if it cannot
-  initialize, R14 falls back to TUI. Linux GTK4 and macOS AppKit modules are later milestones and
-  cfg-gated; their compile checks run on those targets' CI when they land.
+- **Native window availability.** Windows uses a minimal Win32 window and Linux a plain GTK4
+  window; if either cannot initialize (or GTK init fails on a headless Linux host), R14 falls
+  back to TUI. The macOS AppKit module remains a later milestone and cfg-gated.
 - **Protocol version skew.** Local and remote client/daemon versions must match; mismatch is
   rejected at `Hello` with `unsupported protocol version` and no state change.
 - **Upload safety.** Path traversal and overwrite are covered by unit tests on temp directories;

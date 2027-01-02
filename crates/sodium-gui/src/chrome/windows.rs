@@ -560,6 +560,24 @@ enum PromptKind {
     Search,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Padding {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl Padding {
+    fn horizontal(self) -> i32 {
+        self.left.saturating_add(self.right)
+    }
+
+    fn vertical(self) -> i32 {
+        self.top.saturating_add(self.bottom)
+    }
+}
+
 struct WindowState {
     grid: Grid,
     graphics: GraphicsState,
@@ -725,22 +743,29 @@ impl WindowState {
             .is_some_and(|pane| pane.contains(col, row))
     }
 
-    fn padding(&self) -> i32 {
-        i32::try_from(self.config.chrome.padding).unwrap_or(0)
+    fn padding(&self) -> Padding {
+        let padding = self.config.chrome.padding;
+        Padding {
+            left: i32::try_from(padding.left).unwrap_or(0),
+            top: i32::try_from(padding.top).unwrap_or(0),
+            right: i32::try_from(padding.right).unwrap_or(0),
+            bottom: i32::try_from(padding.bottom).unwrap_or(0),
+        }
     }
 
     fn grid_cell(&self, x: i32, y: i32) -> (u16, u16) {
-        grid_cell_at(x, y, self.padding(), self.cell_w, self.cell_h)
+        let padding = self.padding();
+        grid_cell_at(x, y, padding.left, padding.top, self.cell_w, self.cell_h)
     }
 
     fn in_grid(&self, x: i32, y: i32) -> bool {
         let padding = self.padding();
         let width = i32::from(self.grid.cols) * self.cell_w.max(1);
         let height = i32::from(self.grid.rows) * self.cell_h.max(1);
-        x >= padding
-            && y >= padding
-            && x < padding + width
-            && y < padding + height
+        x >= padding.left
+            && y >= padding.top
+            && x < padding.left + width
+            && y < padding.top + height
             && self.grid.cols > 0
             && self.grid.rows > 0
     }
@@ -988,7 +1013,7 @@ impl WindowState {
         });
     }
 
-    fn take_damage_rects(&mut self, padding: i32, cell_w: i32, cell_h: i32) -> Vec<Rect> {
+    fn take_damage_rects(&mut self, padding: Padding, cell_w: i32, cell_h: i32) -> Vec<Rect> {
         let rows = usize::from(self.grid.rows).min(self.damage_rows.len());
         let mut rects = Vec::new();
         let mut row = 0usize;
@@ -1007,10 +1032,10 @@ impl WindowState {
                 max_col = max_col.max(col_end);
                 row += 1;
             }
-            let left = padding + i32::from(min_col) * cell_w;
-            let top = padding + i32::try_from(start).unwrap_or(0) * cell_h;
-            let right = padding + i32::from(max_col) * cell_w;
-            let bottom = padding + i32::try_from(row).unwrap_or(0) * cell_h;
+            let left = padding.left + i32::from(min_col) * cell_w;
+            let top = padding.top + i32::try_from(start).unwrap_or(0) * cell_h;
+            let right = padding.left + i32::from(max_col) * cell_w;
+            let bottom = padding.top + i32::try_from(row).unwrap_or(0) * cell_h;
             if right > left && bottom > top {
                 rects.push(Rect {
                     left,
@@ -1123,9 +1148,8 @@ impl WindowState {
         let padding = self.padding();
         let client_w = (rect.right - rect.left).max(0);
         let client_h = (rect.bottom - rect.top).max(0);
-        let inset = padding.max(0).saturating_mul(2);
-        let usable_w = client_w.saturating_sub(inset).max(1);
-        let usable_h = client_h.saturating_sub(inset).max(1);
+        let usable_w = client_w.saturating_sub(padding.horizontal()).max(1);
+        let usable_h = client_h.saturating_sub(padding.vertical()).max(1);
         let (cols, rows) =
             grid_size_for_client(client_w, client_h, padding, self.cell_w, self.cell_h);
         self.send(Message::Resize(Resize {
@@ -1942,10 +1966,10 @@ fn run_window_loop(
         cell.borrow()
             .as_ref()
             .map(WindowState::padding)
-            .unwrap_or(0)
+            .unwrap_or_default()
     });
-    let width = cw * 80 + padding * 2;
-    let height = ch * 24 + padding * 2;
+    let width = cw * 80 + padding.horizontal();
+    let height = ch * 24 + padding.vertical();
     // SAFETY: class_name/title are NUL-terminated wide strings; widths are positive.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -3187,7 +3211,7 @@ fn update_region_rects(hwnd: Hwnd) -> Vec<Rect> {
 fn paint_region_for(
     state: &WindowState,
     rect: Rect,
-    padding: i32,
+    padding: Padding,
     cell_w: i32,
     cell_h: i32,
     client_w: i32,
@@ -3211,10 +3235,14 @@ fn paint_region_for(
     if cols == 0 || rows == 0 || cell_w <= 0 || cell_h <= 0 {
         return Some((clamped, 0..0, 0..0));
     }
-    let grid_left = padding;
-    let grid_top = padding;
-    let grid_right = padding.saturating_add(i32::from(cols).saturating_mul(cell_w));
-    let grid_bottom = padding.saturating_add(i32::from(rows).saturating_mul(cell_h));
+    let grid_left = padding.left;
+    let grid_top = padding.top;
+    let grid_right = padding
+        .left
+        .saturating_add(i32::from(cols).saturating_mul(cell_w));
+    let grid_bottom = padding
+        .top
+        .saturating_add(i32::from(rows).saturating_mul(cell_h));
     let ix0 = left.max(grid_left);
     let iy0 = top.max(grid_top);
     let ix1 = right.min(grid_right);
@@ -3262,10 +3290,10 @@ fn paint_region_for(
             break;
         }
     }
-    let snap_left = padding + i32::from(col_start) * cell_w;
-    let snap_top = padding + i32::from(row_start) * cell_h;
-    let snap_right = padding + i32::from(col_end) * cell_w;
-    let snap_bottom = padding + i32::from(row_end) * cell_h;
+    let snap_left = padding.left + i32::from(col_start) * cell_w;
+    let snap_top = padding.top + i32::from(row_start) * cell_h;
+    let snap_right = padding.left + i32::from(col_end) * cell_w;
+    let snap_bottom = padding.top + i32::from(row_end) * cell_h;
     let fill = Rect {
         left: left.min(snap_left.max(0)),
         top: top.min(snap_top.max(0)),
@@ -3540,8 +3568,8 @@ fn paint_state(
     let cell_h = state.cell_h.max(1);
     let cols = state.grid.cols;
     let rows = state.grid.rows;
-    let paint_cols = drawable_cells(dib, cols, cell_w, false, padding);
-    let paint_rows = drawable_cells(dib, rows, cell_h, true, padding);
+    let paint_cols = drawable_cells(dib, cols, cell_w, false, padding.horizontal());
+    let paint_rows = drawable_cells(dib, rows, cell_h, true, padding.vertical());
     let row_start = cell_rows.start.min(paint_rows);
     let row_end = cell_rows.end.min(paint_rows);
     let col_start = cell_cols.start.min(paint_cols);
@@ -3604,8 +3632,8 @@ fn paint_state(
                             *span_row == row && col >= *start && col <= *end
                         }));
                 let bg_color = if selected { theme.selection } else { bg };
-                let x = padding + i32::from(col) * cell_w;
-                let y = padding + i32::from(row) * cell_h;
+                let x = padding.left + i32::from(col) * cell_w;
+                let y = padding.top + i32::from(row) * cell_h;
                 if selected || bg_color != theme.background {
                     if let Some(dib) = dib {
                         dib.fill_rect(
@@ -3749,8 +3777,8 @@ fn paint_state(
         {
             continue;
         }
-        let dest_x = padding + image.x_px;
-        let dest_y = padding + image.y_px;
+        let dest_x = padding.left + image.x_px;
+        let dest_y = padding.top + image.y_px;
         let dest_w = image.width_px as i32;
         let dest_h = image.height_px as i32;
         let src_x = (image.source.x as usize).min(width.saturating_sub(1));
@@ -3805,20 +3833,20 @@ fn drawable_cells(
     cells: u16,
     cell_px: i32,
     vertical: bool,
-    padding: i32,
+    inset: i32,
 ) -> u16 {
     let Some(dib) = dib else {
         return cells;
     };
     let extent = if vertical { dib.height } else { dib.width };
-    let padding = usize::try_from(padding).unwrap_or(0).saturating_mul(2);
-    let limit = extent.saturating_sub(padding);
+    let inset = usize::try_from(inset).unwrap_or(0);
+    let limit = extent.saturating_sub(inset);
     (limit / cell_px.max(1) as usize).min(usize::from(cells)) as u16
 }
 
-fn grid_cell_at(x: i32, y: i32, padding: i32, cell_w: i32, cell_h: i32) -> (u16, u16) {
-    let col = ((x - padding) / cell_w.max(1)).clamp(0, i32::from(u16::MAX)) as u16;
-    let row = ((y - padding) / cell_h.max(1)).clamp(0, i32::from(u16::MAX)) as u16;
+fn grid_cell_at(x: i32, y: i32, left: i32, top: i32, cell_w: i32, cell_h: i32) -> (u16, u16) {
+    let col = ((x - left) / cell_w.max(1)).clamp(0, i32::from(u16::MAX)) as u16;
+    let row = ((y - top) / cell_h.max(1)).clamp(0, i32::from(u16::MAX)) as u16;
     (row, col)
 }
 
@@ -3827,7 +3855,7 @@ fn grid_cell_at(x: i32, y: i32, padding: i32, cell_w: i32, cell_h: i32) -> (u16,
 fn grid_pointer(
     x: i32,
     y: i32,
-    padding: i32,
+    padding: Padding,
     cell_w: i32,
     cell_h: i32,
     cols: u16,
@@ -3837,8 +3865,8 @@ fn grid_pointer(
     let ch = cell_h.max(1);
     let grid_w = i32::from(cols).saturating_mul(cw).max(1);
     let grid_h = i32::from(rows).saturating_mul(ch).max(1);
-    let gx = (x - padding).clamp(0, grid_w - 1);
-    let gy = (y - padding).clamp(0, grid_h - 1);
+    let gx = (x - padding.left).clamp(0, grid_w - 1);
+    let gy = (y - padding.top).clamp(0, grid_h - 1);
     PointerCell {
         row: (gy / ch).min(i32::from(u16::MAX)) as u16,
         col: (gx / cw).min(i32::from(u16::MAX)) as u16,
@@ -3891,13 +3919,12 @@ fn motion_changed(last: Option<PointerCell>, position: PointerCell, pixels: bool
 fn grid_size_for_client(
     width: i32,
     height: i32,
-    padding: i32,
+    padding: Padding,
     cell_w: i32,
     cell_h: i32,
 ) -> (u16, u16) {
-    let inset = padding.max(0).saturating_mul(2);
-    let usable_w = width.saturating_sub(inset).max(1);
-    let usable_h = height.saturating_sub(inset).max(1);
+    let usable_w = width.saturating_sub(padding.horizontal()).max(1);
+    let usable_h = height.saturating_sub(padding.vertical()).max(1);
     let cols = (usable_w / cell_w.max(1)).clamp(1, i32::from(u16::MAX)) as u16;
     let rows = (usable_h / cell_h.max(1)).clamp(1, i32::from(u16::MAX)) as u16;
     (cols, rows)
@@ -3918,8 +3945,8 @@ fn paint_cursor(
         && cursor.col < cols
     {
         let padding = state.padding();
-        let x = padding + i32::from(cursor.col) * cell_w;
-        let y = padding + i32::from(cursor.row) * cell_h;
+        let x = padding.left + i32::from(cursor.col) * cell_w;
+        let y = padding.top + i32::from(cursor.row) * cell_h;
         let rect = match cursor.shape {
             sodium_proto::CursorShape::Block => Rect {
                 left: x,
@@ -3952,12 +3979,17 @@ fn paint_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sodium_core::config::Config;
+    use sodium_core::config::{ChromePadding, Config};
 
     #[test]
     fn grid_pointer_reports_cell_and_subcell_offsets() {
+        let padding = Padding {
+            left: 2,
+            top: 2,
+            ..Padding::default()
+        };
         assert_eq!(
-            grid_pointer(2 + 25, 2 + 41, 2, 10, 20, 80, 24),
+            grid_pointer(2 + 25, 2 + 41, padding, 10, 20, 80, 24),
             PointerCell {
                 row: 2,
                 col: 2,
@@ -3966,7 +3998,7 @@ mod tests {
             }
         );
         assert_eq!(
-            grid_pointer(-10, -10, 2, 10, 20, 80, 24),
+            grid_pointer(-10, -10, padding, 10, 20, 80, 24),
             PointerCell {
                 row: 0,
                 col: 0,
@@ -3975,7 +4007,7 @@ mod tests {
             }
         );
         assert_eq!(
-            grid_pointer(2 + 80 * 10, 2 + 24 * 20, 2, 10, 20, 80, 24),
+            grid_pointer(2 + 80 * 10, 2 + 24 * 20, padding, 10, 20, 80, 24),
             PointerCell {
                 row: 23,
                 col: 79,
@@ -4246,7 +4278,13 @@ mod tests {
 
     #[test]
     fn damage_rows_coalesce_and_full_frame_resets_them() {
-        let config = Config::default();
+        let mut config = Config::default();
+        config.chrome.padding = ChromePadding {
+            top: 2,
+            right: 16,
+            bottom: 8,
+            left: 4,
+        };
         let keymap = Keymap::from_config(&config.keys).expect("keymap");
         let (writer_tx, _writer_rx) = unbounded_channel();
         let (switch_tx, _switch_rx) = unbounded_channel();
@@ -4276,13 +4314,23 @@ mod tests {
             }],
         }));
         assert!(!state.dirty);
+        let padding = state.padding();
         assert_eq!(
-            state.take_damage_rects(4, 10, 20),
+            padding,
+            Padding {
+                left: 4,
+                top: 2,
+                right: 16,
+                bottom: 8,
+            }
+        );
+        assert_eq!(
+            state.take_damage_rects(padding, 10, 20),
             vec![Rect {
                 left: 24,
-                top: 24,
+                top: 22,
                 right: 44,
-                bottom: 44,
+                bottom: 42,
             }]
         );
 
@@ -4297,12 +4345,12 @@ mod tests {
         state.apply_message(cursor(5));
         state.apply_message(cursor(6));
         assert_eq!(
-            state.take_damage_rects(4, 10, 20),
+            state.take_damage_rects(padding, 10, 20),
             vec![Rect {
                 left: 54,
-                top: 4,
+                top: 2,
                 right: 74,
-                bottom: 24,
+                bottom: 22,
             }]
         );
 
@@ -4350,7 +4398,12 @@ mod tests {
                 right: 26,
                 bottom: 26,
             },
-            4,
+            Padding {
+                left: 4,
+                top: 4,
+                right: 4,
+                bottom: 4,
+            },
             10,
             20,
             200,
@@ -4431,12 +4484,29 @@ mod tests {
 
     #[test]
     fn grid_coordinates_and_client_size_respect_padding() {
-        assert_eq!(grid_cell_at(0, 0, 8, 10, 20), (0, 0));
-        assert_eq!(grid_cell_at(8, 8, 8, 10, 20), (0, 0));
-        assert_eq!(grid_cell_at(18, 28, 8, 10, 20), (1, 1));
-        assert_eq!(grid_size_for_client(116, 66, 8, 10, 20), (10, 2));
-        assert_eq!(grid_size_for_client(100, 50, 0, 10, 20), (10, 2));
-        assert_eq!(grid_size_for_client(20, 20, 8, 10, 20), (1, 1));
+        assert_eq!(grid_cell_at(0, 0, 8, 8, 10, 20), (0, 0));
+        assert_eq!(grid_cell_at(8, 8, 8, 8, 10, 20), (0, 0));
+        assert_eq!(grid_cell_at(18, 28, 8, 8, 10, 20), (1, 1));
+        // left and top shift the grid origin independently
+        assert_eq!(grid_cell_at(14, 26, 4, 20, 10, 10), (0, 1));
+        let uniform = Padding {
+            left: 8,
+            top: 8,
+            right: 8,
+            bottom: 8,
+        };
+        assert_eq!(grid_size_for_client(116, 66, uniform, 10, 20), (10, 2));
+        let zero = Padding::default();
+        assert_eq!(grid_size_for_client(100, 50, zero, 10, 20), (10, 2));
+        assert_eq!(grid_size_for_client(20, 20, uniform, 10, 20), (1, 1));
+        let asymmetric = Padding {
+            left: 4,
+            top: 2,
+            right: 12,
+            bottom: 6,
+        };
+        // 116 - (4+12) = 100 -> 10 cols; 48 - (2+6) = 40 -> 2 rows
+        assert_eq!(grid_size_for_client(116, 48, asymmetric, 10, 20), (10, 2));
     }
 
     #[test]
@@ -4484,8 +4554,10 @@ mod tests {
         };
         assert_eq!(drawable_cells(Some(larger), 200, 10, false, 0), 10);
         assert_eq!(drawable_cells(Some(larger), 100, 22, true, 0), 2);
-        assert_eq!(drawable_cells(Some(larger), 200, 10, false, 8), 8);
-        assert_eq!(drawable_cells(Some(larger), 100, 22, true, 8), 1);
+        assert_eq!(drawable_cells(Some(larger), 200, 10, false, 16), 8);
+        assert_eq!(drawable_cells(Some(larger), 100, 22, true, 16), 1);
+        assert_eq!(drawable_cells(Some(larger), 200, 10, false, 20), 8);
+        assert_eq!(drawable_cells(Some(larger), 100, 22, true, 12), 1);
         dib.fill_rect(2, 2, 100, 100, 0x00ff_00ff);
         assert_eq!(pixels[2 * 4 + 2], 0x00ff_00ff);
         assert_eq!(pixels[2 * 4 + 3], 0x00ff_00ff);

@@ -74,7 +74,7 @@ Commands:
 
 Options:
   --tui           Force the terminal (TUI) client
-  --gui           Force the native Windows GUI client
+  --gui           Force the native GUI client
   --ssh <target>  Target a remote daemon over ssh (works with every command)
   -h, --help      Show this help; put it after a group for that group's commands
 
@@ -89,7 +89,7 @@ tabs, panes and scrollback while the daemon still owns the processes.
 
 Options:
   --tui           Force the terminal (TUI) client (default in an existing terminal)
-  --gui           Force the native Windows GUI client
+  --gui           Force the native GUI client
   --ssh <target>  Attach to a remote daemon via 'ssh -T <target> sodium bridge'
   -h, --help      Show this help
 

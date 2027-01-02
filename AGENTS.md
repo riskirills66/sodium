@@ -84,7 +84,7 @@ the pages, never replaces one.
 ## Workspace Crate Map
 
 Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at the same
-version (currently `0.9.2`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
+version (currently `0.11.0`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
 and `sodiumd` live in `crates/sodium-cli`.
 
 |Crate|Owns|
@@ -93,7 +93,7 @@ and `sodiumd` live in `crates/sodium-cli`.
 |`crates/sodium-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
 |`crates/sodium-core`|Config load/validation (including Lua overrides/plugins via `lua.rs`), shell resolution, session names, PTY/ConPTY with process-group signals, session/tab/BSP state, status row (`status.rs`), tmux-like command dispatch (`command.rs`), compositor, keymap, Kitty image store, upload sink, headless control, coalescing server and transports.|
 |`crates/sodium-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
-|`crates/sodium-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, drag selection and copy, drop/clipboard upload capture.|
+|`crates/sodium-gui`|Native window chrome and clients: Windows GDI renderer and Linux GTK4 backend for the composed grid and RGBA images, drag selection and copy, drop/clipboard upload capture.|
 |`crates/sodium-cli`|Bins `sodium`, `sodium-gui` and `sodiumd`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, GUI-then-TUI selection, no-console Windows desktop entry, headless `session`/`tab`/`pane` control and plain output.|
 
 ## Dependencies
@@ -111,7 +111,9 @@ The dependency list is exhaustive; adding a crate needs an explicit ask. Std com
 - `nix` — Unix-only process-group signalling for pane and session close in `sodium-core`.
 - `windows` — Windows-only Win32 window, GDI rendering, keyboard, clipboard, drop and shell APIs
   in `sodium-gui`.
-- `gtk4` — declared in workspace dependencies for the later Linux native client; unused in v0.1.
+- `gtk4` (feature `v4_10`) — Linux-only native client window, input, Pango cell rendering and
+  Kitty texture compositing in `sodium-gui` (`target_os = "linux"`); needs GTK 4.10+ development
+  packages (`libgtk-4-dev` on Debian/Ubuntu, `gtk4-devel` on Fedora).
 - Pinned build inputs: Ghostty `v1.4.0` at commit `83fb95624b0439ee660c2679b43b38c8b63769cd`
   vendored as a git submodule at `crates/sodium-ghostty-sys/vendor/ghostty`, built as
   `libghostty-vt` with Zig `0.17.0`. Repo, tag, commit, Zig version and library name live in
@@ -125,9 +127,13 @@ The dependency list is exhaustive; adding a crate needs an explicit ask. Std com
   `session`/`tab`/`pane` CLI control, SSH bridge, and a minimal Windows native client (Win32
   standard title bar, GDI grid rendering, native Kitty compositing, selection/copy, drop/paste
   uploads). The workspace builds and tests on Linux; its native client is not part of v0.1.
-- **Later milestones:** Linux native client (plain GTK4 window, no libadwaita) and macOS native
-  client (AppKit `NSWindow` bridge via `swiftc`, no SwiftUI custom chrome), each with the same
-  kitty-like plain-window rule. TUI, daemon, CLI and protocol do not depend on those backends.
+- **Linux GTK4 client (shipped 0.11.0):** plain GTK4 window (no libadwaita), custom snapshot
+  widget with Pango cell rendering and GDK memory textures for Kitty images, GTK event
+  controllers for input/drops, XDG clipboard, same `chrome.*` rules; building needs GTK 4.10+
+  development packages.
+- **Later milestones:** macOS native client (AppKit `NSWindow` bridge via `swiftc`, no SwiftUI
+  custom chrome) with the same kitty-like plain-window rule. TUI, daemon, CLI and protocol do not
+  depend on the native GUI backends.
 
 ## Product Stance — Simple but Capable, Not Agentic
 
@@ -159,8 +165,8 @@ must justify its screen space and complexity against a concrete terminal-user ne
   header bars, toolbars, sidebars or client-drawn window chrome. TUI has no upload capability.
 - **v0.1 scope.** First ship the daemon, pinned libghostty, tabs with BSP panes, TUI (including
   Kitty rendering clipped per pane), headless CLI and a minimal Windows native client (Win32 title
-  bar, Kitty compositing, drop/paste uploads). Linux GTK4 and macOS AppKit native clients follow
-  later using the same plain-window rule.
+  bar, Kitty compositing, drop/paste uploads). The Linux GTK4 native client uses the same
+  plain-window rule; macOS AppKit remains a later milestone.
 - **Uploads and keymap stay small.** Uploads accept any regular file (documents, images, plaintext)
   up to `upload.max_mb` (default 20, configurable 1…4096), created exclusively and never injected on
   failure. Keybinding modifiers are `ctrl`/`alt`/`shift` only; direct chords use letters, digits,
@@ -267,7 +273,7 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
   `sodium-ghostty-sys` calls libghostty.
 - **Dependencies:** the list under Dependencies is exhaustive; std before any new dependency, and
   only on explicit ask. OS-specific crates are cfg-gated with a reason (`nix` on Unix, `windows`
-  on Windows; GTK4/AppKit later).
+  on Windows, GTK4 on Linux; macOS AppKit later).
 - **libghostty:** mandatory and pinned; built from the vendored submodule with the pinned Zig
   (`crates/sodium-ghostty-sys/LIBGHOSTTY_PIN`). No runtime library loader and no alternate
   terminal engine. Set `ZIG=/path/to/zig` when Zig is not on `PATH`.
@@ -285,7 +291,7 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
 - **Loop tooling:** `bun` + `package.json` drive `scripts/memory`, `scripts/live`, and
   `windows/build.ts`; do not add npm dependencies or mix JS into the crates.
 - **Versioning:** every crate's `Cargo.toml` carries the same `major.minor.patch` version (currently
-  `0.9.2`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
+  `0.11.0`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
   - **major** — never bumped by agents; only a human changes it.
   - **minor** — every time new features are introduced.
   - **patch** — fixes, bug fixes, refactors and compatibility additions.

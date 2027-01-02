@@ -662,5 +662,5 @@ leave all running settings unchanged.
 | Can the TUI upload files? | no; only the native client intercepts drops/pastes | decided |
 | What is the default upload size limit? | `upload.max_mb` default 20 MiB; configurable in the config file | decided |
 | Is Kitty rendering in v0.1? | yes; daemon tracking plus TUI forwarding (clipped per pane) and native compositing | decided |
-| Which native clients are in v0.1? | the Windows native client plus TUI and headless CLI; Linux and macOS native clients follow | decided |
+| Which native clients are in v0.1? | the Windows native client plus TUI and headless CLI; Linux GTK4 followed in 0.11.0 and macOS AppKit remains later | decided |
 | Does `super` or punctuation appear in keybindings? | no; modifiers are `ctrl`, `alt`, `shift`; keys are ASCII letters/digits, function keys and named terminal keys | decided |

@@ -591,7 +591,8 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 - **Decision** — the daemon stores decoded RGBA images and placement maps (bounded store, oldest
   eviction), sends `GraphicsImage`/`GraphicsPlace`/`GraphicsRemove`, and both clients use that
-  single source: TUI forwards Kitty `a=t`/`a=p`, native Windows composites RGBA images with GDI.
+  single source: TUI forwards Kitty `a=t`/`a=p`, native clients composite RGBA images (Win32 GDI
+  on Windows, GDK memory textures on Linux).
   When a floating pane is visible, tiled placements whose origin cell lies inside its outer
   rectangle are omitted from the composed placements; floating-pane placements clip to the inner
   rectangle and zoomed-pane placements to the full content area.
@@ -621,8 +622,11 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 - **Decision** — the native client is kitty-like: a plain OS window with only the platform's
   standard title bar. `chrome.enabled = false` removes title bar, border and window controls.
-  v0.1 uses a minimal Win32 window; Linux uses plain GTK4 (no libadwaita) and macOS a small
-  AppKit `NSWindow` bridge (no SwiftUI custom chrome) in later milestones. The native window
+  `chrome.padding` gives a uniform pixel inset around the native rendered grid and
+  `padding_top`/`padding_right`/`padding_bottom`/`padding_left` override each side; the TUI
+  ignores these because the host terminal owns its margins.
+  v0.1 uses a minimal Win32 window; Linux uses plain GTK4 (no libadwaita, GTK 4.10+) in
+  `chrome/linux.rs`; macOS AppKit remains a later milestone. The native window
   title follows the viewer's active tab's effective title (explicit rename, else automatic OSC 0/2/shell
   title, else `sodium`). No custom header bars, toolbars, sidebars or client-drawn controls; GUI
   failure never blocks attach (TUI fallback).
@@ -630,18 +634,21 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   libghostty.
 - **Trap** — adopting WinUI 3, libadwaita header bars, SwiftUI custom chrome or custom-drawn title
   bars, or turning a GUI initialization failure into a failed attach instead of falling back to
-  TUI.
+  TUI. The Linux backend needs GTK 4.10+; on a headless host `gtk::init` fails and attach falls
+  back to TUI.
 
 ### v0.1 scope and native client scope
 
 - **Decision** — v0.1 ships the daemon, pinned libghostty, tabs with BSP panes, TUI with
   pane-clipped Kitty forwarding, headless CLI control, SSH bridge and one minimal native client:
   Windows (Win32 standard title bar, GDI rendering, Kitty compositing, selection/copy,
-  drop/paste uploads). Linux GTK4 and macOS AppKit native clients are later milestones.
+  drop/paste uploads). The Linux GTK4 native client shipped in 0.11.0; macOS AppKit remains a
+  later milestone.
 - **Why** — upload and native Kitty require a native surface in v0.1, and building one backend
   first keeps the platform surface small while the core is proven.
-- **Trap** — claiming GTK4/macOS clients ship in v0.1, making daemon/TUI/CLI depend on a native
-  GUI crate at runtime, or forgetting that non-Windows attach must fall back to TUI.
+- **Trap** — claiming macOS clients ship before the backend lands, making daemon/TUI/CLI depend on
+  a native GUI crate at runtime, or forgetting that attach without a display or backend must fall
+  back to TUI.
 
 ### Upload size limit
 
