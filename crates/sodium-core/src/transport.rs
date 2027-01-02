@@ -32,6 +32,28 @@ pub fn default_endpoint() -> PathBuf {
     }
 }
 
+/// Default local endpoint for the session-owning host process.
+pub fn default_host_endpoint() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("sodium").join("daemon-host.sock");
+        }
+        PathBuf::from(format!("/tmp/sodium-{}", current_uid())).join("daemon-host.sock")
+    }
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
+        PathBuf::from(format!(r"\\.\pipe\sodium-{user}-host"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        PathBuf::from("sodium-host.sock")
+    }
+}
+
 #[cfg(unix)]
 fn current_uid() -> u32 {
     nix::unistd::geteuid().as_raw()

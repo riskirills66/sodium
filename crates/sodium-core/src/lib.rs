@@ -4,6 +4,7 @@ pub mod config;
 pub mod control;
 pub mod copy_mode;
 pub mod graphics;
+pub mod host;
 pub mod keymap;
 pub mod layout;
 pub mod lua;

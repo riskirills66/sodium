@@ -5,7 +5,7 @@
   [![Rust](https://img.shields.io/badge/rust-1.99%20%C2%B7%20edition%202024-ebbcba?logo=rust&logoColor=191724)](Cargo.toml)
   [![Zig](https://img.shields.io/badge/zig-0.17.0-f6c177?logo=zig&logoColor=191724)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
   [![libghostty](https://img.shields.io/badge/libghostty-v1.4.0-9ccfd8)](crates/sodium-ghostty-sys/LIBGHOSTTY_PIN)
-  [![Version](https://img.shields.io/badge/version-0.8.0-c4a7e7)](Cargo.toml)
+  [![Version](https://img.shields.io/badge/version-0.9.0-c4a7e7)](Cargo.toml)
   [![License](https://img.shields.io/badge/license-MIT-9ccfd8)](LICENSE)
   [![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-31748f)](https://github.com/riskirills66/sodium/actions/workflows/ci.yml)
   [![Na](https://img.shields.io/badge/Na-11-ebbcba?labelColor=191724)](https://github.com/riskirills66/sodium)
@@ -36,9 +36,10 @@
 | **Deliberately simple** | No AI agents, orchestration, dashboards, plugin marketplaces or cloud accounts. Local scripts stay local, and exited processes are never resurrected. |
 
 > [!NOTE]
-> sodium keeps the tmux mental model: the daemon owns the processes, tabs, layout and scrollback
-> while it lives; detach/reattach resumes them. After a daemon or machine restart, attaching starts
-> a fresh session.
+> sodium keeps the tmux mental model: the session host owns the processes, tabs, layout and
+> scrollback while it lives; detach/reattach resumes them. Restarting or updating the public
+> `sodiumd` frontend or client windows keeps the live session host running. After the session host
+> exits or the machine reboots, attaching starts a fresh session.
 
 ## Quick start
 
@@ -73,18 +74,21 @@ bun run build
 
 Outputs under `dist\`:
 
-- `sodium-0.8.0-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
+- `sodium-0.9.0-windows-x86_64-setup.exe` — per-user installer with a Start Menu shortcut, `PATH`
   entry and uninstaller in Settings > Apps. Run it directly; no administrator rights or Bun are
   needed.
-- `sodium-0.8.0-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
+- `sodium-0.9.0-windows-x86_64-portable.zip` — unzip and run `sodium-gui.exe` or `sodium.exe`; no
   install or Bun required.
 
-To update, close all sodium windows and sessions and run the new setup EXE. To uninstall, use
-Settings > Apps > sodium; your config in `%APPDATA%\sodium` is kept, so delete that folder manually
-for a full cleanup.
+To update, run the new setup EXE. It asks to close sodium client windows to replace their
+binaries; the running session host and its panes keep running, and reopened clients attach to the
+same sessions. Closing all sessions or restarting the machine ends them; exited processes are
+never resurrected. To uninstall, use Settings > Apps > sodium; your config in
+`%APPDATA%\sodium` is kept, so delete that folder manually for a full cleanup.
 
 **Manual install.** Put the binaries in one directory on `PATH`; `sodium` and `sodium-gui` launch
-their sibling daemon `sodiumd` from their own executable directory.
+their sibling daemon `sodiumd` from their own executable directory (or a versioned
+`sodiumd-<version>` installed next to them).
 
 ```sh
 # Linux / macOS
@@ -111,7 +115,7 @@ sodiumd             # run the daemon in the foreground yourself
 - Leader shortcuts work in both clients; the default leader is `ctrl+b`.
 - `ctrl+b` then `d` detaches. The shell processes keep running; `sodium` returns to them.
 - Inside a GUI pane, `sodium <other-session>` switches that window in place.
-- Multiple viewers can attach to one session; each has its own scrollback view and the grid is sized to the most recently active viewer. Headless control connections are not viewers.
+- Multiple viewers can attach to one session; each has its own active tab and scrollback view, and the grid is sized to the most recently active viewer. Headless control connections are not viewers.
 
 ## Keybindings
 

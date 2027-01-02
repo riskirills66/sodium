@@ -17,13 +17,15 @@ visually at least as wide as tall, below otherwise; no manual layout commands (R
 panes are dimmed toward the configured background (`colors.unfocused_dim`). Never describe
 `sodium` as an "agentic terminal multiplexer"; there are no agent/AI/workflow/cloud crates, no
 prompt/chat panes, no plugin marketplace and no sidebars, persistent session lists, dashboards or
-badges (R10, R48). Local Lua plugins are trusted user scripts next to the config file. While the daemon still holds a
-session's processes, resume is a normal reattach: the same tabs, live panes, scrollback and
-terminal contents (R3). There is no resurrect/snapshot persistence: after a daemon/server restart
-or machine reboot the in-memory sessions are gone and the next attach starts fresh (R47). The
-native client is kitty-like in its windowing: a plain OS window with only the platform's native
-title bar (hidden entirely with `chrome.enabled = false`), no custom header bar, toolbar or
-in-window chrome (R15–R17). This stance constrains design and docs as much as code.
+badges (R10, R48). Local Lua plugins are trusted user scripts next to the config file. While the
+session host still holds a session's processes, resume is a normal reattach: the same tabs, live
+panes, scrollback and terminal contents (R3). Restarting the public `sodiumd` frontend preserves
+the host and sessions (`specs/session-preserving-update`). There is no resurrect/snapshot
+persistence: after a session-host restart or machine reboot the in-memory sessions are gone and
+the next attach starts fresh (R47). The native client is kitty-like in its windowing: a plain OS
+window with only the platform's native title bar (hidden entirely with `chrome.enabled = false`),
+no custom header bar, toolbar or in-window chrome (R15–R17). This stance constrains design and
+docs as much as code.
 
 **v0.1 scope.** The first shippable cut is the daemon, pinned libghostty, tabs with BSP panes,
 TUI client (including Kitty rendering), headless CLI control and a minimal **Windows** native
@@ -70,7 +72,9 @@ JS to the crate.
   ABI. There is **no** runtime library discovery, no optional dynamic loader and no alternative
   terminal engine (R78). The safe wrapper exposes the surface needed by R4, R18, R19 and the GUI:
   create/resize/free terminal, feed VT bytes, snapshot cells/cursor/scrollback, expose terminal
-  modes (bracketed paste, application cursor keys), collect Kitty images and placements by absolute
+  modes (bracketed paste, application cursor keys, mouse tracking, xterm modifyOtherKeys and Kitty
+  keyboard protocol flags), encode mouse events and key chords with libghostty's encoders, collect
+  Kitty images and placements by absolute
   line, and expose render-state snapshots to clients. The wrapper installs libghostty's
   `ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, ...)` callback using the `png` crate to decode
   Kitty PNG payloads to RGBA8; without it libghostty rejects PNG Kitty images. A failure to build
@@ -227,11 +231,15 @@ overlapping pane in that spatial direction, and resize/swap are specified in
 `specs/pane-resize-swap`. Resize actions latch a repeat state: repeated keydowns with the same
 chord resend that resize without the leader until a different chord is processed normally.
 Bracketed-paste content bypasses the keymap
-entirely. Native GUI gets exact chords from platform key events; TUI decodes the byte stream
-(control bytes, `ESC` prefix = alt, common CSI/SS3 keys, F-keys, printable UTF-8, bracketed paste).
-Chords a host terminal intercepts or encodes ambiguously (for example `ctrl+shift+t` in a legacy
-terminal) simply never match a different binding; the full chord set is native-GUI only. This is
-the documented TUI compatibility limit. `pane key` uses the same parser but allows plain keys
+entirely. Native GUI gets exact chords from platform key events; the TUI pushes the Kitty keyboard
+protocol's disambiguate flag (`CSI > 1 u`, popped before leaving the alternate screen) and decodes
+the byte stream (control bytes, `ESC` prefix = alt, common CSI/SS3 keys, F-keys, Kitty `CSI … u`
+keys, printable UTF-8, bracketed paste). Non-text literal keys (modified chords, navigation, Enter,
+Tab, Backspace, Escape) are forwarded to the daemon as `Message::Key` so the pane's own keyboard
+mode is encoded; only plain text is forwarded as literal bytes. Chords a host terminal intercepts
+or encodes ambiguously (for example `ctrl+shift+t` in a legacy terminal that ignores the Kitty
+push) simply never match a different binding; the full chord set is native-GUI only. This is the
+documented TUI compatibility limit. `pane key` uses the same parser but allows plain keys
 (`enter`, `up`, `c`, …) and `ctrl`/`alt`/`shift` chords.
 
 ## Authorization and access
@@ -254,15 +262,18 @@ No accounts, roles or permissions. The trust boundary is the OS user and SSH aut
 ## Data and lifecycle
 
 No database, migrations or persistent session store. All session/tab/terminal state lives in the
-daemon's memory and dies with the daemon. While that daemon is alive, sessions and tabs keep
+session host's memory and dies with that host. While the host is alive, sessions and tabs keep
 running while no client is attached (R3), and a later attach resumes them normally with the same
-tabs, live panes, scrollback and terminal contents. When the daemon exits, restarts or the host
-reboots, nothing is restored: there is no resurrect/snapshot layer, and attaching to the same
+tabs, live panes, scrollback and terminal contents. Restarting or replacing the public `sodiumd`
+frontend preserves the host, while a session-host exit/restart or machine reboot ends the
+processes; nothing is restored: there is no resurrect/snapshot layer, and attaching to the same
 session name creates a fresh session and first tab (R47). A second attach while a client is active
 is rejected with code 2 (R12). Selecting a tab makes it active and displays its terminal contents
 (R6). Closing a tab ends its process (R7); closing the last tab, or its shell exiting, ends the
-session (R8). Resume therefore means normal reattach while the server owns the processes, never
-disk resurrection after a restart or reboot.
+session (R8). Resume therefore means normal reattach while the host owns the processes, never
+disk resurrection after a restart or reboot. `sodiumd` is a replaceable public frontend proxying
+to the private host endpoint; the host runs from a content-addressed copied executable so
+installed frontend binaries can be replaced while sessions stay alive.
 
 **Panes and BSP layout.** A **pane** is one terminal process (libghostty state + PTY via
 `portable-pty` + resolved shell + process id + per-pane scrollback offset). Each pane gets a
@@ -286,14 +297,15 @@ least 1×1 inner cells (so `LeftRight` needs width ≥ 3, `TopBottom` needs heig
 creation fails with `no room for a new pane` and no state changes (R69). Session caps: at most 32
 tabs and 64 panes per session; exceeding either returns an error and changes nothing (R82).
 
-Focus (R67): each tab remembers one focused pane; the session's active tab's focused pane receives
-`Input`/`Key`/`Scroll`, and only that pane renders a cursor (`Cursor` carries its composed-grid
-position). `next-pane` cycles the active tab's leaves in depth-first order, wrapping;
-`focus-left/right/up/down` pick the nearest pane in that direction overlapping the focused
-pane's orthogonal span (no-op at an edge). CLI
-`pane select` selects the pane's tab first. Layout resize (R68): whenever the client size, active
-tab, focus/layout, or close changes, recompute every pane rect in the tab (excluding the tab bar
-row and dividers) and resize each pane's PTY to its inner rect. Closing a pane (R56) removes its
+Focus (R67): each tab remembers one focused pane; each viewer has its own active tab, and that
+tab's focused pane receives that viewer's `Input`/`Key`/`Scroll` and renders its cursor (`Cursor`
+carries its composed-grid position). `next-pane` cycles the viewer's active tab's leaves in
+depth-first order, wrapping; `focus-left/right/up/down` pick the nearest pane in that direction
+overlapping the focused pane's orthogonal span (no-op at an edge). CLI `pane select` selects the
+pane's tab as the session default first. Layout resize (R68): whenever the client size or a
+shared tab/focus/layout change occurs (including a viewer switching tabs), recompute every pane
+rect in the tab (excluding the tab bar row and dividers) and resize each pane's PTY to its inner
+rect. Closing a pane (R56) removes its
 leaf, promotes its sibling, recomputes rects, focuses the previous leaf in depth-first order or
 the first; closing the last pane closes the tab (R7/R8 apply). Kitty placements are clipped to
 their pane's rect and offset by the pane origin + tab-bar row.
@@ -317,26 +329,31 @@ store is capped at 256 images / 64 MiB per session with oldest-image eviction an
 a bounded pending frame/`Full` fallback so PTY reads never block (R83); upload temp files are
 created with `create_new(true)` (R84).
 
-**Daemon lifecycle.** Local socket/named-pipe startup is a singleton (R75): `sodiumd` binds the
-socket/pipe first and only the winner serves; concurrent auto-starters wait up to 5 s and connect
-to the winner, and a loser exits cleanly. If the socket path exists with no listener, it is
-removed only when it is a Unix socket owned by the current user; otherwise startup fails with a
-clear error and leaves the path untouched (R76). The daemon exits when the last session closes
-(R77), removing its socket. Local control commands auto-start the daemon like attach (R63);
-`--ssh` targets a remote daemon via the bridge (R62). Invalid targets/arguments print the design
-error, exit non-zero and change nothing (R61). Local file state is limited to config (read-only)
-and transient upload temp files; upload temps are unlinked on failure/abort and uploaded files are
-owned by the remote user.
+**Daemon lifecycle.** Local socket/named-pipe startup is a singleton (R75): the public `sodiumd`
+frontend binds the public endpoint first and only the winner serves; concurrent auto-starters wait
+up to 5 s and connect to the winner, and a loser exits cleanly. The frontend proxies each accepted
+connection byte-for-byte to a private session host (`--host`) that runs the serving `Server` and
+owns all sessions/PTYs; the host runs from a content-addressed copy so installed frontend binaries
+can be replaced without killing live sessions (`specs/session-preserving-update`). If the socket
+path exists with no listener, it is removed only when it is a Unix socket owned by the current
+user; otherwise startup fails with a clear error and leaves the path untouched (R76). The session
+host exits when the last session closes (R77), removing its socket; the public frontend exits when
+the host exits, or after its last client disconnects when auto-started. Local control commands
+auto-start the daemon like attach (R63); `--ssh` targets a remote daemon via the bridge (R62).
+Invalid targets/arguments print the design error, exit non-zero and change nothing (R61). Local
+file state is limited to config (read-only), transient upload temp files and the temp host binary
+cache; upload temps are unlinked on failure/abort and uploaded files are owned by the remote user.
 
 Session model: `HashMap<session_name, Session>`; a `Session` owns ordered `Tab`s, each with its
-pane tree, focused pane, and tab-bar edge; it also stores the active tab index, a list of attached
-viewers (each with an id, wake handle, reported window size, activity stamp and graphics removal
-sequence; see `specs/multi-client-attach`), and the control lock. The composed grid and pane PTYs
-are sized to the most recently active viewer's reported size (`latest`-activity policy; attach,
-keys, paste, mouse input or a command make a viewer active, scrolling does not, resize updates only
-that viewer's size, and the most recently active remaining viewer takes over when the active one
-leaves). Each viewer has its own scrollback view of the focused pane, pinned to content while
-output arrives and reset to the bottom on view changes and grid resizes; outer viewers letterbox
+pane tree, focused pane, and tab-bar edge; it also stores the session default active tab index, a
+list of attached viewers (each with an id, wake handle, reported window size, own active tab,
+activity stamp and graphics removal sequence; see `specs/multi-client-attach`), and the control
+lock. The composed grid and pane PTYs are sized to the most recently active viewer's reported
+size (`latest`-activity policy; attach, keys, paste, mouse input or a command make a viewer
+active, scrolling does not, resize updates only that viewer's size, and the most recently active
+remaining viewer takes over when the active one leaves). Each viewer has its own active tab and
+scrollback view of that tab's focused pane, pinned to content while output arrives and reset to
+the bottom on its own tab switch, shared view changes and grid resizes; outer viewers letterbox
 or clip the shared grid without distortion. Control connections are not stored as viewers. A
 session starts with one tab/one pane unless the shell cannot start (R39).
 
@@ -369,13 +386,13 @@ by 1-based index; session names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (R7
 | `sodium session new <name>` | Create a session with one tab/one pane running the resolved shell and no attached client; print nothing (R50). |
 | `sodium session list` | Lines `<name>\t<panes>\t<attached 0|1>`, sorted by name; print nothing and succeed when no session exists (R51). |
 | `sodium session kill <name>` | Close every pane (process and process group where supported), remove the session, and disconnect every attached viewer with `session ended` (R52). |
-| `sodium tab list <session>` | Lines `<index>\t<active|inactive>\t<panes>`, sorted by index (R70). |
-| `sodium tab new <session>` | Create a tab with one pane running the resolved shell, make it active, print `<index>\t<pane-id>` (R71). |
-| `sodium tab select <session> <index>` | Make that tab active and show its focused pane to every attached viewer (R72). |
-| `sodium tab close <session> <index>` | Close all panes in the tab, remove it; last tab ends the session and disconnects every attached viewer (R73). |
+| `sodium tab list <session>` | Lines `<index>\t<active|inactive>\t<panes>`, sorted by index; `active` is the session default tab (R70). |
+| `sodium tab new <session>` | Create a tab with one pane running the resolved shell, make it the session default, print `<index>\t<pane-id>`; existing viewers keep their active tabs (R71). |
+| `sodium tab select <session> <index>` | Make that tab the session default for new viewers and headless commands; existing viewers keep their active tabs (R72). |
+| `sodium tab close <session> <index>` | Close all panes in the tab, remove it and remap every viewer's tab index; last tab ends the session and disconnects every attached viewer (R73). |
 | `sodium pane list <session>` | Lines `<pane-id>\t<tab-index>\t<focused|unfocused>\t<pid>`, sorted by pane id (R53, R65). |
-| `sodium pane new <session>` | Auto-split the focused pane of the active tab per R66, focus the new pane, print its stable pane id (R54, R66). |
-| `sodium pane select <session> <pane-id>` | Select the tab containing that pane and focus it; every attached viewer follows (R55, R65). |
+| `sodium pane new <session>` | Auto-split the focused pane of the session default active tab per R66, focus the new pane, print its stable pane id (R54, R66). |
+| `sodium pane select <session> <pane-id>` | Select the tab containing that pane as the session default and focus it; viewers displaying that tab see the focus change, other viewers keep their active tab (R55, R65). |
 | `sodium pane close <session> <pane-id>` | End that pane's process and collapse its layout; closing the last pane closes the tab; closing the last tab ends the session and disconnects every attached viewer (R56). |
 | `sodium pane run <session> [--pane <pane-id>] -- <command>` | Write the single `<command>` argument verbatim followed by CR (`\r`) to the target pane and return immediately without waiting; print nothing (R57). |
 | `sodium pane send <session> [--pane <pane-id>] <text>` | Write the single `<text>` argument literally as UTF-8, no newline, keymap bypassed; print nothing (R58). |
@@ -433,7 +450,7 @@ Client → server:
 |---|---|---|
 | `Hello` | `version: u16`, `session: String`, `cols: u16`, `rows: u16`, `cell_w_px: u16`, `cell_h_px: u16`, `tabs_position: u8`, `kitty_graphics: bool` | R1, R2, R12, R35 |
 | `Input` | `bytes: Vec<u8>` (literal PTY input; bypasses keymap) | R4, R44 |
-| `Key` | `mods: u8` (ctrl/alt/shift bits), `key: KeyCode` | native GUI key not consumed by keymap; server encodes to PTY bytes using terminal modes |
+| `Key` | `mods: u8` (ctrl/alt/shift bits), `key: KeyCode` | client key not consumed by keymap (native GUI and TUI non-text literals); server encodes with libghostty's key encoder from the pane's active modes (cursor-key mode, xterm modifyOtherKeys, Kitty keyboard flags) |
 | `Command` | `action: NewTab \| NewPane \| SelectTab(u16) \| CloseTab \| NextTab \| PrevTab \| NextPane \| ClosePane \| Detach` | R5–R8, R43, R66, R67, R73 |
 | `Resize` | `cols: u16`, `rows: u16`, `cell_w_px: u16`, `cell_h_px: u16` | R4 |
 | `Scroll` | `delta_lines: i32` (positive = older); applies to the focused pane; any `Input`/`Key` resets that pane to bottom | R18, R67, R86 |
@@ -503,7 +520,7 @@ correlates by `id`. A connection close mid-upload aborts and removes the temp fi
 ### Screen states
 
 Both clients render the same composed grid: one status/tab row at the configured edge (R35) plus
-the active tab's BSP pane layout (R66, R68). The row is always present, even with one tab, so layout
+the viewer's active tab's BSP pane layout (R66, R68). The row is always present, even with one tab, so layout
 never jumps: configured `status.left` text at the left edge, tab labels after it (1-based labels
 `N:title` from the explicit rename, else focused-pane OSC 0/2 title, else shell name; active tab
 reversed), and configured `status.right`
@@ -581,8 +598,9 @@ focused terminal
   drag selection and wheel scrollback remain, and Shift suppresses hover and keeps selection while
   reporting is active (R86). Native keyboard input supports
 printable UTF-16/Unicode including surrogate pairs and AltGr, control/Alt chords, navigation and
-function keys, and the copy/paste shortcuts `ctrl+shift+c`/`ctrl+insert` and
-`ctrl+v`/`ctrl+shift+v`/`shift+insert` (R89).
+function keys, modified keys such as `shift+enter` encoded per the pane's keyboard protocols
+(Kitty keyboard `CSI u`, xterm modifyOtherKeys, or legacy bytes), and the copy/paste shortcuts
+`ctrl+shift+c`/`ctrl+insert` and `ctrl+v`/`ctrl+shift+v`/`shift+insert` (R89).
 
 Upload capture (R21, R23) lives only in the native client (TUI has no upload capability): Windows
 `WM_DROPFILES` drop, `CF_HDROP` file lists and registered `PNG`/`CF_DIB`/`CF_DIBV5` clipboard
@@ -661,8 +679,10 @@ connections do not receive view streams and do not count as attached viewers (R4
 paste/mouse input from a viewer resets only that viewer's scrollback view to the bottom (R15);
 `Scroll` moves only the sender's per-viewer view of the focused pane and causes the daemon to
 resend that viewer's changed rows and visible graphics placements (R13, R14, R17, R18, R67).
-Tab/pane changes replace the composed grid with a `Full`/diff and new visible placements and
-return every viewer to the bottom (R16). Each viewer receives complete Kitty graphics state
+Each viewer composes its own active tab, so a viewer's tab select/new/click changes only its
+grid/title/tab highlight and resets only its scroll view; shared pane/layout changes and tab
+closure replace affected grids with a `Full`/diff and reset their scroll views (R2, R16). Each
+viewer receives complete Kitty graphics state
 (including stored images when it attaches later; a viewer without graphics support gets cells
 only) and its own image-send/removal sequence so no viewer starves another (R18). Grid size follows
 the most recently active viewer (`latest`); attaching a viewer makes it active, and when it leaves
@@ -741,7 +761,8 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | Decision | Chosen | Rejected | Because |
 |---|---|---|---|
 | product stance | simple but capable; never described as agentic; no AI/agent/workflow/cloud surfaces or clutter | agentic terminal multiplexer framing, prompt/chat panes, workflow dashboards, plugin marketplace | the product is a focused terminal multiplexer; agentic surfaces and clutter are the thing it deliberately avoids |
-| session resume | normal reattach while the daemon still holds the processes (tabs, live panes, scrollback, terminal contents); after a daemon/server restart or machine reboot, fresh session only; in-memory state only | resurrect/snapshot persistence restoring tabs, processes, layouts or scrollback from disk | while the server lives, resume is ordinary reattach; after restart/reboot the processes are gone, and restoring dead state adds persistence, stale snapshots and failure modes the user explicitly rejected (R47) |
+| session resume | normal reattach while the session host still holds the processes (tabs, live panes, scrollback, terminal contents); public frontend restart/update preserves sessions; after a session-host restart or machine reboot, fresh session only; in-memory state only | resurrect/snapshot persistence restoring tabs, processes, layouts or scrollback from disk | while the host lives, resume is ordinary reattach; after host restart/reboot the processes are gone, and restoring dead state adds persistence, stale snapshots and failure modes the user explicitly rejected (R47) |
+| session state | in-memory session-host map, no persistence; public `sodiumd` frontend proxy can be restarted | SQLite/files | in-memory is simpler and matches detach semantics; splitting frontend from host gives restartable updates without resurrect |
 | headless CLI control | `sodium session`/`sodium tab`/`sodium pane` control commands over a short-lived control connection; plain text/TSV output; no UI/TTY; local auto-start and `--ssh` | attach-only control, GUI/TUI-required operations, dashboard CLI | sessions, panes and processes must be scriptable like rex while staying simple and headless (R48–R63, R70–R73) |
 | control vs attached viewers | separate control role; any number of control connections; control never counts as an attached viewer | counting control as an attached viewer; daemon that rejects commands while viewers are attached | scripts must inspect and drive a live session without kicking viewers off (R49) |
 | pane identity | stable daemon-unique `PaneId(u32)`, never reused; tab position is separate display data | reusing tab indexes as pane identity | closing earlier panes otherwise retargets scripts at the wrong process (R65) |
@@ -762,14 +783,14 @@ local upload, shell-prompt-independent non-blocking `pane run`).
 | tab navigation commands | add `Command::NextTab` and `Command::PrevTab` and map the default `next-tab`/`prev-tab` actions to them | client guessing tab count from the grid; dropping the default bindings | R43 requires `n`/`p` to act; the wire protocol had only direct `SelectTab` |
 | PTY implementation | `portable-pty` for Unix PTY/Windows ConPTY plus `nix` process-group signals on Unix | hand-written fork/ptsname/ioctl/ConPTY FFI | removes the highest-risk unsafe platform code while keeping the dependency list small (R7, R52, R56) |
 | session state | in-memory daemon map, no persistence | SQLite/files | nothing in the brief asks for restart survival; in-memory is simpler and matches detach semantics |
-| clients per session | multiple attached viewers share the session; grid/Pty size follows the most recently active viewer (`latest`), each viewer has its own pinned scrollback view; attaching never kicks anyone | one attached client with a busy error; take-over/kick; per-viewer active tab; configurable size policy | the user asked for tmux-style multi-viewer attach without kicking the previous viewer (R12, R1–R22 in `specs/multi-client-attach`) |
+| clients per session | multiple attached viewers share the session; grid/Pty size follows the most recently active viewer (`latest`), each viewer has its own active tab and pinned scrollback view; attaching never kicks anyone | one attached client with a busy error; take-over/kick; shared active tab; configurable size policy | multi-viewer attach without kicking plus independent per-viewer tabs (R12, `specs/multi-client-attach`) |
 | tabs/status row | always one cell-rendered row: configured `status.left`, `N:title` tabs with auto (OSC title else shell name) or renamed titles (active reversed), right-aligned `status.right` with `#{token}` widgets; scroll window keeps active visible | tab row only when >1 tab; separate status HUD; titles hidden | deterministic layout with tmux-like configured widgets inside the grid only |
 | unfocused panes | compositor marks unfocused pane cells DIM; native blends fg/bg toward background by `colors.unfocused_dim` (default 0.45); TUI forwards SGR 2 | focus border/sidebar; rewriting colors in the compositor | focus readable at a glance while sharing compose logic and honoring client theme |
 | tab-bar edge | viewer `tabs.position`, sent in `Hello` and on reload, applied session-wide (last reporter wins) | daemon config; per-viewer edge | the status row is inside the composed grid, so per-viewer edges would give viewers different pane geometry; last reporter lets a remote attach use the local user's preference |
 | keymap | client-side shared state machine; per-action direct chord or `leader <key>`; default leader `ctrl+b`; `leader :` opens the local command prompt | daemon-side keymap; global-only style | local config works on remote attach; both styles allowed per action; tmux-compatible prompt default |
 | keymap safety | direct chords require ctrl/alt, an F-key, or shift + navigation key (e.g. `shift+left`); leader second token is one plain key (single punctuation allowed, e.g. `:`) or a modified chord (e.g. `leader ctrl+left`); unbound leader chords discarded; no `super` | bare-letter single-stroke; `super`/direct punctuation chords; forward unknown leader chords | never steal plain typing; keep parser small for TUI parity and allow tmux prompt, shift-arrow tab switching and modified-arrow resize (R41–R46) |
 | command prompt | client-local one-line prompt rendered on the status row; Enter sends `CommandLine`; daemon dispatcher supports rename/new/close/select/detach and Lua plugin commands; `CommandResult` shows errors as notice without disconnect; GUI updates switch spec on `SessionRenamed` | client-only rename; disconnect on prompt error; daemon prompt state | daemon owns names/layout so GUI/TUI/CLI stay consistent; prompt is a client editing surface |
-| status widgets | daemon composes `status.left`/`status.right` `#{token}` templates (session/tab/user/host/cwd/git_branch/git_status/git_dirty/Lua `widget:name`) refreshed ≤2 Hz with per-cwd git cache, while tab selection/close/rename refreshes immediately; cwd from initial cwd plus OSC 7/OSC 9;9 | per-frame git/Lua; delayed active-tab indicator; client-side daemon state queries | tmux-like widgets without extra backend calls or UI chrome; remote clients see remote values; active tab feedback is immediate |
+| status widgets | daemon composes `status.left`/`status.right` `#{token}` templates per viewer active tab (session/tab/user/host/cwd/git_branch/git_status/git_dirty/Lua `widget:name`) refreshed ≤2 Hz with per-cwd git cache, while tab selection/close/rename refreshes immediately; cwd from initial cwd plus OSC 7/OSC 9;9 | per-frame git/Lua; delayed active-tab indicator; client-side daemon state queries | tmux-like widgets without extra backend calls or UI chrome; each viewer sees its own active-tab values and feedback is immediate |
 | Lua | optional `init.lua` calls `sodium.set(path,value)` under strict revalidation; daemon loads `plugins/*.lua` via vendored Lua 5.4 (`mlua`) registering `command` and `widget`; context fields session/tab/cwd/user/host | system Lua; plugin marketplace; client-side plugin host; unvalidated config mutation | user-requested local extensibility without adding a platform; strict validation and embedded build stay intact |
 | keymap conflicts | reject duplicates and direct chord equal to leader | last binding wins | deterministic config errors (R30) |
 | default shell | `$SHELL` on Unix; `pwsh`, `powershell`, `cmd` on Windows; then platform fallbacks | `execvp("sh")` only | respects user env, prefers PowerShell on Windows, works on Linux/macOS |
@@ -834,8 +855,9 @@ local upload, shell-prompt-independent non-blocking `pane run`).
   shells; a descendant that daemonized into a new session/process group can survive. The spec
   says "where supported" rather than promising every descendant; tests assert the pane child and
   its group terminate.
-- **No persisted data, no resurrection.** While the daemon lives, detach/reattach resumes the live
-  session normally. A daemon/server restart or machine reboot loses every session, tab, layout,
-  scrollback and process; the next attach with that name starts fresh (R47). Rollback is a revert
-  of the workspace commits; there are no migrations or user data to restore. Remote uploaded files
-  are the only side effect and stay on the remote host.
+- **No persisted data, no resurrection.** While the session host lives, detach/reattach resumes
+  the live session normally. Restarting or replacing the public `sodiumd` frontend preserves the
+  host; a session-host restart or machine reboot loses every session, tab, layout, scrollback and
+  process; the next attach with that name starts fresh (R47). Rollback is a revert of the
+  workspace commits; there are no migrations or user data to restore. Remote uploaded files are
+  the only side effect and stay on the remote host.

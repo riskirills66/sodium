@@ -25,7 +25,7 @@ which one to load. Facts that can go stale carry the date they were recorded.
 
 ## Workspace
 
-Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.8.0`.
+Root `Cargo.toml` is a virtual workspace (no root package); all six crates are version `0.9.0`.
 Binaries `sodium`, `sodium-gui` and `sodiumd` are built from `crates/sodium-cli`
 (`src/main.rs`, `src/bin/sodium_gui.rs` and `src/bin/sodiumd.rs`). `sodium-gui` is the
 Windows GUI-subsystem entry point for desktop launches; `sodium` stays console-subsystem for
@@ -35,7 +35,7 @@ CLI/TUI use.
 |---|---|
 |`crates/sodium-ghostty-sys`|Pinned libghostty-vt build and link (`build.rs` + Zig), generated checked-in bindings, safe terminal wrapper, Kitty PNG decode callback. The only crate that calls libghostty.|
 |`crates/sodium-proto`|Std-only wire messages, cell/style/color types, length-prefixed frame codec, control actions and values.|
-|`crates/sodium-core`|Config (plus Lua overrides/plugins), shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, status row, command dispatch, compositor, keymap, Kitty store, upload sink, headless control, coalescing server and transports.|
+|`crates/sodium-core`|Config (plus Lua overrides/plugins), shell resolution, session names, PTY/ConPTY and process-group signals, session/tab/BSP state, status row, command dispatch, compositor, keymap, Kitty store, upload sink, headless control, coalescing server, session-host proxy and transports.|
 |`crates/sodium-tui`|Host-terminal raw-mode client: ANSI renderer, input decoder, pane-clipped Kitty forwarding, terminal restore guard.|
 |`crates/sodium-gui`|Native window chrome, Windows GDI renderer for the composed grid and RGBA images, selection/copy, drop and clipboard upload capture.|
 |`crates/sodium-cli`|Bins `sodium`, `sodium-gui` and `sodiumd`: argument parsing, config-first startup, daemon auto-start and stale-socket recovery, SSH stdio bridge, client mode selection (terminal TUI default, `--tui`/`--gui`, in-GUI switch request), Windows no-console GUI entry point, headless `session`/`tab`/`pane` control and plain output.|
@@ -153,12 +153,15 @@ jobs add the GTK4 dev packages and a macOS matrix entry respectively; macOS has 
 3. **After every merge:** tick `tasks.md`, append the execution log with SHAs and real numbers,
    fix stale docs in the same commit, and write a memory only for a fact no file states.
 
-Migrations and schema changes — none; the daemon keeps session state in memory only, no persisted
-data or formats exist. If a persistent format lands, record version/upgrade rules here before the
-first shipped data.
+Migrations and schema changes — none; the session host keeps session state in memory only, no
+persisted data or formats exist. The frontend copies the current `sodiumd` executable to a
+content-addressed per-user runtime cache (`%TEMP%\sodium-hosts\<hash>\sodium-host.exe` on Windows,
+`$XDG_RUNTIME_DIR/sodium/hosts` or `/tmp/sodium-<uid>/hosts` on Unix) so an update can replace
+installed binaries while the host runs; that is a binary cache, not session state. If a persistent
+format lands, record version/upgrade rules here before the first shipped data.
 
 Versioning — semver per crate in each crate's `Cargo.toml`, identical across all six crates
-(currently `0.8.0`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
+(currently `0.9.0`; regenerate `Cargo.lock` when it changes). Bump in the same change: minor for
 new features, patch for fixes, bug fixes, refactors and compatibility additions. Major is never
 bumped by agents — only a human changes it. A feature change bumps minor only; docs, tests and
 loop-tooling-only changes do not bump.

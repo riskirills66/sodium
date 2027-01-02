@@ -84,7 +84,7 @@ the pages, never replaces one.
 ## Workspace Crate Map
 
 Root `Cargo.toml` is a virtual workspace with six member crates under `crates/`, all at the same
-version (currently `0.8.0`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
+version (currently `0.9.0`). Binaries `sodium`, `sodium-gui` (Windows GUI-subsystem desktop entry)
 and `sodiumd` live in `crates/sodium-cli`.
 
 |Crate|Owns|
@@ -167,12 +167,13 @@ must justify its screen space and complexity against a concrete terminal-user ne
   failure. Keybinding modifiers are `ctrl`/`alt`/`shift` only; direct chords use letters, digits,
   named keys or function keys (no `super`/punctuation), while a leader second key may be a single
   plain punctuation token such as `:` for `leader :`.
-- **Resume is normal while the server lives.** If the daemon/session owner still holds the
-  session's processes, reattaching resumes it normally: the same tabs, live panes, scrollback and
-  terminal contents are there. Detaching never kills them.
-- **No resurrect once the processes are gone.** After a daemon/server restart or a machine reboot,
-  the processes are gone. Never restore exited processes, tabs, layouts or scrollback from disk;
-  attaching to that session name starts a fresh session.
+- **Resume is normal while the session host lives.** If the session host still holds the session's
+  processes, reattaching resumes it normally: the same tabs, live panes, scrollback and terminal
+  contents are there. Detaching never kills them. Restarting or updating the public `sodiumd`
+  frontend or client windows preserves the live session host and its sessions.
+- **No resurrect once the processes are gone.** After the session host exits or the machine
+  reboots, the processes are gone. Never restore exited processes, tabs, layouts or scrollback
+  from disk; attaching to that session name starts a fresh session.
 - **No clutter.** No sidebars, persistent session lists, badges, dashboards or custom window
   chrome. The only chrome is the existing single cell-rendered status/tab row: tabs, optional tab
   titles, and opt-in configured `status.left`/`status.right` `#{token}` widgets (user, host, git
@@ -282,7 +283,7 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
 - **Loop tooling:** `bun` + `package.json` drive `scripts/memory`, `scripts/live`, and
   `windows/build.ts`; do not add npm dependencies or mix JS into the crates.
 - **Versioning:** every crate's `Cargo.toml` carries the same `major.minor.patch` version (currently
-  `0.8.0`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
+  `0.9.0`; regenerate `Cargo.lock` when it changes). Bump in the same change that requires it:
   - **major** — never bumped by agents; only a human changes it.
   - **minor** — every time new features are introduced.
   - **patch** — fixes, bug fixes, refactors and compatibility additions.

@@ -7,8 +7,8 @@ pub use sodium_ghostty_sys::{
 use std::fmt;
 
 use sodium_ghostty_sys::{
-    InitError, MouseAction as SysMouseAction, MouseButton as SysMouseButton,
-    MouseMods as SysMouseMods, Terminal,
+    InitError, Key as SysKey, KeyMods as SysKeyMods, MouseAction as SysMouseAction,
+    MouseButton as SysMouseButton, MouseMods as SysMouseMods, Terminal,
 };
 use sodium_proto::{KeyCode, Mods, MouseAction, MouseButton};
 
@@ -149,6 +149,47 @@ impl TerminalState {
             alt: mods.contains(Mods::ALT),
         };
         self.inner.encode_mouse(action, button, mods, cell)
+    }
+
+    /// Encode one key chord using the terminal's active keyboard modes.
+    pub fn encode_key(&self, mods: Mods, key: KeyCode) -> Vec<u8> {
+        let (sys_key, text, unshifted) = match key {
+            KeyCode::Char(byte) => {
+                let text = if mods.contains(Mods::SHIFT) && byte.is_ascii_lowercase() {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte
+                };
+                let unshifted = if byte.is_ascii_uppercase() {
+                    byte.to_ascii_lowercase()
+                } else {
+                    byte
+                };
+                (SysKey::Char(byte), vec![text], u32::from(unshifted))
+            }
+            KeyCode::Space => (SysKey::Space, vec![b' '], u32::from(b' ')),
+            KeyCode::Enter => (SysKey::Enter, Vec::new(), 0),
+            KeyCode::Tab => (SysKey::Tab, Vec::new(), 0),
+            KeyCode::Backspace => (SysKey::Backspace, Vec::new(), 0),
+            KeyCode::Escape => (SysKey::Escape, Vec::new(), 0),
+            KeyCode::Up => (SysKey::Up, Vec::new(), 0),
+            KeyCode::Down => (SysKey::Down, Vec::new(), 0),
+            KeyCode::Left => (SysKey::Left, Vec::new(), 0),
+            KeyCode::Right => (SysKey::Right, Vec::new(), 0),
+            KeyCode::Home => (SysKey::Home, Vec::new(), 0),
+            KeyCode::End => (SysKey::End, Vec::new(), 0),
+            KeyCode::Insert => (SysKey::Insert, Vec::new(), 0),
+            KeyCode::Delete => (SysKey::Delete, Vec::new(), 0),
+            KeyCode::PageUp => (SysKey::PageUp, Vec::new(), 0),
+            KeyCode::PageDown => (SysKey::PageDown, Vec::new(), 0),
+            KeyCode::F(number) => (SysKey::Function(number), Vec::new(), 0),
+        };
+        let sys_mods = SysKeyMods {
+            shift: mods.contains(Mods::SHIFT),
+            ctrl: mods.contains(Mods::CTRL),
+            alt: mods.contains(Mods::ALT),
+        };
+        self.inner.encode_key(sys_key, sys_mods, &text, unshifted)
     }
 
     pub fn cursor_visible(&self) -> bool {
@@ -332,129 +373,6 @@ impl TerminalState {
                 .scroll_viewport((scrollback - original_offset) as i32);
         }
         Ok(cells)
-    }
-}
-
-/// Encode one key chord using the terminal's active cursor-key mode (R59).
-pub fn encode_key(mods: Mods, key: KeyCode, application_cursor_keys: bool) -> Vec<u8> {
-    let ctrl = mods.contains(Mods::CTRL);
-    let alt = mods.contains(Mods::ALT);
-    let shift = mods.contains(Mods::SHIFT);
-    match key {
-        KeyCode::Char(byte) => {
-            let mut value = byte;
-            if shift && value.is_ascii_lowercase() {
-                value = value.to_ascii_uppercase();
-            }
-            let encoded = if ctrl { control_byte(value) } else { value };
-            if alt {
-                vec![0x1b, encoded]
-            } else {
-                vec![encoded]
-            }
-        }
-        KeyCode::Space => {
-            let encoded = if ctrl { 0 } else { b' ' };
-            if alt {
-                vec![0x1b, encoded]
-            } else {
-                vec![encoded]
-            }
-        }
-        KeyCode::Enter => prefixed(b'\r', alt),
-        KeyCode::Tab => {
-            if shift {
-                b"\x1b[Z".to_vec()
-            } else {
-                prefixed(b'\t', alt)
-            }
-        }
-        KeyCode::Backspace => prefixed(if ctrl { 0x08 } else { 0x7f }, alt),
-        KeyCode::Escape => prefixed(0x1b, alt),
-        KeyCode::Up => cursor_key(b'A', mods, application_cursor_keys),
-        KeyCode::Down => cursor_key(b'B', mods, application_cursor_keys),
-        KeyCode::Right => cursor_key(b'C', mods, application_cursor_keys),
-        KeyCode::Left => cursor_key(b'D', mods, application_cursor_keys),
-        KeyCode::Home => cursor_key(b'H', mods, application_cursor_keys),
-        KeyCode::End => cursor_key(b'F', mods, application_cursor_keys),
-        KeyCode::Insert => tilde_key(2, mods),
-        KeyCode::Delete => tilde_key(3, mods),
-        KeyCode::PageUp => tilde_key(5, mods),
-        KeyCode::PageDown => tilde_key(6, mods),
-        KeyCode::F(number) => function_key(number, mods),
-    }
-}
-
-fn prefixed(byte: u8, alt: bool) -> Vec<u8> {
-    if alt { vec![0x1b, byte] } else { vec![byte] }
-}
-
-fn modifier_param(mods: Mods) -> u8 {
-    1 + u8::from(mods.contains(Mods::SHIFT))
-        + 2 * u8::from(mods.contains(Mods::ALT))
-        + 4 * u8::from(mods.contains(Mods::CTRL))
-}
-
-fn control_byte(byte: u8) -> u8 {
-    match byte.to_ascii_lowercase() {
-        b'a'..=b'z' => byte.to_ascii_lowercase() - b'a' + 1,
-        b'@' | b' ' => 0,
-        b'[' => 0x1b,
-        b'\\' => 0x1c,
-        b']' => 0x1d,
-        b'^' => 0x1e,
-        b'_' => 0x1f,
-        b'?' => 0x7f,
-        other => other & 0x1f,
-    }
-}
-
-fn cursor_key(final_byte: u8, mods: Mods, application_cursor_keys: bool) -> Vec<u8> {
-    if mods == Mods::default() {
-        let mut bytes = if application_cursor_keys {
-            vec![0x1b, b'O']
-        } else {
-            vec![0x1b, b'[']
-        };
-        bytes.push(final_byte);
-        return bytes;
-    }
-    format!("\x1b[1;{}{}", modifier_param(mods), final_byte as char).into_bytes()
-}
-
-fn tilde_key(code: u8, mods: Mods) -> Vec<u8> {
-    if mods == Mods::default() {
-        format!("\x1b[{code}~").into_bytes()
-    } else {
-        format!("\x1b[{code};{}~", modifier_param(mods)).into_bytes()
-    }
-}
-
-fn function_key(number: u8, mods: Mods) -> Vec<u8> {
-    if (1..=4).contains(&number) {
-        let final_byte = b'P' + (number - 1);
-        if mods == Mods::default() {
-            vec![0x1b, b'O', final_byte]
-        } else {
-            format!("\x1b[1;{}{}", modifier_param(mods), final_byte as char).into_bytes()
-        }
-    } else {
-        let code = match number {
-            5 => 15,
-            6 => 17,
-            7 => 18,
-            8 => 19,
-            9 => 20,
-            10 => 21,
-            11 => 23,
-            12 => 24,
-            _ => return Vec::new(),
-        };
-        if mods == Mods::default() {
-            format!("\x1b[{code}~").into_bytes()
-        } else {
-            format!("\x1b[{code};{}~", modifier_param(mods)).into_bytes()
-        }
     }
 }
 
@@ -741,29 +659,62 @@ mod tests {
 
     #[test]
     fn terminal_key_encoding_respects_modes() {
+        let mut state = TerminalState::new(80, 24).expect("terminal");
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::Char(b'a')), b"a");
         assert_eq!(
-            encode_key(Mods::default(), KeyCode::Char(b'a'), false),
-            b"a"
-        );
-        assert_eq!(
-            encode_key(Mods::CTRL, KeyCode::Char(b'c'), false),
+            state.encode_key(Mods::CTRL, KeyCode::Char(b'c')),
             vec![0x03]
         );
         assert_eq!(
-            encode_key(Mods::ALT, KeyCode::Char(b'x'), false),
+            state.encode_key(Mods::ALT, KeyCode::Char(b'x')),
             vec![0x1b, b'x']
         );
-        assert_eq!(encode_key(Mods::SHIFT, KeyCode::Char(b'a'), false), b"A");
-        assert_eq!(encode_key(Mods::default(), KeyCode::Up, false), b"\x1b[A");
-        assert_eq!(encode_key(Mods::default(), KeyCode::Up, true), b"\x1bOA");
-        assert_eq!(encode_key(Mods::CTRL, KeyCode::Up, true), b"\x1b[1;5A");
-        assert_eq!(encode_key(Mods::default(), KeyCode::Enter, false), b"\r");
-        assert_eq!(encode_key(Mods::default(), KeyCode::F1, false), b"\x1bOP");
+        assert_eq!(state.encode_key(Mods::SHIFT, KeyCode::Char(b'a')), b"A");
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::Space), b" ");
+        assert_eq!(state.encode_key(Mods::CTRL, KeyCode::Space), vec![0]);
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::Enter), b"\r");
         assert_eq!(
-            encode_key(Mods::default(), KeyCode::F12, false),
-            b"\x1b[24~"
+            state.encode_key(Mods::SHIFT, KeyCode::Enter),
+            b"\x1b[27;2;13~"
         );
-        assert_eq!(encode_key(Mods::SHIFT, KeyCode::Tab, false), b"\x1b[Z");
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::F1), b"\x1bOP");
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::F12), b"\x1b[24~");
+        assert_eq!(state.encode_key(Mods::SHIFT, KeyCode::Tab), b"\x1b[Z");
+        assert_eq!(
+            state.encode_key(Mods::default(), KeyCode::Backspace),
+            vec![0x7f]
+        );
+        assert_eq!(state.encode_key(Mods::CTRL, KeyCode::Backspace), vec![0x08]);
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::Up), b"\x1b[A");
+        assert_eq!(state.encode_key(Mods::CTRL, KeyCode::Up), b"\x1b[1;5A");
+
+        // Application cursor mode switches unmodified navigation keys to SS3.
+        state.feed(b"\x1b[?1h");
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::Up), b"\x1bOA");
+        assert_eq!(state.encode_key(Mods::CTRL, KeyCode::Up), b"\x1b[1;5A");
+        state.feed(b"\x1b[?1l");
+
+        // Kitty keyboard protocol: modified Enter and chords use CSI u; plain Enter stays CR.
+        state.feed(b"\x1b[>1u");
+        assert_eq!(state.encode_key(Mods::SHIFT, KeyCode::Enter), b"\x1b[13;2u");
+        assert_eq!(
+            state.encode_key(Mods::CTRL, KeyCode::Char(b'c')),
+            b"\x1b[99;5u"
+        );
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::Enter), b"\r");
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::Char(b'a')), b"a");
+        state.feed(b"\x1b[<u");
+
+        // xterm modifyOtherKeys=2 without Kitty flags.
+        state.feed(b"\x1b[>4;2m");
+        assert_eq!(
+            state.encode_key(Mods::SHIFT, KeyCode::Enter),
+            b"\x1b[27;2;13~"
+        );
+        assert_eq!(
+            state.encode_key(Mods::SHIFT, KeyCode::Backspace),
+            b"\x1b[27;2;127~"
+        );
     }
 
     #[test]

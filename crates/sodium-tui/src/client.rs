@@ -264,6 +264,30 @@ impl InputDecoder {
             b'H' => with_mods(KeyCode::Home, csi_mods(params)),
             b'F' => with_mods(KeyCode::End, csi_mods(params)),
             b'Z' => with_mods(KeyCode::Tab, Mods::SHIFT),
+            b'u' => {
+                let mut parts = params.split(';');
+                let code = parts
+                    .next()
+                    .and_then(|part| part.split(':').next())
+                    .and_then(|value| value.parse::<u16>().ok());
+                let mods = parts
+                    .next()
+                    .and_then(|part| part.split(':').next())
+                    .and_then(|value| value.parse::<u8>().ok())
+                    .map(mods_from_param)
+                    .unwrap_or_default();
+                match code.and_then(kitty_csi_key) {
+                    Some((key, shifted)) => {
+                        let mods = if shifted {
+                            mods.union(Mods::SHIFT)
+                        } else {
+                            mods
+                        };
+                        with_mods(key, mods)
+                    }
+                    None => ParseResult::Event(DecodedInput::Bytes(raw), total),
+                }
+            }
             b'P' => with_mods(KeyCode::F(1), csi_mods(params)),
             b'Q' => with_mods(KeyCode::F(2), csi_mods(params)),
             b'R' => with_mods(KeyCode::F(3), csi_mods(params)),
@@ -340,6 +364,27 @@ fn control_chord(byte: u8) -> (KeyChord, usize) {
         other => (KeyCode::Char(other), Mods::default()),
     };
     (KeyChord { mods, key }, 1)
+}
+
+/// Decode a Kitty keyboard protocol key code; returns the key and whether the code itself
+/// implies Shift (an uppercase letter sent without the unshifted form).
+fn kitty_csi_key(code: u16) -> Option<(KeyCode, bool)> {
+    let key = match code {
+        27 => KeyCode::Escape,
+        13 => KeyCode::Enter,
+        9 => KeyCode::Tab,
+        8 | 127 => KeyCode::Backspace,
+        32 => KeyCode::Space,
+        33..=126 => {
+            let byte = code as u8;
+            if byte.is_ascii_uppercase() {
+                return Some((KeyCode::Char(byte.to_ascii_lowercase()), true));
+            }
+            KeyCode::Char(byte)
+        }
+        _ => return None,
+    };
+    Some((key, false))
 }
 
 fn mods_from_param(param: u8) -> Mods {
@@ -901,7 +946,22 @@ async fn process_events<W: AsyncWrite + Unpin>(
                     prompt.open();
                 }
                 KeyOutcome::Literal(_) => {
-                    write_client_message(writer, &Message::Input { bytes: decoded.raw }).await?;
+                    let chord = decoded.chord;
+                    let plain_text = chord.mods == Mods::default()
+                        && matches!(chord.key, KeyCode::Char(_) | KeyCode::Space);
+                    if plain_text {
+                        write_client_message(writer, &Message::Input { bytes: decoded.raw })
+                            .await?;
+                    } else {
+                        write_client_message(
+                            writer,
+                            &Message::Key {
+                                mods: chord.mods,
+                                key: chord.key,
+                            },
+                        )
+                        .await?;
+                    }
                 }
                 KeyOutcome::Discard | KeyOutcome::Waiting => {}
             },
@@ -1317,6 +1377,61 @@ mod tests {
                 raw: b"\r".to_vec()
             })]
         );
+        assert_eq!(
+            key(chords(&mut decoder, b"\x1b[13;2u")),
+            KeyChord {
+                mods: Mods::SHIFT,
+                key: KeyCode::Enter
+            }
+        );
+        assert_eq!(
+            key(chords(&mut decoder, b"\x1b[27u")),
+            KeyChord {
+                mods: Mods::default(),
+                key: KeyCode::Escape
+            }
+        );
+        assert_eq!(
+            key(chords(&mut decoder, b"\x1b[99;5u")),
+            KeyChord {
+                mods: Mods::CTRL,
+                key: KeyCode::Char(b'c')
+            }
+        );
+        assert_eq!(
+            chords(&mut decoder, b"\x1b[57441u"),
+            vec![DecodedInput::Bytes(b"\x1b[57441u".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn modified_enter_forwards_as_key_message_for_daemon_encoding() {
+        let config = Config::default();
+        let keymap = Keymap::from_config(&config.keys).expect("keymap");
+        let mut mapper = KeyMapper::new();
+        let mut prompt = PromptState::default();
+        let mut copy_mode = false;
+        let mut writer = Vec::new();
+        let mut decoder = InputDecoder::new();
+
+        let events = decoder.feed(b"\x1b[13;2u");
+        process_events(
+            events,
+            &keymap,
+            &mut mapper,
+            &mut prompt,
+            &mut copy_mode,
+            &mut writer,
+        )
+        .await
+        .expect("shift+enter");
+
+        let len = u32::from_be_bytes([writer[0], writer[1], writer[2], writer[3]]) as usize;
+        let message = sodium_proto::decode_frame(&writer[..4 + len]).expect("frame");
+        assert!(matches!(
+            message,
+            Message::Key { mods, key } if mods == Mods::SHIFT && key == KeyCode::Enter
+        ));
     }
 
     #[test]

@@ -64,6 +64,36 @@ pub struct MouseMods {
     pub alt: bool,
 }
 
+/// Normalized key for the libghostty key encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Char(u8),
+    Space,
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Insert,
+    Delete,
+    PageUp,
+    PageDown,
+    Function(u8),
+}
+
+/// Modifier flags for a key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyMods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
 /// Zero-based local terminal cell, its rendered pixel size and the pointer's pixel
 /// offset inside the cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -570,6 +600,117 @@ impl Terminal {
             } else {
                 Vec::new()
             }
+        }
+    }
+
+    /// Encode one key press for the terminal's active keyboard protocol modes
+    /// (cursor-key mode, xterm modifyOtherKeys and Kitty keyboard protocol flags).
+    ///
+    /// `text` is the UTF-8 text the key produces (empty for non-text keys) and
+    /// `unshifted_codepoint` is the physical key's unshifted codepoint (0 if unknown).
+    pub fn encode_key(
+        &self,
+        key: Key,
+        mods: KeyMods,
+        text: &[u8],
+        unshifted_codepoint: u32,
+    ) -> Vec<u8> {
+        let key_code = match key {
+            Key::Char(byte) => match byte.to_ascii_lowercase() {
+                letter @ b'a'..=b'z' => ffi::GHOSTTY_KEY_A + i32::from(letter - b'a'),
+                digit @ b'0'..=b'9' => ffi::GHOSTTY_KEY_DIGIT_0 + i32::from(digit - b'0'),
+                b'`' => ffi::GHOSTTY_KEY_BACKQUOTE,
+                b'\\' => ffi::GHOSTTY_KEY_BACKSLASH,
+                b'[' => ffi::GHOSTTY_KEY_BRACKET_LEFT,
+                b']' => ffi::GHOSTTY_KEY_BRACKET_RIGHT,
+                b',' => ffi::GHOSTTY_KEY_COMMA,
+                b'=' => ffi::GHOSTTY_KEY_EQUAL,
+                b'-' => ffi::GHOSTTY_KEY_MINUS,
+                b'.' => ffi::GHOSTTY_KEY_PERIOD,
+                b'\'' => ffi::GHOSTTY_KEY_QUOTE,
+                b';' => ffi::GHOSTTY_KEY_SEMICOLON,
+                b'/' => ffi::GHOSTTY_KEY_SLASH,
+                _ => ffi::GHOSTTY_KEY_UNIDENTIFIED,
+            },
+            Key::Space => ffi::GHOSTTY_KEY_SPACE,
+            Key::Enter => ffi::GHOSTTY_KEY_ENTER,
+            Key::Tab => ffi::GHOSTTY_KEY_TAB,
+            Key::Backspace => ffi::GHOSTTY_KEY_BACKSPACE,
+            Key::Escape => ffi::GHOSTTY_KEY_ESCAPE,
+            Key::Up => ffi::GHOSTTY_KEY_ARROW_UP,
+            Key::Down => ffi::GHOSTTY_KEY_ARROW_DOWN,
+            Key::Left => ffi::GHOSTTY_KEY_ARROW_LEFT,
+            Key::Right => ffi::GHOSTTY_KEY_ARROW_RIGHT,
+            Key::Home => ffi::GHOSTTY_KEY_HOME,
+            Key::End => ffi::GHOSTTY_KEY_END,
+            Key::Insert => ffi::GHOSTTY_KEY_INSERT,
+            Key::Delete => ffi::GHOSTTY_KEY_DELETE,
+            Key::PageUp => ffi::GHOSTTY_KEY_PAGE_UP,
+            Key::PageDown => ffi::GHOSTTY_KEY_PAGE_DOWN,
+            Key::Function(number) => ffi::GHOSTTY_KEY_F1 + i32::from(number.saturating_sub(1)),
+        };
+        // SAFETY: the encoder and event handles are created and freed in this call, and
+        // `text` stays alive until encoding finishes because the event does not copy it.
+        unsafe {
+            let mut encoder: ffi::GhosttyKeyEncoder = std::ptr::null_mut();
+            if ffi::ghostty_key_encoder_new(std::ptr::null(), &mut encoder) != ffi::GHOSTTY_SUCCESS
+                || encoder.is_null()
+            {
+                return Vec::new();
+            }
+            let mut event: ffi::GhosttyKeyEvent = std::ptr::null_mut();
+            if ffi::ghostty_key_event_new(std::ptr::null(), &mut event) != ffi::GHOSTTY_SUCCESS
+                || event.is_null()
+            {
+                ffi::ghostty_key_encoder_free(encoder);
+                return Vec::new();
+            }
+            ffi::ghostty_key_encoder_setopt_from_terminal(encoder, self.handle);
+            ffi::ghostty_key_event_set_action(event, ffi::GHOSTTY_KEY_ACTION_PRESS);
+            ffi::ghostty_key_event_set_key(event, key_code);
+            let mods_bits = ffi::GhosttyMods::from(
+                u16::from(mods.shift) | (u16::from(mods.ctrl) << 1) | (u16::from(mods.alt) << 2),
+            );
+            ffi::ghostty_key_event_set_mods(event, mods_bits);
+            ffi::ghostty_key_event_set_utf8(
+                event,
+                if text.is_empty() {
+                    std::ptr::null()
+                } else {
+                    text.as_ptr().cast::<std::os::raw::c_char>()
+                },
+                text.len(),
+            );
+            ffi::ghostty_key_event_set_unshifted_codepoint(event, unshifted_codepoint);
+            let mut out = [0u8; 64];
+            let mut written = 0usize;
+            let mut result = ffi::ghostty_key_encoder_encode(
+                encoder,
+                event,
+                out.as_mut_ptr().cast::<std::os::raw::c_char>(),
+                out.len(),
+                &mut written,
+            );
+            let mut encoded = Vec::new();
+            if result == ffi::GHOSTTY_OUT_OF_SPACE && written > out.len() {
+                let mut dynamic = vec![0u8; written];
+                result = ffi::ghostty_key_encoder_encode(
+                    encoder,
+                    event,
+                    dynamic.as_mut_ptr().cast::<std::os::raw::c_char>(),
+                    dynamic.len(),
+                    &mut written,
+                );
+                if result == ffi::GHOSTTY_SUCCESS && written <= dynamic.len() {
+                    dynamic.truncate(written);
+                    encoded = dynamic;
+                }
+            } else if result == ffi::GHOSTTY_SUCCESS && written <= out.len() {
+                encoded.extend_from_slice(&out[..written]);
+            }
+            ffi::ghostty_key_event_free(event);
+            ffi::ghostty_key_encoder_free(encoder);
+            encoded
         }
     }
 
@@ -1758,6 +1899,86 @@ mod tests {
         other.feed(b"\x1b_Ga=T,f=100,i=9,q=2;AAAA\x1b\\");
         let snapshot = other.snapshot().expect("snapshot other");
         assert!(snapshot.images.is_empty());
+    }
+
+    #[test]
+    fn key_encoding_follows_terminal_keyboard_modes() {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        assert_eq!(
+            terminal.encode_key(Key::Enter, KeyMods::default(), b"", 0),
+            b"\r"
+        );
+        assert_eq!(
+            terminal.encode_key(
+                Key::Enter,
+                KeyMods {
+                    shift: true,
+                    ..KeyMods::default()
+                },
+                b"",
+                0,
+            ),
+            b"\x1b[27;2;13~"
+        );
+        assert_eq!(
+            terminal.encode_key(
+                Key::Char(b'c'),
+                KeyMods {
+                    ctrl: true,
+                    ..KeyMods::default()
+                },
+                b"c",
+                u32::from(b'c'),
+            ),
+            vec![0x03]
+        );
+
+        // Kitty keyboard protocol push enables CSI u encoding until popped.
+        terminal.feed(b"\x1b[>1u");
+        assert_eq!(
+            terminal.encode_key(
+                Key::Enter,
+                KeyMods {
+                    shift: true,
+                    ..KeyMods::default()
+                },
+                b"",
+                0,
+            ),
+            b"\x1b[13;2u"
+        );
+        assert_eq!(
+            terminal.encode_key(Key::Enter, KeyMods::default(), b"", 0),
+            b"\r"
+        );
+        terminal.feed(b"\x1b[<u");
+        assert_eq!(
+            terminal.encode_key(
+                Key::Enter,
+                KeyMods {
+                    shift: true,
+                    ..KeyMods::default()
+                },
+                b"",
+                0,
+            ),
+            b"\x1b[27;2;13~"
+        );
+
+        // xterm modifyOtherKeys=2 disambiguates modified backspace.
+        terminal.feed(b"\x1b[>4;2m");
+        assert_eq!(
+            terminal.encode_key(
+                Key::Backspace,
+                KeyMods {
+                    shift: true,
+                    ..KeyMods::default()
+                },
+                b"",
+                0,
+            ),
+            b"\x1b[27;2;127~"
+        );
     }
 
     #[test]

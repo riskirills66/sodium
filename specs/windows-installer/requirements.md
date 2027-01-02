@@ -20,7 +20,7 @@ artifacts with one command, `bun run build`.
 ### R1 — Standalone setup EXE
 
 WHEN a Windows user runs `dist\sodium-<version>-windows-x86_64-setup.exe`
-THE SYSTEM SHALL install `sodium.exe`, `sodium-gui.exe` and `sodiumd.exe` into
+THE SYSTEM SHALL install `sodium.exe`, `sodium-gui.exe` and `sodiumd-<version>.exe` into
 `%LOCALAPPDATA%\Programs\sodium` without requiring administrator rights, Bun, Node or PowerShell.
 
 ### R2 — User PATH entry
@@ -50,7 +50,9 @@ shortcut or uninstall entry.
 ### R6 — Running files during update
 
 WHEN files in the install directory are in use during setup
-THE SYSTEM SHALL ask the user to close them before replacing files.
+THE SYSTEM SHALL ask the user to close running client windows before replacing client binaries,
+without stopping a live session host or an older running daemon, so active sessions and panes
+survive the update.
 
 ### R7 — Uninstall cleanup and config
 

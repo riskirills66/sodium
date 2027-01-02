@@ -54,6 +54,7 @@ pub async fn start_local_daemon(endpoint: &Path) -> Result<transport::Stream, Cl
     };
     let mut command = Command::new(&program);
     command
+        .env(sodium_core::host::AUTOSTART_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(daemon_stderr)
@@ -158,18 +159,22 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Path to the `sodiumd` binary next to the running executable.
+/// Path to the `sodiumd` binary next to the running executable. Installed updates keep a
+/// versioned daemon file alongside the stable launcher so an older running daemon is not replaced.
 pub fn daemon_program() -> Result<PathBuf, CliError> {
     let current = std::env::current_exe()
         .map_err(|error| CliError::target(format!("daemon did not start: {error}")))?;
-    let name = if cfg!(windows) {
-        "sodiumd.exe"
-    } else {
-        "sodiumd"
-    };
-    Ok(current
-        .parent()
-        .map(|parent| parent.join(name))
+    let parent = current.parent();
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    if let Some(parent) = parent {
+        let versioned = parent.join(format!("sodiumd-{}{suffix}", env!("CARGO_PKG_VERSION")));
+        if versioned.is_file() {
+            return Ok(versioned);
+        }
+    }
+    let name = format!("sodiumd{suffix}");
+    Ok(parent
+        .map(|parent| parent.join(&name))
         .unwrap_or_else(|| PathBuf::from(name)))
 }
 

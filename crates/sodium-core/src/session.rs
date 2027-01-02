@@ -10,8 +10,8 @@ use tokio::sync::Notify;
 
 use sodium_ghostty_sys::InitError;
 use sodium_proto::{
-    CellMetrics, CopyModeAction, MouseEvent, MouseTracking, PaneResizeDirection, PaneSwapDirection,
-    PaneView, ViewportMetrics,
+    CellMetrics, CopyModeAction, KeyCode, Mods, MouseEvent, MouseTracking, PaneResizeDirection,
+    PaneSwapDirection, PaneView, ViewportMetrics,
 };
 
 use crate::compositor::{
@@ -34,6 +34,14 @@ pub const DEFAULT_SESSION: &str = "default";
 pub const MAX_SESSION_NAME_LEN: usize = 64;
 const MAX_PUMP_BYTES_PER_CYCLE: usize = 64 * 1024;
 const MAX_PUMP_CHUNKS_PER_CYCLE: usize = 64;
+
+/// Result of clicking the composed grid for one viewer's active tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridClick {
+    Unchanged,
+    FocusChanged,
+    TabSelected(usize),
+}
 
 /// Direction for spatial pane focus movement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,7 +485,7 @@ pub struct Session {
     tabs_position: TabsPosition,
     factory: PaneFactory,
     status: Arc<StatusEngine>,
-    status_line: StatusLine,
+    status_lines: Vec<StatusLine>,
     dim_unfocused: bool,
     border_lines: BorderLines,
     pane_active_border: Option<Rgb>,
@@ -508,9 +516,31 @@ impl Session {
         self.tabs.len()
     }
 
-    /// Zero-based active tab index.
+    /// Zero-based default/headless active tab index.
     pub fn active_tab_index(&self) -> usize {
         self.active_tab
+    }
+
+    /// Temporarily run `f` with `tab` as the active tab, restoring the default afterward.
+    pub fn with_tab<R>(&mut self, tab: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = self.begin_tab(tab);
+        let result = f(self);
+        self.end_tab(previous);
+        result
+    }
+
+    fn begin_tab(&mut self, tab: usize) -> usize {
+        let previous = self.active_tab;
+        if !self.tabs.is_empty() {
+            self.active_tab = tab.min(self.tabs.len() - 1);
+        }
+        previous
+    }
+
+    fn end_tab(&mut self, previous: usize) {
+        if !self.tabs.is_empty() {
+            self.active_tab = previous.min(self.tabs.len() - 1);
+        }
     }
 
     pub fn tabs(&self) -> &[Tab] {
@@ -550,30 +580,48 @@ impl Session {
     }
 
     pub fn status_context(&self) -> StatusContext {
-        let tab = &self.tabs[self.active_tab];
-        let pane = self.active_pane();
+        self.status_context_for(self.active_tab)
+    }
+
+    pub fn status_context_for(&self, tab_index: usize) -> StatusContext {
+        let index = tab_index.min(self.tabs.len().saturating_sub(1));
+        let tab = &self.tabs[index];
+        let pane = self.panes.get(&tab.focused_pane_id());
         StatusContext {
             session: self.name.clone(),
-            tab_index: self.active_tab as u16 + 1,
+            tab_index: index as u16 + 1,
             tab_title: tab.effective_title().to_string(),
-            cwd: pane.resolved_cwd(),
+            cwd: pane.and_then(|pane| pane.resolved_cwd()),
             user: current_user(),
             host: current_host(),
         }
     }
 
-    /// Recompute the configured status row and automatic tab titles; true when either changed.
+    pub fn status_line_for(&self, tab_index: usize) -> StatusLine {
+        self.status_lines
+            .get(tab_index)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Recompute the configured status rows and automatic tab titles; true when either changed.
     pub fn refresh_status(&mut self) -> bool {
         let titles_changed = self.refresh_auto_titles();
         let titles = self.tab_titles();
-        let ctx = self.status_context();
-        let line = self.status.render_with_tabs(&ctx, &titles);
-        if line != self.status_line {
-            self.status_line = line;
-            true
-        } else {
-            titles_changed
+        if self.status_lines.len() != self.tabs.len() {
+            self.status_lines
+                .resize(self.tabs.len(), StatusLine::default());
         }
+        let mut line_changed = false;
+        for index in 0..self.tabs.len() {
+            let ctx = self.status_context_for(index);
+            let line = self.status.render_with_tabs(&ctx, &titles);
+            if line != self.status_lines[index] {
+                self.status_lines[index] = line;
+                line_changed = true;
+            }
+        }
+        line_changed || titles_changed
     }
 
     fn refresh_auto_titles(&mut self) -> bool {
@@ -721,10 +769,13 @@ impl Session {
             .expect("active tab's focused pane must exist")
     }
 
-    /// Recompute pane rectangles and resize each pane's terminal and PTY (R68).
-    fn sync_active_tab_sizes(&mut self) -> Result<(), SessionError> {
+    /// Recompute pane rectangles and resize each pane's terminal and PTY for one tab (R68).
+    fn sync_tab_sizes(&mut self, tab_index: usize) -> Result<(), SessionError> {
+        let Some(tab) = self.tabs.get(tab_index) else {
+            return Ok(());
+        };
         let area = self.content_rect();
-        let geometry = self.tabs[self.active_tab].geometry(area);
+        let geometry = tab.geometry(area);
         let (cell_w_px, cell_h_px) = self.cell_metrics.pixels();
         for pane_rect in geometry.panes {
             if pane_rect.rect.is_empty() {
@@ -741,6 +792,17 @@ impl Session {
             )?;
             pane.pty
                 .resize(pane_rect.rect.width, pane_rect.rect.height)?;
+        }
+        Ok(())
+    }
+
+    fn sync_active_tab_sizes(&mut self) -> Result<(), SessionError> {
+        self.sync_tab_sizes(self.active_tab)
+    }
+
+    fn sync_all_tab_sizes(&mut self) -> Result<(), SessionError> {
+        for index in 0..self.tabs.len() {
+            self.sync_tab_sizes(index)?;
         }
         Ok(())
     }
@@ -794,7 +856,7 @@ impl Session {
         if changed {
             self.bump_view();
         }
-        self.sync_active_tab_sizes()
+        self.sync_all_tab_sizes()
     }
 
     pub fn set_tabs_position(&mut self, position: TabsPosition) -> Result<(), SessionError> {
@@ -802,7 +864,7 @@ impl Session {
             self.tabs_position = position;
             self.bump_view();
         }
-        self.sync_active_tab_sizes()
+        self.sync_all_tab_sizes()
     }
 
     pub async fn pump_once(&mut self) -> bool {
@@ -813,12 +875,46 @@ impl Session {
         self.active_pane_mut().write_input(bytes).await
     }
 
+    pub async fn write_input_for_tab(
+        &mut self,
+        tab: usize,
+        bytes: &[u8],
+    ) -> Result<(), SessionError> {
+        let previous = self.begin_tab(tab);
+        let result = self.write_input(bytes).await;
+        self.end_tab(previous);
+        result
+    }
+
+    pub async fn key_input_for_tab(
+        &mut self,
+        tab: usize,
+        mods: Mods,
+        key: KeyCode,
+    ) -> Result<(), SessionError> {
+        let previous = self.begin_tab(tab);
+        let result = {
+            let pane = self.active_pane_mut();
+            let bytes = pane.terminal().encode_key(mods, key);
+            pane.write_input(&bytes).await
+        };
+        self.end_tab(previous);
+        result
+    }
+
     /// Paste text into the focused pane, framing it as bracketed paste when the terminal
     /// requested that mode.
     pub async fn paste_text(&mut self, text: &str) -> Result<(), SessionError> {
         let pane = self.active_pane_mut();
         let bytes = crate::keymap::bypass_paste(text.as_bytes(), pane.terminal.bracketed_paste());
         pane.write_input(&bytes).await
+    }
+
+    pub async fn paste_text_for_tab(&mut self, tab: usize, text: &str) -> Result<(), SessionError> {
+        let previous = self.begin_tab(tab);
+        let result = self.paste_text(text).await;
+        self.end_tab(previous);
+        result
     }
 
     /// Paste one or more local paths into the focused pane as shell-quoted arguments.
@@ -836,16 +932,28 @@ impl Session {
         pane.write_input(&bytes).await
     }
 
+    pub async fn paste_paths_for_tab(
+        &mut self,
+        tab: usize,
+        paths: &[String],
+    ) -> Result<(), SessionError> {
+        let previous = self.begin_tab(tab);
+        let result = self.paste_paths(paths).await;
+        self.end_tab(previous);
+        result
+    }
+
     /// Handle a composed-grid click: select the status-row tab under the cell, otherwise focus the pane containing it.
     pub fn click_grid_at(&mut self, row: u16, col: u16) -> Result<bool, SessionError> {
         if compositor::tab_bar_row(self.grid_rows, self.tabs_position) == Some(row) {
             let titles = self.tab_titles();
+            let status = self.status_line_for(self.active_tab);
             let Some(index) = compositor::status_bar_tab_at(
                 self.grid_cols,
                 self.tabs.len(),
                 self.active_tab,
                 &titles,
-                &self.status_line,
+                &status,
                 col,
             ) else {
                 return Ok(false);
@@ -857,6 +965,41 @@ impl Session {
             return Ok(true);
         }
         self.focus_pane_at(row, col)
+    }
+
+    /// Grid click for a viewer's tab: tab-row clicks select only that viewer's tab.
+    pub fn click_grid_at_for_viewer(
+        &mut self,
+        tab: usize,
+        row: u16,
+        col: u16,
+    ) -> Result<GridClick, SessionError> {
+        let tab = tab.min(self.tabs.len().saturating_sub(1));
+        if compositor::tab_bar_row(self.grid_rows, self.tabs_position) == Some(row) {
+            let titles = self.tab_titles();
+            let status = self.status_line_for(tab);
+            let Some(index) = compositor::status_bar_tab_at(
+                self.grid_cols,
+                self.tabs.len(),
+                tab,
+                &titles,
+                &status,
+                col,
+            ) else {
+                return Ok(GridClick::Unchanged);
+            };
+            if index == tab || index >= self.tabs.len() {
+                return Ok(GridClick::Unchanged);
+            }
+            self.activate_viewer_tab(index as u16 + 1)?;
+            return Ok(GridClick::TabSelected(index));
+        }
+        let changed = self.with_tab(tab, |session| session.focus_pane_at(row, col))?;
+        Ok(if changed {
+            GridClick::FocusChanged
+        } else {
+            GridClick::Unchanged
+        })
     }
 
     /// Move focus to the pane containing a composed-grid cell. Returns whether focus changed.
@@ -924,6 +1067,17 @@ impl Session {
     }
 
     /// Encode and deliver a mouse event to the focused pane when it enabled mouse reporting.
+    pub async fn mouse_input_for_tab(
+        &mut self,
+        tab: usize,
+        event: MouseEvent,
+    ) -> Result<(), SessionError> {
+        let previous = self.begin_tab(tab);
+        let result = self.mouse_input(event).await;
+        self.end_tab(previous);
+        result
+    }
+
     pub async fn mouse_input(&mut self, event: MouseEvent) -> Result<(), SessionError> {
         let MouseEvent {
             action,
@@ -1336,7 +1490,7 @@ impl Session {
         let options = ComposeOptions {
             dim_unfocused: self.dim_unfocused,
             tab_titles: self.tab_titles(),
-            status: self.status_line.clone(),
+            status: self.status_line_for(self.active_tab),
             border_lines: self.border_lines,
             pane_active_border: self.pane_active_border,
         };
@@ -1550,6 +1704,15 @@ impl Session {
         Ok(self.active_pane_id())
     }
 
+    /// Select a viewer's tab without bumping the shared view epoch; only that viewer resets
+    /// scroll/copy state, and the tab also becomes the default for new viewers/headless control.
+    pub fn activate_viewer_tab(&mut self, index: u16) -> Result<u32, SessionError> {
+        let index = self.validate_tab_index(index)?;
+        self.active_tab = index;
+        self.sync_active_tab_sizes()?;
+        Ok(self.active_pane_id())
+    }
+
     fn validate_tab_index(&self, index: u16) -> Result<usize, SessionError> {
         if index == 0 || index as usize > self.tabs.len() {
             return Err(SessionError::TabNotFound {
@@ -1607,9 +1770,7 @@ impl Session {
         self.push_graphics_removes(removes);
         match remaining {
             Some(focused_pane) => {
-                if tab_index == self.active_tab {
-                    self.sync_active_tab_sizes()?;
-                }
+                self.sync_tab_sizes(tab_index)?;
                 self.refresh_status();
                 self.bump_view();
                 Ok(CloseOutcome::PaneClosed { focused_pane })
@@ -1860,7 +2021,7 @@ impl SessionManager {
             tabs_position: TabsPosition::Top,
             factory: self.factory.clone(),
             status: self.status.clone(),
-            status_line: StatusLine::default(),
+            status_lines: Vec::new(),
             dim_unfocused: self.dim_unfocused,
             border_lines: self.border_lines,
             pane_active_border: self.pane_active_border,
@@ -1916,6 +2077,16 @@ impl SessionManager {
         line: &str,
     ) -> Result<crate::command::CommandReply, String> {
         crate::command::dispatch(self, session, line)
+    }
+
+    /// Execute a command line for an attached viewer's active zero-based tab.
+    pub fn dispatch_viewer_command(
+        &mut self,
+        session: &str,
+        line: &str,
+        viewer_tab: usize,
+    ) -> Result<crate::command::CommandReply, String> {
+        crate::command::dispatch_for_viewer(self, session, line, viewer_tab)
     }
 
     /// Release one attached viewer while keeping the session's processes alive (R9).
@@ -3668,7 +3839,7 @@ mod tests {
             tabs_position: TabsPosition::Top,
             factory,
             status: StatusEngine::default_engine(),
-            status_line: StatusLine::default(),
+            status_lines: Vec::new(),
             dim_unfocused: true,
             border_lines: BorderLines::Single,
             pane_active_border: None,

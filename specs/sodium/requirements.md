@@ -37,12 +37,12 @@ capture terminal output without opening a window or a TUI.
 - **Not agentic.** `sodium` is not an "agentic terminal multiplexer"; never describe it that way.
   No AI agents, agent orchestration, prompt/chat panes, workflow dashboards, plugin marketplaces or
   cloud accounts.
-- **Resume is normal while the server lives.** While the session owner still holds the session's
-  processes, reattaching resumes it as usual: the same tabs, live panes, scrollback and terminal
-  contents are there.
-- **No resurrect after restart or reboot.** Once a daemon/server restart or a machine reboot has
-  ended those processes, nothing is restored from disk and attaching the session name starts a
-  fresh session.
+- **Resume is normal while the session host lives.** While the session host still holds the
+  session's processes, reattaching resumes it as usual: the same tabs, live panes, scrollback and
+  terminal contents are there. Restarting the public `sodiumd` frontend preserves the live host.
+- **No resurrect after restart or reboot.** Once the session host exits/restarts or a machine
+  reboot has ended those processes, nothing is restored from disk and attaching the session name
+  starts a fresh session.
 - **Kitty-like native window.** The native client is a plain OS window with only the platform's
   native title bar; no custom header bars, toolbars, sidebars or client-drawn window controls.
   Setting `chrome.enabled` to false hides the title bar, border and controls. The TUI client has no
@@ -70,19 +70,21 @@ a later attach resumes them unchanged.
 ### R4 — Resize follows the client
 
 WHEN the attached client's window or terminal changes size
-THE SYSTEM SHALL resize the active tab's panes and make each pane's new size visible to its running
-program.
+THE SYSTEM SHALL resize the panes of every tab to the grid and make each pane's new size visible
+to its running program.
 
 ### R5 — New tab
 
 WHEN the user requests a new tab
 THE SYSTEM SHALL create a tab containing one pane running the resolved shell, add it to the tab
-bar, make it active, and leave other tabs' panes running.
+bar, make it the requesting viewer's active tab (and the session default), and leave other tabs'
+panes running.
 
 ### R6 — Select tab
 
 WHEN the user selects a tab
-THE SYSTEM SHALL make it active and display its pane layout with the tab's focused pane.
+THE SYSTEM SHALL make it active for that viewer and display its pane layout with the tab's
+focused pane; other viewers keep their own active tabs.
 
 ### R7 — Close tab
 
@@ -118,8 +120,9 @@ THE SYSTEM SHALL NOT collect or transmit telemetry or usage data.
 
 WHEN a viewer attaches to a session that already has attached viewers
 THE SYSTEM SHALL attach it to the same session alongside them and keep every existing viewer
-attached, sharing tabs, active tab, panes, focus and terminal contents; the grid follows the most
-recently active viewer's window size and each viewer has its own scrollback view (see
+attached, sharing tabs, pane layouts/focus and terminal contents; each viewer keeps its own active
+tab and scrollback view, the grid follows the most recently active viewer's window size, and
+selecting/creating/closing tabs changes only the requesting viewer's active tab (see
 `specs/multi-client-attach`).
 
 ### R13 — TUI attach
@@ -319,10 +322,11 @@ THE SYSTEM SHALL discard that key and return to normal input.
 
 ### R47 — No resurrection after restart or reboot
 
-IF a daemon/server restart or machine reboot has ended the session's processes
+IF a session-host restart or machine reboot has ended the session's processes
 THEN THE SYSTEM SHALL NOT restore its tabs, processes, layouts, scrollback or terminal contents
 from disk, and a later attach with the same session name SHALL create a fresh session and start its
-first new tab.
+first new tab. Restarting or replacing the public `sodiumd` frontend SHALL preserve the live
+session host and its sessions.
 
 ### R48 — Headless CLI control
 
@@ -369,8 +373,8 @@ its stable pane id without attaching.
 ### R55 — Pane select
 
 WHEN the user runs `sodium pane select <session> <pane-id>`
-THE SYSTEM SHALL select the tab containing that pane, focus the pane and, if a client is attached,
-show it.
+THE SYSTEM SHALL select the tab containing that pane as the session default and focus the pane;
+attached viewers on that tab see the focus change and other viewers keep their own active tab.
 
 ### R56 — Pane close
 
@@ -395,8 +399,9 @@ applying the client keymap.
 ### R59 — Pane key
 
 WHEN the user runs `sodium pane key <session> [--pane <pane-id>] <key>`
-THE SYSTEM SHALL encode that single key or chord using the active terminal modes and write it to
-the target pane without applying the client keymap.
+THE SYSTEM SHALL encode that single key or chord using the active terminal modes (cursor-key mode,
+xterm modifyOtherKeys and Kitty keyboard protocol flags) and write it to the target pane without
+applying the client keymap.
 
 ### R60 — Pane capture
 
@@ -467,25 +472,28 @@ unchanged.
 ### R70 — Tab list
 
 WHEN the user runs `sodium tab list <session>`
-THE SYSTEM SHALL print one line per tab with its 1-based index, whether it is active and its pane
-count.
+THE SYSTEM SHALL print one line per tab with its 1-based index, whether it is the session default
+active tab and its pane count.
 
 ### R71 — Tab new
 
 WHEN the user runs `sodium tab new <session>`
-THE SYSTEM SHALL create a tab with one pane running the resolved shell, make it active and print
-the tab index and new pane id separated by a tab.
+THE SYSTEM SHALL create a tab with one pane running the resolved shell, make it the session
+default and print the tab index and new pane id separated by a tab; existing viewers keep their
+own active tabs.
 
 ### R72 — Tab select
 
 WHEN the user runs `sodium tab select <session> <index>`
-THE SYSTEM SHALL make that tab active and show its focused pane to any attached client.
+THE SYSTEM SHALL make that tab the session default for new viewers and headless commands; existing
+attached viewers keep their own active tabs.
 
 ### R73 — Tab close
 
 WHEN the user runs `sodium tab close <session> <index>`
-THE SYSTEM SHALL close that tab and all its panes as in R7; WHEN it was the last tab THE SYSTEM
-SHALL end the session and disconnect any attached client.
+THE SYSTEM SHALL close that tab and all its panes as in R7, remapping every viewer's tab index
+(viewers on the closed tab move to a remaining tab); WHEN it was the last tab THE SYSTEM SHALL end
+the session and disconnect any attached client.
 
 ### R74 — Session name validation
 
@@ -604,8 +612,8 @@ leave all running settings unchanged.
 | describing or marketing sodium as an agentic terminal multiplexer | the product is simple and capable, not an agent harness |
 | sidebars, drawers, separate status bars/HUD, dashboards, session badges, a persistent session list | the brief requires zero session indicators; sessions are addressed by name; configured widgets live only in the single cell status/tab row |
 | local file upload | local drops, file-list pastes and pasted clipboard images insert shell-quoted local paths (R88); only remote SSH targets upload (R21) |
-| independent per-viewer active tab/window (grouped sessions) | viewers of one session share its state; separate views are separate sessions. Multiple viewers of one session are supported per `specs/multi-client-attach` |
-| session resurrection after a daemon/server restart or machine reboot | that restart or reboot ends the processes; no tabs, processes, layouts, scrollback or terminal contents are restored from disk (R47) |
+| independent per-viewer pane layout or terminal state | viewers share tabs, pane layouts and terminal contents; only each viewer's active tab and scrollback view are independent (`specs/multi-client-attach`) |
+| session resurrection after a session-host restart or machine reboot | that restart or reboot ends the processes; no tabs, processes, layouts, scrollback or terminal contents are restored from disk (R47) |
 | manual split-direction commands | panes auto-split BSP-style from the single new-pane action; tiled pane `resize-pane`/`swap-pane` are specified in `specs/pane-resize-swap`, and zoom/floating panes in `specs/pane-zoom-floating` |
 | starting a pane without its shell (`pane new -- command`) | panes run the resolved shell; commands are sent with `pane run` |
 | controlling arbitrary connected apps or a plugin automation API like Rex app control | sodium commands only its own sessions, panes and processes; local Lua plugins are user scripts under the config directory, not an app-automation platform or marketplace |
@@ -632,7 +640,7 @@ leave all running settings unchanged.
 | What happens on closing the last tab? | the session ends | decided |
 | Are upload paths shell-escaped per shell? | yes, by the resolved shell family | decided: yes |
 | What does resume do while the server still has the processes? | normal reattach: the same tabs, live panes, scrollback and terminal contents | decided: normal resume |
-| Does “resume” restore sessions after a daemon/server restart or machine reboot? | no — those processes are gone and sessions are not resurrected from disk | decided: no resurrection |
+| Does “resume” restore sessions after a session-host restart or machine reboot? | no — those processes are gone and sessions are not resurrected from disk; restarting the public daemon frontend preserves the live session host | decided: no resurrection |
 | Should sodium be described as an agentic terminal multiplexer? | no — never use “agentic” in docs, strings or descriptions | decided: no |
 | Are pane and tab different things? | yes — a tab holds an auto-tiled layout of one or more panes; CLI targets panes by stable pane id and tabs by 1-based index | decided |
 | How does one new-pane action place the pane? | split the focused pane; new pane goes right if the focused pane is at least as wide as tall, otherwise below; equal split; new pane focused | decided |

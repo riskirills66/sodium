@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sodium_proto::{ControlAction, ControlValue, KeyCode, Mods, PaneInfo, SessionInfo, TabInfo};
 
 use crate::session::{Session, SessionError, SessionManager};
-use crate::terminal::{self, CaptureError};
+use crate::terminal::CaptureError;
 
 /// Largest accepted `pane capture --lines` value (R79).
 pub const MAX_CAPTURE_LINES: u32 = 10_000;
@@ -52,6 +52,8 @@ pub struct ControlOutcome {
     pub ended_session: Option<String>,
     pub renamed_session: Option<(String, String)>,
     pub reload_config: bool,
+    /// `(removed_zero_based_tab, remaining_tab_count)` after a tab was closed.
+    pub closed_tab: Option<(usize, usize)>,
 }
 
 impl ControlOutcome {
@@ -61,6 +63,7 @@ impl ControlOutcome {
             ended_session: None,
             renamed_session: None,
             reload_config: false,
+            closed_tab: None,
         }
     }
 }
@@ -116,6 +119,7 @@ impl ControlCore {
                     ended_session: Some(name),
                     renamed_session: None,
                     reload_config: false,
+                    closed_tab: None,
                 })
             }
             ControlAction::TabList { session } => {
@@ -144,12 +148,17 @@ impl ControlCore {
             }
             ControlAction::TabClose { session, index } => {
                 let outcome = manager.close_tab(&session, index)?;
+                let closed_tab = (outcome == crate::session::CloseOutcome::TabClosed).then(|| {
+                    let count = manager.session(&session).map_or(0, |s| s.tab_count());
+                    (index.saturating_sub(1) as usize, count)
+                });
                 Ok(ControlOutcome {
                     value: ControlValue::None,
                     ended_session: (outcome == crate::session::CloseOutcome::SessionEnded)
                         .then_some(session.clone()),
                     renamed_session: None,
                     reload_config: false,
+                    closed_tab,
                 })
             }
             ControlAction::PaneList { session } => {
@@ -192,13 +201,25 @@ impl ControlCore {
                 Ok(ControlOutcome::value(ControlValue::None))
             }
             ControlAction::PaneClose { session, pane } => {
+                let closed_tab_index = session_ref(&manager, &session)?
+                    .tabs()
+                    .iter()
+                    .position(|tab| tab.contains_pane(pane));
                 let outcome = manager.close_pane(&session, pane)?;
+                let closed_tab = match (outcome, closed_tab_index) {
+                    (crate::session::CloseOutcome::TabClosed, Some(index)) => {
+                        let count = manager.session(&session).map_or(0, |s| s.tab_count());
+                        Some((index, count))
+                    }
+                    _ => None,
+                };
                 Ok(ControlOutcome {
                     value: ControlValue::None,
                     ended_session: (outcome == crate::session::CloseOutcome::SessionEnded)
                         .then_some(session.clone()),
                     renamed_session: None,
                     reload_config: false,
+                    closed_tab,
                 })
             }
             ControlAction::PaneInput {
@@ -223,12 +244,11 @@ impl ControlCore {
             } => {
                 let session = session_mut(&mut manager, &session)?;
                 let pane_id = resolve_pane(session, pane)?;
-                let application_cursor_keys = session
+                let bytes = session
                     .pane(pane_id)
                     .expect("resolved pane exists")
                     .terminal()
-                    .application_cursor_keys();
-                let bytes = terminal::encode_key(mods, key, application_cursor_keys);
+                    .encode_key(mods, key);
                 session
                     .pane_mut(pane_id)
                     .expect("resolved pane exists")
@@ -275,6 +295,7 @@ impl ControlCore {
                     ended_session: None,
                     renamed_session: Some((name, new_name)),
                     reload_config: false,
+                    closed_tab: None,
                 })
             }
             ControlAction::TabRename {
@@ -312,6 +333,7 @@ impl ControlCore {
                     ended_session: reply.ended_session,
                     renamed_session: reply.renamed_session,
                     reload_config: reply.reload_config,
+                    closed_tab: reply.closed_tab,
                 })
             }
         }
@@ -989,16 +1011,10 @@ mod tests {
         assert_eq!(mods, Mods::default());
         assert_eq!(key, KeyCode::Up);
         assert!(parse_key_chord("ctrl+").is_err());
+        let state = crate::terminal::TerminalState::new(80, 24).expect("terminal");
+        assert_eq!(state.encode_key(Mods::default(), KeyCode::Up), b"\x1b[A");
         assert_eq!(
-            terminal::encode_key(Mods::default(), KeyCode::Up, false),
-            b"\x1b[A"
-        );
-        assert_eq!(
-            terminal::encode_key(Mods::default(), KeyCode::Up, true),
-            b"\x1bOA"
-        );
-        assert_eq!(
-            terminal::encode_key(Mods::CTRL, KeyCode::Char(b'c'), false),
+            state.encode_key(Mods::CTRL, KeyCode::Char(b'c')),
             vec![0x03]
         );
     }

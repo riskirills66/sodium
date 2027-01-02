@@ -1,11 +1,10 @@
 //! End-to-end CLI lifecycle tests against the real `sodium` and `sodiumd` binaries.
 
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 #[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
-use std::process::{Command, Output};
-#[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TestEnv {
@@ -74,6 +73,23 @@ impl TestEnv {
             PathBuf::new()
         }
     }
+
+    fn endpoint(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            self.socket_path()
+        }
+        #[cfg(windows)]
+        {
+            let user = self
+                .vars
+                .iter()
+                .find(|(key, _)| key == "USERNAME")
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("user");
+            PathBuf::from(format!(r"\\.\pipe\sodium-{user}"))
+        }
+    }
 }
 
 impl Drop for TestEnv {
@@ -89,6 +105,49 @@ fn sodium(env: &TestEnv, args: &[&str]) -> Output {
         command.env(key, value);
     }
     command.output().expect("run sodium")
+}
+
+fn spawn_frontend(env: &TestEnv) -> std::process::Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sodiumd"));
+    for (key, value) in &env.vars {
+        command.env(key, value);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sodiumd")
+}
+
+async fn wait_endpoint(endpoint: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if sodium_core::transport::connect(endpoint).await.is_ok() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon endpoint {} did not start",
+            endpoint.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn wait_child_exit(child: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().expect("poll frontend").is_some() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn ok(env: &TestEnv, args: &[&str]) -> String {
@@ -140,6 +199,58 @@ fn headless_lifecycle_auto_starts_and_stops_daemon() {
     assert_eq!(ok(&env, &["session", "kill", &session]), "");
     #[cfg(unix)]
     wait_until_removed(&env.socket_path(), Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_survive_frontend_restart() {
+    let env = test_env("restart");
+    let endpoint = env.endpoint();
+
+    let mut first = spawn_frontend(&env);
+    wait_endpoint(&endpoint).await;
+    assert_eq!(ok(&env, &["session", "new", "persist"]), "");
+    let before = ok(&env, &["pane", "list", "persist"]);
+    assert!(before.starts_with("1\t1\tfocused\t"), "{before}");
+    assert_eq!(
+        ok(&env, &["pane", "run", "persist", "--", "echo survives"]),
+        ""
+    );
+
+    // Replacing the public daemon frontend leaves the session host and its process alive.
+    first.kill().expect("kill frontend");
+    let _ = first.wait();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while sodium_core::transport::connect(&endpoint).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let mut second = spawn_frontend(&env);
+    wait_endpoint(&endpoint).await;
+    assert_eq!(ok(&env, &["session", "list"]), "persist\t1\t0\n");
+    let after = ok(&env, &["pane", "list", "persist"]);
+    assert_eq!(
+        before, after,
+        "pane/process changed across frontend restart"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let captured = ok(&env, &["pane", "capture", "persist", "--lines", "20"]);
+        if captured.contains("survives") || std::time::Instant::now() >= deadline {
+            assert!(captured.contains("survives"), "capture: {captured}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert_eq!(ok(&env, &["session", "kill", "persist"]), "");
+    wait_child_exit(&mut second);
+    if first.try_wait().ok().flatten().is_none() {
+        let _ = first.kill();
+        let _ = first.wait();
+    }
 }
 
 #[test]

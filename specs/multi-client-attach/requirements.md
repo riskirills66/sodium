@@ -22,16 +22,19 @@ which hides it.
 WHEN a viewer attaches to a session name that already has one or more attached viewers
 THE SYSTEM SHALL attach the new viewer to the same session and keep every existing viewer attached.
 
-### R2 — Shared displayed state
+### R2 — Shared tabs, per-viewer active tab
 
 WHILE several viewers are attached to one session
-THE SYSTEM SHALL show every viewer the same tabs, tab order, active tab, pane layout, focused pane
-and terminal contents.
+THE SYSTEM SHALL show every viewer the same tabs, tab order, per-tab pane layout, focused pane and
+terminal contents, while each viewer keeps its own active tab: changing tabs in one viewer (select,
+next/prev, new tab, or a status-row click) SHALL leave every other viewer on its tab. New viewers
+SHALL open the session default tab (the last tab activated by a viewer or selected by control).
 
 ### R3 — Shared input
 
 WHEN any viewer sends keys, paste, mouse input or a command
-THE SYSTEM SHALL apply it to the session once and show the result to every attached viewer.
+THE SYSTEM SHALL apply it to the focused pane of that viewer's active tab once and show the result
+in every viewer displaying that tab.
 
 ### R4 — Grid sized to the latest active viewer, shown undistorted
 
@@ -108,8 +111,10 @@ where it was.
 
 ### R16 — View changes reset scroll
 
-WHEN the session's active tab or focused pane changes, or the session grid is resized
-THE SYSTEM SHALL return every viewer's scrollback view to the live bottom.
+WHEN a viewer changes its own active tab
+THE SYSTEM SHALL return only that viewer's scrollback view to the live bottom; WHEN a shared
+focused pane/tab layout changes, a shared tab closes, or the session grid is resized, THE SYSTEM
+SHALL return every affected viewer's scrollback view to the live bottom.
 
 ### R17 — Scroll is clamped
 
@@ -150,10 +155,10 @@ THE SYSTEM SHALL create a new session with one tab and one pane and attach the v
 
 | Not doing | Because |
 |---|---|
-| per-viewer independent active tab/window (tmux grouped sessions) | shared session state is the requested tmux behaviour; separate views are separate sessions |
+| per-viewer pane layout, focus or terminal buffer | tabs/panes/terminals are shared; only the active tab and scrollback view are per viewer |
 | take-over / kick on attach | the user explicitly rejected kicking the previous viewer; attaching never removes anyone |
 | configurable size policy (`window-size`-style setting) | one fixed policy (latest active viewer) chosen for now; add a setting only when asked |
-| viewer list, badges, dashboards or extra chrome | product stance: no clutter beyond the existing status/tab row |
+| viewer list, badges, dashboards or extra chrome | product stance: no clutter beyond the existing status/tab row; each viewer renders its own active-tab highlight in that row |
 | daemon-side copy mode, selection or searchable scrollback | only the per-viewer scroll position is requested; selection stays client-local |
 | session persistence or resurrection | daemon state stays in memory |
 

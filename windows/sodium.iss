@@ -49,7 +49,8 @@ CloseApplications=yes
 RestartApplications=no
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\*"; Excludes: "sodiumd.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\sodiumd.exe"; DestDir: "{app}"; DestName: "sodiumd-{#AppVersion}.exe"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\sodium"; Filename: "{app}\sodium-gui.exe"; WorkingDir: "{%USERPROFILE}"; IconFilename: "{app}\sodium.ico"; Comment: "sodium terminal multiplexer"

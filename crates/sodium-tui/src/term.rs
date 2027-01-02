@@ -2,10 +2,12 @@
 
 use std::io::{self, Write};
 
-/// Enter the alternate screen, hide the host cursor and enable bracketed paste.
-pub const ENTER_SEQUENCE: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?2004h";
-/// Disable bracketed paste, show the host cursor and leave the alternate screen.
-pub const LEAVE_SEQUENCE: &[u8] = b"\x1b[?2004l\x1b[?25h\x1b[?1049l";
+/// Enter the alternate screen, hide the host cursor, enable bracketed paste and push the
+/// Kitty keyboard protocol's disambiguate flag so modified Enter/Tab/Escape chords reach us.
+pub const ENTER_SEQUENCE: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[>1u";
+/// Pop the Kitty keyboard flags, disable bracketed paste, show the host cursor and leave the
+/// alternate screen (flags pop before leaving so the alt-screen stack is the one restored).
+pub const LEAVE_SEQUENCE: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[?25h\x1b[?1049l";
 
 /// A character-cell terminal size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,9 +458,15 @@ mod tests {
         let mut guard = TermGuard::passive(Vec::new());
         guard.write_all(b"frame").expect("write frame");
         guard.restore().expect("restore");
-        assert_eq!(guard.writer(), b"frame\x1b[?2004l\x1b[?25h\x1b[?1049l");
+        assert_eq!(
+            guard.writer(),
+            b"frame\x1b[<u\x1b[?2004l\x1b[?25h\x1b[?1049l"
+        );
         guard.restore().expect("second restore is a no-op");
-        assert_eq!(guard.writer(), b"frame\x1b[?2004l\x1b[?25h\x1b[?1049l");
+        assert_eq!(
+            guard.writer(),
+            b"frame\x1b[<u\x1b[?2004l\x1b[?25h\x1b[?1049l"
+        );
     }
 
     #[test]
@@ -486,6 +494,8 @@ mod tests {
         assert!(text.contains("?1049h"));
         assert!(text.contains("?25l"));
         assert!(text.contains("?2004h"));
+        assert!(text.contains(">1u"));
+        assert!(text.contains("<u"));
         assert!(text.contains("?2004l"));
         assert!(text.contains("?25h"));
         assert!(text.contains("?1049l"));

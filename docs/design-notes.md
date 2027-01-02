@@ -33,16 +33,19 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Session resume and no resurrect
 
-- **Decision** — while the daemon still holds a session's processes, detach/lost connection
+- **Decision** — while the session host still holds a session's processes, detach/lost connection
   leaves tabs, live panes, scrollback and terminal contents intact and a later attach resumes
-  them unchanged. After a daemon/server restart or machine reboot, the in-memory state is gone;
-  attaching to the same session name creates a fresh session and first tab. Nothing is restored
-  from disk.
-- **Why** — while the server lives, resume is ordinary reattach. After a restart or reboot the
-  processes are gone; persistence, stale snapshots and resurrect failure modes were explicitly
-  rejected by the user.
-- **Trap** — adding a snapshot/resurrect layer that fakes dead processes, or making detach kill
-  the session's processes. Both violate the product contract (R3, R47).
+  them unchanged. Restarting or replacing the public `sodiumd` frontend keeps the session host
+  and all live sessions; closing/reopening client windows also only reconnects. When the session
+  host exits or the machine reboots, the in-memory state is gone; attaching to the same session
+  name creates a fresh session and first tab. Nothing is restored from disk.
+- **Why** — while the host lives, resume is ordinary reattach, and splitting the replaceable
+  frontend from the host lets updates restart the daemon frontend without killing panes. After
+  the host exits or reboots the processes are gone; persistence, stale snapshots and resurrect
+  failure modes were explicitly rejected by the user.
+- **Trap** — adding a snapshot/resurrect layer that fakes dead processes, making detach kill the
+  session's processes, or killing the session host when the public frontend exits. Those violate
+  the product contract (R3, R47).
 
 ### Headless CLI control
 
@@ -173,8 +176,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ### Pane close and focus
 
 - **Decision** — closing a pane removes its leaf and promotes its sibling; focus moves to the
-  previous leaf in depth-first order or the first. `next-pane` cycles the active tab's leaves in
-  depth-first order, wrapping. Each tab remembers its focused pane; only the active tab's focused
+  previous leaf in depth-first order or the first. `next-pane` cycles the viewer's active tab's leaves in
+  depth-first order, wrapping. Each tab remembers its focused pane; each viewer has its own active
+  tab, and only that tab's focused
   pane receives input and draws the cursor.
 - **Why** — simple, predictable keyboard model; focus is also visually clear because unfocused
   panes dim toward the background.
@@ -329,12 +333,31 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ### Session state
 
-- **Decision** — sessions, tabs, panes, terminals and scrollback live only in the daemon's
-  in-memory map (`sodium-core/src/server.rs`, `session.rs`). No database or files.
-- **Why** — nothing in the requirements asks for restart survival; in-memory state is simpler and
-  matches the detach/no-resurrect semantics.
-- **Trap** — adding SQLite or file snapshots, or assuming a restarted daemon can list or restore
-  previous sessions.
+- **Decision** — sessions, tabs, panes, terminals and scrollback live only in the session host's
+  in-memory map (`sodium-core/src/server.rs`, `session.rs`). No database or files hold session
+  state.
+- **Why** — in-memory state is simpler and matches detach/no-resurrect semantics; separating the
+  deterministic session owner from the replaceable public frontend lets updates restart the
+  daemon without dropping live panes.
+- **Trap** — adding SQLite or file snapshots, assuming an exited session host can list or restore
+  previous sessions, or moving session ownership back into the public frontend.
+
+### Frontend proxy and session host
+
+- **Decision** — `sodiumd` binds the public endpoint and byte-proxies each accepted connection to
+  the private session-host endpoint (`default_host_endpoint`). It starts the host from a
+  content-addressed copy of its own executable (`sodium-host.exe --host` in the user's temp
+  directory) so installed binaries can be replaced while the host runs. The public frontend
+  exits when the host exits or, when auto-started, two seconds after its last client disconnects;
+  the host stays alive with detached sessions and exits after its last session closes or when
+  killed. The wire protocol is v19 and the frontend is protocol-transparent.
+- **Why** — the PTYs/ConPTY and libghostty terminal state belong to the host and survive frontend
+  restarts and updates; no state serialization, handle transfer or daemon resurrection is needed.
+  Auto-started frontend idle exit lets the next client launch the newly installed frontend binary
+  while the host keeps the sessions.
+- **Trap** — holding PTYs in the frontend, letting frontend shutdown cascade to the host, binding
+  the public endpoint in the host too, sharing the session host across protocol-incompatible
+  builds, or leaving the installer replacing the running daemon binary.
 
 ### Clients per session
 
@@ -342,16 +365,21 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   to the window size of the most recently active viewer (attach, keys, paste, mouse input or a
   command); a resize updates only that viewer's size and scrolling never changes activity. When
   the active viewer leaves, the most recently active remaining viewer becomes the size owner.
-  Each viewer has its own scrollback view of the focused pane, pinned to the content it was
-  reading as new output arrives, and reset to the live bottom on view changes and grid resizes.
-  Attaching never kicks or takes over another viewer. Control connections are not viewers.
-  The wire protocol version is 17.
+  Tabs and their pane layouts/terminals are shared, but each viewer has its own active tab and
+  scrollback view of that tab's focused pane, pinned to the content it was reading as new output
+  arrives and reset to the live bottom on its own tab switch, shared view changes and grid
+  resizes. Selecting, cycling, creating or closing tabs from a viewer changes only that viewer's
+  active tab (and the session default for new viewers); closing a shared tab remaps every
+  viewer's index. Attaching never kicks or takes over another viewer. Control connections are not
+  viewers. The wire protocol version is 19.
 - **Why** — several windows can watch and drive one session at once without one viewer silently
   replacing another; latest-activity sizing keeps the grid on the viewer being used, and
-  per-viewer scrolling lets one viewer read history without moving another's view.
+  per-viewer tabs/scrolling let one viewer work in one tab or read history without moving
+  another's view.
 - **Trap** — allowing only one viewer or rejecting attach because a session already has a
   viewer, counting control connections as viewers, resizing on a non-active viewer's resize or
-  letting scroll change the active viewer, sharing one scroll offset or letting new output move a
+  letting scroll change the active viewer, sharing one active tab or scroll offset across viewers
+  or letting one viewer's tab switch/click/new tab move another, letting new output move a
   scrolled viewer's rows, or resurrecting processes from a previous daemon run.
 
 ### Tabs and the status/tab row
@@ -360,7 +388,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   optional `status.left` text, 1-based tab labels (`N:title` where the title is the explicit
   `rename-tab` title, else the focused pane's terminal title from OSC 0/2 reduced to an
   executable basename when it is a path, else its shell name; ordinal alone only when none
-  exists), optional right-aligned `status.right` text, active tab reversed in default
+  exists), optional right-aligned `status.right` text, active tab reversed per viewer in default
   foreground/background, and a contiguous tab window that keeps the active tab visible. Status
   formats use tmux-like `#{token}` placeholders: `session`, `tab`, `tab_index`, `tab_title`,
   `user`, `host`, `cwd`, `git_branch`, `git_status`, `git_dirty`, and `widget:<name>`/`lua:<name>`.
@@ -395,6 +423,25 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Trap** — reading tab edge only from daemon config on a remote attach, giving viewers
   different tab edges, or forgetting to recompute the composed grid and pane rectangles when the
   edge/position changes.
+
+### Keyboard encoding and modified keys
+
+- **Decision** — the daemon encodes `Message::Key` and `pane key` with libghostty's key encoder
+  (`ghostty_key_encoder_setopt_from_terminal`), so keys follow the pane terminal's active modes:
+  DECCKM cursor-key mode, xterm modifyOtherKeys=2 (`CSI > 4 ; 2 m`) and the Kitty keyboard protocol
+  flag stack (`CSI > flags u` / `CSI < u`). Shift+Enter and other modified non-text keys encode as
+  `CSI 13;2u` when the app pushed Kitty flags, `CSI 27;2;13~` under modifyOtherKeys, and keep
+  legacy bytes where neither applies. The TUI host pushes the Kitty disambiguate flag (`CSI > 1 u`,
+  popped with `CSI < u` before leaving the alternate screen) and decodes `CSI … u` keys back into
+  chords; non-text literal keys are forwarded as `Message::Key` so each pane gets its own mode,
+  while plain text still travels as literal bytes.
+- **Why** — modern terminals (Ghostty, kitty, WezTerm, Windows Terminal 1.25+, VS Code) distinguish
+  modified Enter and Escape with these opt-in protocols; apps such as omp request them and decode
+  plain `\r`/`\n` as submit, so legacy encoding made Shift+Enter unusable inside sodium. Reusing
+  libghostty's encoder matches Ghostty without a hand-maintained key table.
+- **Trap** — dropping Shift for Enter/Tab/Backspace/Escape in the encoder, ignoring the pane's
+  queued Kitty flags, pushing flags on the main screen and popping on the alternate screen
+  (mismatched stacks), or forwarding host Kitty sequences as raw bytes to a legacy pane.
 
 ### Keymap ownership and style
 
@@ -564,7 +611,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   standard title bar. `chrome.enabled = false` removes title bar, border and window controls.
   v0.1 uses a minimal Win32 window; Linux uses plain GTK4 (no libadwaita) and macOS a small
   AppKit `NSWindow` bridge (no SwiftUI custom chrome) in later milestones. The native window
-  title follows the active tab's effective title (explicit rename, else automatic OSC 0/2/shell
+  title follows the viewer's active tab's effective title (explicit rename, else automatic OSC 0/2/shell
   title, else `sodium`). No custom header bars, toolbars, sidebars or client-drawn controls; GUI
   failure never blocks attach (TUI fallback).
 - **Why** — matches kitty's restraint and keeps GUI code small, while the terminal engine stays
@@ -618,9 +665,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   into one continuous line, keeping hard newlines) before replying `Message::Yanked`,
   which the native client writes to `CF_UNICODETEXT`. Typing a non-copy key, pasting, entering
   copy mode or resizing dismisses the selection so stale blocks never stay painted over new
-  terminal input. Left-clicking a visible tab label in the status row selects that tab (matching
-  the configured tab formats and overflow window); clicking blank status areas, separators,
-  left/right status text, or the active tab does nothing. Application mouse reporting and its
+  terminal input. Left-clicking a visible tab label in the status row selects that tab for the
+  clicking viewer (matching the configured tab formats and overflow window); clicking blank
+  status areas, separators, left/right status text, or that viewer's active tab does nothing.
+  Application mouse reporting and its
   wheel path stay unchanged; Shift keeps native drag/wheel selection. TUI mouse selection/copy
   stays with the host terminal; keyboard copy mode is the separate daemon-backed path below.
 - **Why** — completes the selection feature instead of leaving a highlight-only half-behavior;

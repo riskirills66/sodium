@@ -44,12 +44,15 @@ End-user machines need none of Bun, Node, PowerShell or Inno Setup (R1, R8).
   x64-compatible, LZMA2 solid compression, app icon and uninstall display icon from `sodium.ico`.
 - Fixed `AppId={{E217648D-4152-4094-8FA2-CE57EBFC4C48}` so upgrades reuse the same install and
   Settings > Apps entry (R5).
-- `[Files]` copies the staged binaries, icon, README and VERSION into `{app}`.
+- `[Files]` copies the staged `sodium.exe`, `sodium-gui.exe`, icon, README and VERSION into
+  `{app}`; the daemon is installed as the versioned `sodiumd-{#AppVersion}.exe` so an update never
+  replaces a running daemon binary. `sodiumd.exe` is excluded from the wildcard.
 - `[Icons]` creates `{userprograms}\sodium.lnk` targeting `{app}\sodium-gui.exe` with
   `{app}\sodium.ico` (R3).
 - Inno Setup creates `unins000.exe`, the Settings > Apps registration and display metadata (R4).
-- `CloseApplications=yes` and `RestartApplications=no` ask the user to close files in use before
-  replacing them (R6).
+- `CloseApplications=yes` and `RestartApplications=no` ask the user to close running client files
+  before replacing them; the running session host (a separate `sodium-host` copy) and an older
+  installed daemon stay alive with their sessions (R6).
 
 ## PATH handling
 

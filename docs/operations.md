@@ -8,7 +8,7 @@ database, or touches production.
 
 - Root `Cargo.toml` is a virtual workspace with six crates under `crates/`:
   `sodium-ghostty-sys`, `sodium-proto`, `sodium-core`, `sodium-tui`, `sodium-gui`,
-  `sodium-cli`. All are version `0.8.0`.
+  `sodium-cli`. All are version `0.9.0`.
 - Binaries: `sodium` (`crates/sodium-cli/src/main.rs`), `sodium-gui`
   (`crates/sodium-cli/src/bin/sodium_gui.rs`) and `sodiumd`
   (`crates/sodium-cli/src/bin/sodiumd.rs`). Build output is `target/` (ignored):
@@ -16,7 +16,7 @@ database, or touches production.
   `target/release/sodiumd` (`.exe` on Windows).
 - `crates/sodium-ghostty-sys/vendor/ghostty` is the pinned Ghostty submodule used to build
   libghostty-vt (see **Prerequisites**).
-- Runtime state lives in the daemon's memory only. There are no databases, session files,
+- Runtime state lives in the session host's memory only. There are no databases, session files,
   logs or caches. The loop's only local state is untracked `.agents/live/` (claims) and
   uncommitted `.env` (memory config); `target/` is safe to delete (`cargo clean`).
 
@@ -56,7 +56,7 @@ need none of them.
    - `dist\sodium-<version>-windows-x86_64-portable.zip`
 3. Smoke-test using **Smoke tests** below.
 
-Versioning is `0.8.0` across the workspace crates and lives in each crate's `Cargo.toml`.
+Versioning is `0.9.0` across the workspace crates and lives in each crate's `Cargo.toml`.
 Minor bumps for new features, patch for fixes, bug fixes, refactors and compatibility additions;
 major is human-only.
 
@@ -80,10 +80,14 @@ Installer behavior:
   (preserving existing raw entries), creates
   `%APPDATA%\Microsoft\Windows\Start Menu\Programs\sodium.lnk` targeting `sodium-gui.exe` with
   `sodium.ico` and working directory `%USERPROFILE%`, registers an uninstall entry in Settings >
-  Apps, and broadcasts the environment change. Inno Setup prompts to close running sodium files
-  before replacing them.
-- **Update:** close every sodium window and session, then run the new setup EXE. The same AppId
-  updates the existing per-user install without duplicating the `PATH` entry or shortcut.
+  Apps, and broadcasts the environment change. Inno Setup prompts to close running sodium client
+  files before replacing them; the running session host and an older daemon stay untouched.
+- **Update:** run the new setup EXE while sessions are running. The same AppId updates the
+  existing per-user install without duplicating the `PATH` entry or shortcut. Inno Setup prompts
+  to close running client windows (`sodium.exe`, `sodium-gui.exe`) to replace them, but the
+  installed daemon is versioned (`sodiumd-<version>.exe`) and the running session host is a
+  separate process, so active sessions, panes and processes survive. Reopened clients connect to
+  the existing session host; a new daemon version starts once the old daemon/session host exits.
 - **Uninstall:** use Settings > Apps > sodium. The uninstaller removes the install directory,
   shortcut, `PATH` entry and uninstall registration. Config and local Lua files in
   `%APPDATA%\sodium` are kept; delete that folder manually for a full cleanup.
@@ -100,17 +104,23 @@ Installer behavior:
 
 |Command|What it does|
 |---|---|
-|`sodiumd`|Run the daemon in the foreground. Loads and validates config first, binds the local endpoint, serves sessions, and exits when the last session closes (removing its socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
+|`sodiumd`|Run the public daemon frontend in the foreground. Loads and validates config, binds the public endpoint, proxies each client connection to the private session host (`--host` runs that host and is internal), and exits when the session host exits (removing its public socket). Takes no arguments. Invalid config prints `config error: <detail>` to stderr and exits 2; non-empty arguments (except the internal `--host`) print a usage error and exit 2. A missing configured shell logs `warning: configured shell '<value>' not found; using '<path>'` to daemon stderr.|
 |`sodium [attach] [--tui\|--gui] [--ssh <target>] [<session>]`|Attach to `<session>` (default `default`), creating it if absent. Inside a pane of the current native GUI it switches that GUI in place (returning to the previous session on detach/exit); in any other interactive terminal it defaults to TUI; launched without an existing terminal (Explorer/shortcut) or with `--gui` it opens the native GUI on Windows. `--tui` forces TUI (nested inside a sodium pane); `--gui` forces the native GUI. `-h`/`--help` prints CLI help and exits 0 without contacting a daemon. Config is loaded before parsing/spawning anything (help is the exception). Exit codes: `0` success, `1` runtime/target failure, `2` usage/config error.|
 |`sodium-gui [--ssh <target>] [<session>]`|Windows GUI-subsystem entry point for the native client; used by the Start Menu/Explorer shortcut. Forces `--gui` and accepts `--ssh` and a session name; `--tui` is a usage error. Launching it creates no console window. The console `sodium` binary remains available for CLI/TUI work and `sodium --gui`.|
 |`sodium bridge`|Internal hidden subcommand used as the remote side of `ssh -T <target> sodium bridge`: ensures the local daemon is running and copies stdin/stdout to/from the daemon socket byte-for-byte. Takes no arguments.|
 
 `sodium` and `sodium-gui` auto-start `sodiumd` when no local listener can be connected (attach
-and headless control both do this). The auto-starter runs the sibling `sodiumd` binary next to
-the running executable, waits up to 5 seconds retrying the connection, and prints `daemon did
-not start: <detail>` on failure. A missing config file is not an error: all defaults apply. On
-Windows the daemon is started without a console window, so closing a client window or its terminal does not stop the
-daemon or its sessions; the daemon's ConPTY children retain normal Ctrl+C handling.
+and headless control both do this). The auto-starter runs the sibling `sodiumd` binary, or a
+versioned `sodiumd-<version>` installed next to it, waits up to 5 seconds retrying the
+connection, and prints `daemon did not start: <detail>` on failure. A missing config file is not
+an error: all defaults apply. On Windows the daemon is started without a console window, so
+closing a client window or its terminal does not stop the daemon or its sessions; the daemon's
+ConPTY children retain normal Ctrl+C handling. The public frontend copies itself to a
+content-addressed per-user runtime cache (`%TEMP%\sodium-hosts\<hash>\sodium-host.exe` on
+Windows, `$XDG_RUNTIME_DIR/sodium/hosts` or `/tmp/sodium-<uid>/hosts` on Unix) and starts that as
+the private session host (`--host`). Auto-started frontends exit after their last client disconnects, while
+the session host keeps sessions alive for the next client; a manually launched `sodiumd` stays
+in the foreground until the session host exits.
 
 Local endpoint:
 
@@ -320,6 +330,14 @@ CSI/SS3 keys, F-keys, UTF-8 printable text, bracketed paste). Chords the host te
 or encodes ambiguously (for example `ctrl+shift+t`) simply never match a different binding — the
 full chord set is native-GUI only.
 
+Tab actions and pane/tab commands from a viewer act on that viewer's own active tab; they do not
+switch another viewer's tab.
+
+A keybinding command that cannot apply (for example `new-pane` with no room, or a tile-only action
+while a floating pane is focused) leaves the layout and session unchanged, shows the error as a
+temporary status-row notice, and keeps the client attached. Only session end or protocol failures
+disconnect the viewer.
+
 ## Command prompt
 
 `command-prompt` (default `ctrl+b` then `:`) opens a one-line prompt on the status row (`:` prefix,
@@ -329,20 +347,22 @@ both send `Message::CommandLine` and render the daemon's `CommandResult` as a te
 notice when non-empty (errors do not disconnect). A prompt `detach`/`detach-client` sends the detach
 result and returns/closes the client like `leader d`.
 
-Supported commands (arguments are whitespace-separated with single/double quotes and backslash
-escapes):
+Prompt and keybinding commands act on the requesting viewer's active tab and its focused pane;
+`sodium command` and headless control act on the session's default active tab (the tab new viewers
+start on). Supported commands (arguments are whitespace-separated with single/double quotes and
+backslash escapes):
 
 |Command|Effect|
 |---|---|
 |`rename-session <name>`|Rename the current session; validates the session name; attached clients stay connected and the GUI updates its local switch endpoint.|
-|`rename-tab [index] <title>` / `rename-window`|Set a tab title (1-based optional index, default active tab; title ≤ 64 chars, no control characters). Labels render as `index:title`.|
-|`new-tab` / `new-window`|Create and activate a tab.|
+|`rename-tab [index] <title>` / `rename-window`|Set a tab title (1-based optional index, default the requester's active tab or the session default for headless control; title ≤ 64 chars, no control characters). Labels render as `index:title`.|
+|`new-tab` / `new-window`|Create a tab and activate it for the requesting viewer (also making it the session default for new viewers/headless control).|
 |`new-pane` / `split-window`|Split the focused pane using the BSP auto-placement rule.|
 |`new-floating-pane`|Create and focus a centered floating pane above the current tab's tiles.|
 |`resize-pane -L|-R|-U|-D [cells]`|Resize the focused tiled pane's nearest border one cell (default) or `1..=1000` cells in that direction; no-op at an edge/minimum. `resize-pane -Z` toggles zoom.|
 |`swap-pane -U|-D`|Swap the focused tiled pane's layout position with the previous (`-U`) or next (`-D`) pane in layout order, wrapping; focus stays on the same pane.|
-|`close-tab` / `kill-tab`, `close-pane` / `kill-pane`|Close the active tab or focused pane (respecting the session-end rules).|
-|`select-tab <index>` / `select-window`, `next-tab`, `prev-tab`|Change the active tab.|
+|`close-tab` / `kill-tab`, `close-pane` / `kill-pane`|Close the requester's active tab or focused pane (respecting the session-end rules); closing a shared tab remaps other viewers' indices.|
+|`select-tab <index>` / `select-window`, `next-tab`, `prev-tab`|Change the requester's active tab (headless control changes the session default; existing viewers stay on their tabs).|
 |`next-pane`, `select-pane <pane-id>`|Change focused pane.|
 |`zoom-pane`|Toggle zoom on the focused pane, filling the content area or restoring the tiles.|
 |`focus-left`, `focus-right`, `focus-up`, `focus-down`|Focus the adjacent pane in that spatial direction; no-op at an edge.|
@@ -354,8 +374,8 @@ escapes):
 
 The existing single cell-rendered row doubles as a tmux-like status line: `status.left` is drawn
 at the left edge, tabs follow it, and `status.right` is right-aligned. Status widgets refresh at
-most every 500 ms, but tab selection, closing and renaming refresh the active-tab indicator
-immediately. Without custom tab formats
+most every 500 ms, but tab selection, closing and renaming refresh each viewer's active-tab
+indicator immediately. Without custom tab formats
 each tab shows `N:title` using its automatic title or `rename-tab` title (falling back to the
 ordinal alone) with the active tab reversed. When `tabs.format` or `tabs.current_format` is set,
 inactive tabs use `tabs.format`, the active tab uses `tabs.current_format` (falling back to the
@@ -463,7 +483,9 @@ remote daemon.
 - Session names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1–64 chars); invalid names fail
   before any state change.
 - Tabs are addressed by 1-based index. `--pane <pane-id>` targets a stable pane id; omitting it
-  targets the focused pane of the active tab.
+  targets the focused pane of the session's default active tab. Attached viewers keep their own
+  active tabs; headless `tab select`/`tab new` change the session default for new viewers and
+  headless commands only.
 - `pane run` takes exactly one `<command>` argument after `--` and appends CR (`\r`); `pane send`
   writes literal UTF-8 with no newline; `pane key` parses one key/chord (plain key allowed, or
   `ctrl`/`alt`/`shift` chord) and encodes it using terminal modes. All bypass the keymap.
@@ -475,18 +497,18 @@ remote daemon.
 |`sodium session kill <name>`|Close every pane and its process group where supported, remove the session, disconnect any attached client with `session ended`. Print nothing.|
 |`sodium session rename <name> <new-name>`|Rename a session; attached client(s) stay attached and the GUI updates its switch endpoint. Print nothing.|
 |`sodium tab rename <session> <index|active> <title…>`|Set a tab title (index 1-based, or `active`). Print nothing.|
-|`sodium tab list <session>`|Lines `<index>\t<active or inactive>\t<panes>`, sorted by index.|
-|`sodium tab new <session>`|Create a tab with one pane running the resolved shell, make it active, print `<index>\t<pane-id>`.|
-|`sodium tab select <session> <index>`|Make the tab active and show its focused pane to any attached client. Print nothing.|
-|`sodium tab close <session> <index>`|Close all panes in the tab and remove it; the last tab ends the session and disconnects any client. Print nothing.|
+|`sodium tab list <session>`|Lines `<index>\t<active or inactive>\t<panes>`, sorted by index; `active` marks the session default tab.|
+|`sodium tab new <session>`|Create a tab with one pane running the resolved shell, make it the session default, print `<index>\t<pane-id>`; existing viewers keep their active tabs.|
+|`sodium tab select <session> <index>`|Make the tab the session default for new viewers and headless commands; existing viewers keep their active tabs. Print nothing.|
+|`sodium tab close <session> <index>`|Close all panes in the tab and remove it; the last tab ends the session and disconnects any client; viewers on that tab move to a remaining tab and later indices shift. Print nothing.|
 |`sodium command <session> <line…>`|Run the same tmux-like command dispatcher as the prompt (rename/new/close/select, Lua plugin commands) against the session; print the command result text plus `\n` when non-empty (empty for silent commands).|
 |`sodium pane list <session>`|Lines `<pane-id>\t<tab-index>\t<focused or unfocused>\t<pid>`, sorted by pane id.|
-|`sodium pane new <session>`|Auto-split the focused pane of the active tab, focus the new pane, print `<pane-id>`.|
-|`sodium pane new-floating <session>`|Create and focus a centered floating pane above the active tab's tiles, print `<pane-id>`; a tab holds at most one floating pane.|
+|`sodium pane new <session>`|Auto-split the focused pane of the session default active tab, focus the new pane, print `<pane-id>`.|
+|`sodium pane new-floating <session>`|Create and focus a centered floating pane above the session default active tab's tiles, print `<pane-id>`; a tab holds at most one floating pane.|
 |`sodium pane zoom <session> [--pane <pane-id>]`|Toggle zoom on the target pane (default focused; `--pane` selects its tab/pane first). Print nothing.|
 |`sodium pane resize <session> [--pane <pane-id>] <left|right|up|down> [cells]`|Resize the target tiled pane's nearest border by `cells` (default 1, valid `1..=1000`); `--pane` selects its tab/pane first. Print nothing.|
 |`sodium pane swap <session> [--pane <pane-id>] <up|down>`|Swap the target tiled pane's layout position with the previous/next pane in layout order; `--pane` selects its tab/pane first. Print nothing.|
-|`sodium pane select <session> <pane-id>`|Select the tab containing that pane and focus it; an attached client follows. Print nothing.|
+|`sodium pane select <session> <pane-id>`|Select the tab containing that pane as the session default and focus it; viewers displaying that tab update focus, other viewers keep their active tab. Print nothing.|
 |`sodium pane close <session> <pane-id>`|End that pane's process and collapse its layout; closing the last pane closes the tab, and closing the last tab ends the session and disconnects any client. Print nothing.|
 |`sodium pane run <session> [--pane <pane-id>] -- <command>`|Write the single command verbatim followed by CR to the target pane and return immediately without waiting for prompts. Print nothing.|
 |`sodium pane send <session> [--pane <pane-id>] <text>`|Write `<text>` literally as UTF-8, no newline, keymap bypassed. Print nothing.|
@@ -505,27 +527,34 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
 
 ## Sessions, tabs, panes and BSP layout
 
-- **Sessions** are named in-memory daemon state. Attaching to an absent name creates it with one
+- **Sessions** are named in-memory session-host state. Attaching to an absent name creates it with one
   tab and one pane; attaching to a name that already has viewers joins the same session without
-  disturbing them. A session may have multiple viewers: each viewer has its own scrollback view
-  of the focused pane, pinned to the content it was reading as new output arrives, and reset to
-  the live bottom on tab/focus changes and grid resizes; scrolling moves only that viewer's view
-  and never changes activity. The session grid and pane terminals are sized to the window size of
-  the most recently active viewer (attach, keys, paste, mouse input or a command); a resize
-  updates only that viewer's reported size, and when the active viewer leaves, the most recently
-  active remaining viewer becomes the size owner. Detaching or losing one connection leaves
-  processes, tabs, scrollback and terminal contents running for the other viewers until the
-  daemon or session ends. Wire protocol version 17 rejects any other client version with
-  `unsupported protocol version <n>` and leaves the session and attached viewers unchanged; the
-  former session-busy attach error is removed, so attach never rejects a live session.
+  disturbing them. A session may have multiple viewers; tabs and their panes/terminals are shared,
+  but each viewer has its own active tab and scrollback view of that tab's focused pane. The view
+  is pinned to the content it was reading as new output arrives and resets to the live bottom
+  when that viewer switches tabs, when shared tab/focus/layout state changes, or when the grid is
+  resized; scrolling moves only that viewer's view and never changes activity. Selecting, cycling,
+  creating or closing tabs from a viewer/keybinding/prompt affects only that viewer's active tab
+  (closing a shared tab shifts every viewer's index and moves viewers on the closed tab to a
+  neighboring tab). New viewers open the session's default tab (the last tab activated by a viewer
+  or selected by headless control). The session grid and pane terminals are sized to the window
+  size of the most recently active viewer (attach, keys, paste, mouse input or a command); a
+  resize updates only that viewer's reported size, and when the active viewer leaves, the most
+  recently active remaining viewer becomes the size owner. Detaching or losing one connection
+  leaves processes, tabs, scrollback and terminal contents running for the other viewers until
+  the session host or session ends. Restarting the public `sodiumd` frontend preserves the
+  session host and every live session. Wire protocol version 19 rejects any other client version
+  with `unsupported protocol version <n>` and leaves the session and attached viewers unchanged;
+  the former session-busy attach error is removed, so attach never rejects a live session.
 - **Tabs** are ordered starting at 1 and shown on one cell-rendered status/tab row (always
   present, even with one tab) at `tabs.position`. Untitled tabs take an automatic title from the
   focused pane's terminal title (OSC 0/2) when set, else the shell name (`pwsh`, `zsh`, `bash`, …),
   and render as `N:title`; a title that is a program path is reduced to its basename without
   `.exe` (`C:\Program Files\PowerShell\7\pwsh.exe` → `pwsh`); tabs renamed with `rename-tab` keep
   the explicit title and override the
-  automatic one (the ordinal alone renders only when no title is available); the active tab is
-  drawn reversed. Optional configured `status.left` /
+  automatic one (the ordinal alone renders only when no title is available); each viewer draws
+  its own active tab reversed and keeps that tab visible in the overflow window, and status
+  widgets/window title follow that viewer's active tab. Optional configured `status.left` /
   `status.right` widgets flank the tab list on the same row (see **Status row and widgets**). When
   tabs exceed the available width, a contiguous window keeps the active tab visible. Opening a
   tab starts the resolved shell in one pane; closing a tab ends all its pane processes
@@ -576,8 +605,8 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
 - **Room check:** each child needs at least a 1×1 inner rect (`LeftRight` needs width ≥ 3,
   `TopBottom` needs height ≥ 3); otherwise creation fails with `no room for a new pane` and no
   state changes.
-- **Focus and input:** only the active tab's focused pane receives input and renders a cursor.
-  `next-pane` cycles the active tab's leaves in depth-first order, wrapping; `focus-left`,
+- **Focus and input:** only each viewer's active tab's focused pane receives that viewer's input
+  and renders its cursor. `next-pane` cycles that active tab's leaves in depth-first order, wrapping; `focus-left`,
   `focus-right`, `focus-up` and `focus-down` focus the nearest pane in that direction whose
   rectangle overlaps the focused pane on the orthogonal axis (no-op when there is none).
   `pane select` first
@@ -589,10 +618,9 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
   capture. The floating border is a one-cell box around its inner terminal rect (`┌─┐│└┘`, or
   `╔╗╚╝═║` in double mode). `panes.active_border_color` colours divider cells touching the
   focused pane (including junction corners) and the floating border while it is focused.
-  Whenever the client size, active tab, focus/layout, resize, swap, zoom or close
-  changes, pane rects are recomputed excluding the tab-bar row and dividers and each visible
-  pane's PTY is
-  resized to its inner rect. In a zoomed tab only the zoomed pane is visible and sized; a floating
+  Whenever the client size or a shared tab/focus/layout change (including a viewer switching
+  tabs) occurs, pane rects are recomputed excluding the tab-bar row and dividers and each visible
+  pane's PTY is resized to its inner rect. In a zoomed tab only the zoomed pane is visible and sized; a floating
   pane hidden by zoom (or by a tab too small for a 3×3 border) keeps its previous PTY size until
   visible again. Tiled Kitty placements whose origin lies behind the floating box are omitted so
   images never paint over the overlay.
@@ -601,17 +629,22 @@ Errors print matching plain text to stderr and change nothing: `session '<name>'
 
 ## Daemon lifecycle
 
-- `sodiumd` loads and validates config, then binds the local endpoint. Binding is a singleton:
-  only the winner serves; another starter that loses the bind exits cleanly with status 0.
-  Concurrent auto-starters wait up to 5 seconds and connect to the winner.
+- `sodiumd` loads and validates config, binds the public endpoint, and starts or connects to the
+  private session host. Public binding is a singleton: only the winner serves; another starter
+  that loses the bind exits cleanly with status 0. Concurrent auto-starters wait up to 5 seconds
+  and connect to the winner. The host endpoint is also a singleton; losing host starters exit 0.
 - A stale Unix socket path is removed only if it is an actual Unix socket owned by the current
-  user; otherwise startup fails with a clear error and leaves the path untouched. The daemon
+  user; otherwise startup fails with a clear error and leaves the path untouched. Each process
   removes its socket when it exits.
-- The daemon exits when the last session closes. An auto-started daemon that has not yet held a
-  session (for example started by `sodium session list` with no sessions) stays up so the
-  client can connect; once a session it held closes, it shuts down.
-- Local file state is limited to the read-only config and transient upload temp files. Nothing is
-  persisted; see **No resurrection** in `design-notes.md`.
+- The session host exits when the last session closes. An auto-started session host that has not
+  yet held a session (for example started by `sodium session list` with no sessions) stays up so
+  the next client can use it; once a session it held closes, it shuts down. The public frontend
+  exits when the host exits, or after its last client disconnects when auto-started; a manually
+  launched frontend stays until the host exits.
+- Killing or replacing the public frontend preserves sessions; killing or restarting the session
+  host ends them. Local file state is limited to the read-only config, transient upload temp
+  files and the content-addressed host binary cache in `%TEMP%\sodium-hosts\`. Nothing is
+  persisted for resurrection; see **No resurrection** in `design-notes.md`.
 
 ## Resource limits and backpressure
 
@@ -657,7 +690,7 @@ attached viewer receives view frames; control connections receive results only.
   SGR/truecolor.
  - **Native (v0.1 Windows):** handshake completes before the window opens. A minimal Win32 window
   with only the standard title bar is drawn with Win32 GDI from the daemon's composed cell frames;
-  the title bar text follows the active tab's effective title (explicit rename, else automatic
+  the title bar text follows the viewer's active tab's effective title (explicit rename, else automatic
   OSC 0/2/shell title, else `sodium`); the title bar, Alt+Tab and taskbar use the embedded Rosé
   Pine `>_` icon shipped in `crates/sodium-gui/assets/` (`WM_SETICON` small/big sizes
   16/24/32/48/256). `chrome.padding`
@@ -703,8 +736,8 @@ attached viewer receives view frames; control connections receive results only.
   which the native client writes to the system clipboard. Typing any non-copy key or pasting
   dismisses the selection immediately; copy shortcuts keep it. Clicking any pane focuses it
   (`FocusPane`), moving keyboard routing there. Left-clicking a visible tab label in the status
-  row selects that tab; clicking the active tab, left/right status text, separators or blanks
-  does nothing.
+  row selects that tab for the clicking viewer only; clicking its active tab, left/right status
+  text, separators or blanks does nothing.
 - **Mouse wheel and reporting:** when the focused terminal application has enabled mouse
   reporting, the native client forwards left/right/middle buttons, drag motion, modifiers and
   wheel events as `Mouse`, including the pointer's pixel offset inside the cell; the daemon
@@ -827,7 +860,7 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
    sodium session rename smoke renamed               # prints nothing
    sodium session list                                # renamed<TAB>...<TAB>0
    sodium command renamed 'greet world'              # Lua plugin output, if configured
-   sodium session kill renamed                       # prints nothing; daemon exits
+   sodium session kill renamed                       # prints nothing; session host and frontend exit
    ```
 
 3. **TUI:** `sodium` in an existing terminal outside sodium (and `sodium --tui` anywhere)
@@ -867,7 +900,9 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
 
 - **Rollback:** keep the previous release's `sodium`, `sodium-gui` and `sodiumd` binaries;
   restore all three by copying them back. There are no migrations or persisted session formats; a
-  daemon restart loses all sessions, tabs, layouts, scrollback and processes (no resurrect).
+  frontend/daemon frontend restart preserves the session host and its sessions, while a session
+  host restart or machine reboot loses all sessions, tabs, layouts, scrollback and processes (no
+  resurrect).
   Remote uploaded files are
   the only side effect and remain on the remote host; delete them there if needed. A code-level
   rollback is a git revert of the workspace commits.
@@ -878,4 +913,5 @@ Smoke tests (run from the built tree; adjust `.exe` and paths on Windows):
   failure/abort and after the final file is placed; a crash can leave a temp behind, which is safe
   to delete manually. `sodium session kill` and closing panes terminate pane processes/process
   groups where supported; descendants that daemonized into a new session/process group may
-  survive. Killing the daemon ends every session it holds.
+  survive. Killing the session host ends every session it holds; killing only the public
+  `sodiumd` frontend leaves sessions running for the next client.

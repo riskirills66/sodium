@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sodium_proto::{
@@ -22,10 +22,9 @@ use crate::config::{Config, ConfigError, TabsPosition, UploadConfig};
 use crate::control::{ControlCore, ControlError};
 use crate::copy_mode::{CopyMode, CopyModeEffect};
 use crate::session::{
-    CloseOutcome, FocusDirection, PanePump, Session, SessionError, SessionManager,
+    CloseOutcome, FocusDirection, GridClick, PanePump, Session, SessionError, SessionManager,
 };
 use crate::status::StatusEngine;
-use crate::terminal;
 use crate::transport::{Listener, Stream};
 use crate::upload::{self, UploadError, UploadSink};
 
@@ -133,6 +132,7 @@ struct Viewer {
     id: u64,
     wake: Arc<ClientWake>,
     size: std::sync::Mutex<ViewerSize>,
+    tab: AtomicUsize,
     activity: u64,
     removes_seq: AtomicU64,
     copy_pane: AtomicU32,
@@ -162,6 +162,7 @@ impl Shared {
         name: String,
         wake: Arc<ClientWake>,
         size: ViewerSize,
+        tab: usize,
         removes_seq: u64,
     ) -> u64 {
         wake.set_session_name(&name);
@@ -171,12 +172,46 @@ impl Shared {
                 id: seq,
                 wake,
                 size: std::sync::Mutex::new(size),
+                tab: AtomicUsize::new(tab),
                 activity: seq,
                 removes_seq: AtomicU64::new(removes_seq),
                 copy_pane: AtomicU32::new(0),
             });
         }
         seq
+    }
+
+    fn viewer_tab(&self, name: &str, viewer_id: u64) -> Option<usize> {
+        let map = self.attached.lock().ok()?;
+        let viewers = map.get(name)?;
+        viewers
+            .iter()
+            .find(|viewer| viewer.id == viewer_id)
+            .map(|viewer| viewer.tab.load(Ordering::SeqCst))
+    }
+
+    fn set_viewer_tab(&self, name: &str, viewer_id: u64, tab: usize) {
+        if let Ok(map) = self.attached.lock()
+            && let Some(viewers) = map.get(name)
+            && let Some(viewer) = viewers.iter().find(|viewer| viewer.id == viewer_id)
+        {
+            viewer.tab.store(tab, Ordering::SeqCst);
+        }
+    }
+
+    fn remap_viewer_tabs_after_tab_removed(&self, name: &str, removed: usize, new_count: usize) {
+        if let Ok(map) = self.attached.lock()
+            && let Some(viewers) = map.get(name)
+        {
+            for viewer in viewers {
+                let old = viewer.tab.load(Ordering::SeqCst);
+                let mut new = if old > removed { old - 1 } else { old };
+                if new >= new_count {
+                    new = new_count.saturating_sub(1);
+                }
+                viewer.tab.store(new, Ordering::SeqCst);
+            }
+        }
     }
 
     /// Record a viewer's graphics sequence and return the minimum across the session's viewers.
@@ -448,8 +483,23 @@ impl Shared {
                     }
                 }
                 for pane_id in closed {
+                    let closed_tab = manager.session(&name).and_then(|session| {
+                        session
+                            .tabs()
+                            .iter()
+                            .position(|tab| tab.contains_pane(pane_id))
+                    });
                     match manager.close_pane(&name, pane_id) {
-                        Ok(CloseOutcome::PaneClosed { .. } | CloseOutcome::TabClosed) => {
+                        Ok(CloseOutcome::PaneClosed { .. }) => {
+                            changed = true;
+                        }
+                        Ok(CloseOutcome::TabClosed) => {
+                            if let Some(tab) = closed_tab {
+                                let count = manager
+                                    .session(&name)
+                                    .map_or(0, |session| session.tab_count());
+                                self.remap_viewer_tabs_after_tab_removed(&name, tab, count);
+                            }
                             changed = true;
                         }
                         Ok(CloseOutcome::SessionEnded) => {
@@ -838,61 +888,76 @@ type ComposedForClient = (
     String,
 );
 
-fn compose_for_client(
-    session: &mut Session,
+struct ComposeRequest<'a> {
     kitty_graphics: bool,
-    image_sent: &mut HashMap<u32, u64>,
+    image_sent: &'a mut HashMap<u32, u64>,
     scroll_top: Option<usize>,
     removes_seq: u64,
-    copy: Option<&CopyMode>,
-    out: &mut ComposedGrid,
+    copy: Option<&'a CopyMode>,
+    out: &'a mut ComposedGrid,
+}
+
+fn compose_for_client(
+    session: &mut Session,
+    tab: usize,
+    request: ComposeRequest<'_>,
 ) -> Result<ComposedForClient, SessionError> {
-    session.compose_at_scroll_into(scroll_top, out)?;
-    if let Some(copy) = copy
-        && copy.pane_id == session.active_pane_id()
-        && let Some(pane) = session.focused_pane_rect()
-    {
-        copy.overlay(out, pane, session.copy_mode_occluder());
-    }
-    let (removes, next_removes_seq) = session.graphics_removes_since(removes_seq);
-    for remove in &removes {
-        if remove.remove_image {
-            image_sent.remove(&remove.image_id);
+    let ComposeRequest {
+        kitty_graphics,
+        image_sent,
+        scroll_top,
+        removes_seq,
+        copy,
+        out,
+    } = request;
+    session.with_tab(tab, |session| {
+        session.compose_at_scroll_into(scroll_top, out)?;
+        if let Some(copy) = copy
+            && copy.pane_id == session.active_pane_id()
+            && let Some(pane) = session.focused_pane_rect()
+        {
+            copy.overlay(out, pane, session.copy_mode_occluder());
         }
-    }
-    let images = if kitty_graphics {
-        session.graphics_mut().pending_image_frames(image_sent)
-    } else {
-        Vec::new()
-    };
-    let places = if kitty_graphics {
-        session.graphics().placement_messages()
-    } else {
-        Vec::new()
-    };
-    let mouse_tracking = session.mouse_tracking();
-    let pane_layout = session
-        .visible_pane_rects()
-        .into_iter()
-        .map(|rect| PaneRect {
-            row: rect.y,
-            col: rect.x,
-            rows: rect.height,
-            cols: rect.width,
-        })
-        .collect();
-    let pane_views = session.pane_views();
-    let title = session.window_title();
-    Ok((
-        removes,
-        images,
-        places,
-        mouse_tracking,
-        pane_layout,
-        pane_views,
-        next_removes_seq,
-        title,
-    ))
+        let (removes, next_removes_seq) = session.graphics_removes_since(removes_seq);
+        for remove in &removes {
+            if remove.remove_image {
+                image_sent.remove(&remove.image_id);
+            }
+        }
+        let images = if kitty_graphics {
+            session.graphics_mut().pending_image_frames(image_sent)
+        } else {
+            Vec::new()
+        };
+        let places = if kitty_graphics {
+            session.graphics().placement_messages()
+        } else {
+            Vec::new()
+        };
+        let mouse_tracking = session.mouse_tracking();
+        let pane_layout = session
+            .visible_pane_rects()
+            .into_iter()
+            .map(|rect| PaneRect {
+                row: rect.y,
+                col: rect.x,
+                rows: rect.height,
+                cols: rect.width,
+            })
+            .collect();
+        let pane_views = session.pane_views();
+        let title = session.window_title();
+        Ok((
+            removes,
+            images,
+            places,
+            mouse_tracking,
+            pane_layout,
+            pane_views,
+            next_removes_seq,
+            title,
+        ))
+    })
 }
 
 fn session_error_to_proto(error: &SessionError) -> (u16, String) {
@@ -900,8 +965,8 @@ fn session_error_to_proto(error: &SessionError) -> (u16, String) {
     let code = match error {
         SessionError::NoShell => error_code::SHELL_UNAVAILABLE,
         SessionError::Backend(_) => error_code::DAEMON_IO,
+        SessionError::NotFound(_) => error_code::SESSION_ENDED,
         SessionError::InvalidName(_)
-        | SessionError::NotFound(_)
         | SessionError::Duplicate(_)
         | SessionError::Limit(_)
         | SessionError::Layout(_)
@@ -1120,6 +1185,9 @@ async fn handle_attach(
         let attached = manager.attach(&hello.session, hello.cols, hello.rows);
         match attached {
             Ok(info) => {
+                let initial_tab = manager
+                    .session(&hello.session)
+                    .map_or(0, Session::active_tab_index);
                 let mut grid = ComposedGrid::empty();
                 let prepared = {
                     let session = manager
@@ -1138,12 +1206,15 @@ async fn handle_attach(
                             session.refresh_status();
                             compose_for_client(
                                 session,
-                                hello.kitty_graphics,
-                                &mut image_sent,
-                                None,
-                                removes_seq,
-                                None,
-                                &mut grid,
+                                initial_tab,
+                                ComposeRequest {
+                                    kitty_graphics: hello.kitty_graphics,
+                                    image_sent: &mut image_sent,
+                                    scroll_top: None,
+                                    removes_seq,
+                                    copy: None,
+                                    out: &mut grid,
+                                },
                             )
                         })
                 };
@@ -1165,6 +1236,7 @@ async fn handle_attach(
                             hello.session.clone(),
                             wake.clone(),
                             viewer_size,
+                            initial_tab,
                             removes_seq,
                         );
                         shared.notify_session(&hello.session);
@@ -1296,12 +1368,29 @@ async fn handle_attach(
                 ParseFrame::Message(message) => {
                     match process_attached(&mut state, &shared, message).await {
                         AttachedAction::Continue => {}
-                        AttachedAction::Error(code, message) => {
+                        AttachedAction::Error(code, message)
+                            if matches!(
+                                code,
+                                error_code::SESSION_ENDED | error_code::BAD_HANDSHAKE
+                            ) =>
+                        {
                             let _ = wake
                                 .write_messages(&[Message::Error(Error::new(code, message))])
                                 .await;
                             exit = true;
                             break;
+                        }
+                        AttachedAction::Error(_code, message) => {
+                            // Recoverable client actions (layout limits, floating-pane
+                            // restrictions, dead-pane I/O) show a status-row notice instead
+                            // of closing the viewer; only session loss ends the attachment.
+                            let _ = wake
+                                .write_messages(&[Message::CommandResult {
+                                    ok: false,
+                                    message,
+                                    detach: false,
+                                }])
+                                .await;
                         }
                         AttachedAction::Close => {
                             exit = true;
@@ -1438,6 +1527,7 @@ async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
     if !live_name.is_empty() {
         state.name = live_name;
     }
+    let tab = shared.viewer_tab(&state.name, state.viewer_id).unwrap_or(0);
     let composed = {
         let mut manager = shared.sessions.manager().lock().await;
         let Some(session) = manager.session_mut(&state.name) else {
@@ -1463,12 +1553,15 @@ async fn refresh_attached(state: &mut ClientState, shared: &Shared) -> bool {
         let scroll_top = state.scroll_top;
         let result = compose_for_client(
             session,
-            state.kitty_graphics,
-            &mut state.image_sent,
-            scroll_top,
-            state.removes_seq,
-            state.copy_mode.as_ref(),
-            &mut state.scratch_grid,
+            tab,
+            ComposeRequest {
+                kitty_graphics: state.kitty_graphics,
+                image_sent: &mut state.image_sent,
+                scroll_top,
+                removes_seq: state.removes_seq,
+                copy: state.copy_mode.as_ref(),
+                out: &mut state.scratch_grid,
+            },
         );
         match result {
             Ok((
@@ -1543,6 +1636,17 @@ fn sync_copy_pause(state: &ClientState, shared: &Shared) {
     shared.set_viewer_copy_pane(&state.name, state.viewer_id, pane_id);
 }
 
+fn viewer_tab(shared: &Shared, state: &ClientState) -> usize {
+    shared.viewer_tab(&state.name, state.viewer_id).unwrap_or(0)
+}
+
+fn move_viewer_to_tab(shared: &Shared, state: &mut ClientState, tab: usize) {
+    shared.set_viewer_tab(&state.name, state.viewer_id, tab);
+    state.scroll_top = None;
+    state.copy_mode = None;
+    state.wake.wake();
+}
+
 async fn process_attached_message(
     state: &mut ClientState,
     shared: &Shared,
@@ -1552,6 +1656,7 @@ async fn process_attached_message(
     if !live_name.is_empty() {
         state.name = live_name;
     }
+    let tab = viewer_tab(shared, state);
     if state.copy_mode.is_some()
         && !matches!(
             &message,
@@ -1585,7 +1690,7 @@ async fn process_attached_message(
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => session.write_input(&bytes).await,
+                    Some(session) => session.write_input_for_tab(tab, &bytes).await,
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,
@@ -1609,12 +1714,7 @@ async fn process_attached_message(
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => {
-                        let pane = session.active_pane_mut();
-                        let application = pane.terminal().application_cursor_keys();
-                        let bytes = terminal::encode_key(mods, key, application);
-                        pane.write_input(&bytes).await
-                    }
+                    Some(session) => session.key_input_for_tab(tab, mods, key).await,
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,
@@ -1652,12 +1752,14 @@ async fn process_attached_message(
                         "session ended".to_string(),
                     );
                 };
-                session.selection_text(
-                    first_line as usize,
-                    usize::from(first_col),
-                    last_line as usize,
-                    usize::from(last_col),
-                )
+                session.with_tab(tab, |session| {
+                    session.selection_text(
+                        first_line as usize,
+                        usize::from(first_col),
+                        last_line as usize,
+                        usize::from(last_col),
+                    )
+                })
             };
             match result {
                 Ok(text) => {
@@ -1717,6 +1819,7 @@ async fn process_attached_message(
                 }
                 Err(error) => {
                     let (code, message) = session_error_to_proto(&error);
+                    shared.notify_session(&state.name);
                     AttachedAction::Error(code, message)
                 }
             }
@@ -1759,16 +1862,18 @@ async fn process_attached_message(
                         "session ended".to_string(),
                     );
                 };
-                match session.active_pane_mut().terminal_mut().scroll_metrics() {
-                    Ok((scrollback_rows, _)) => {
-                        scroll_viewer_by(state, scrollback_rows, i64::from(delta_lines));
-                        Ok(())
-                    }
-                    Err(error) => Err(SessionError::Backend(error.to_string())),
-                }
+                session.with_tab(tab, |session| {
+                    session
+                        .active_pane_mut()
+                        .terminal_mut()
+                        .scroll_metrics()
+                        .map(|(scrollback_rows, _)| scrollback_rows)
+                        .map_err(|error| SessionError::Backend(error.to_string()))
+                })
             };
             match result {
-                Ok(()) => {
+                Ok(scrollback_rows) => {
+                    scroll_viewer_by(state, scrollback_rows, i64::from(delta_lines));
                     state.wake.wake();
                     AttachedAction::Continue
                 }
@@ -1782,7 +1887,7 @@ async fn process_attached_message(
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => session.paste_text(&text).await,
+                    Some(session) => session.paste_text_for_tab(tab, &text).await,
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,
@@ -1806,7 +1911,7 @@ async fn process_attached_message(
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => session.paste_paths(&paths).await,
+                    Some(session) => session.paste_paths_for_tab(tab, &paths).await,
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,
@@ -1830,7 +1935,7 @@ async fn process_attached_message(
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => session.click_grid_at(row, col),
+                    Some(session) => session.click_grid_at_for_viewer(tab, row, col),
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,
@@ -1840,12 +1945,16 @@ async fn process_attached_message(
                 }
             };
             match result {
-                Ok(changed) => {
-                    if changed {
-                        shared.notify_session(&state.name);
-                    }
+                Ok(GridClick::TabSelected(new_tab)) => {
+                    move_viewer_to_tab(shared, state, new_tab);
+                    shared.notify_session(&state.name);
                     AttachedAction::Continue
                 }
+                Ok(GridClick::FocusChanged) => {
+                    shared.notify_session(&state.name);
+                    AttachedAction::Continue
+                }
+                Ok(GridClick::Unchanged) => AttachedAction::Continue,
                 Err(error) => {
                     let (code, message) = session_error_to_proto(&error);
                     AttachedAction::Error(code, message)
@@ -1856,7 +1965,7 @@ async fn process_attached_message(
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => session.mouse_input(event).await,
+                    Some(session) => session.mouse_input_for_tab(tab, event).await,
                     None => {
                         return AttachedAction::Error(
                             error_code::SESSION_ENDED,
@@ -1945,7 +2054,10 @@ async fn process_attached_message(
             let inject = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&state.name) {
-                    Some(session) => session.inject_upload(&finished).await,
+                    Some(session) => {
+                        let pane_id = session.with_tab(tab, |session| session.active_pane_id());
+                        session.inject_upload_to(pane_id, &finished).await
+                    }
                     None => Err(upload::UploadError::Failed("session ended".to_string())),
                 }
             };
@@ -2108,6 +2220,7 @@ async fn handle_command(
     command: Command,
 ) -> AttachedAction {
     let name = state.name.clone();
+    let tab = viewer_tab(shared, state);
     match command {
         Command::Detach => {
             remove_viewer(&name, state.viewer_id, shared).await;
@@ -2116,7 +2229,8 @@ async fn handle_command(
         Command::NewTab => {
             let result = shared.sessions.manager().lock().await.new_tab(&name);
             match result {
-                Ok(_) => {
+                Ok(info) => {
+                    move_viewer_to_tab(shared, state, (info.tab_index - 1) as usize);
                     shared.notify_session(&name);
                     AttachedAction::Continue
                 }
@@ -2127,7 +2241,13 @@ async fn handle_command(
             }
         }
         Command::NewPane => {
-            let result = shared.sessions.manager().lock().await.new_pane(&name);
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&name) {
+                    Some(session) => session.with_tab(tab, |session| session.new_pane()),
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
             match result {
                 Ok(_) => {
                     shared.notify_session(&name);
@@ -2140,12 +2260,13 @@ async fn handle_command(
             }
         }
         Command::NewFloatingPane => {
-            let result = shared
-                .sessions
-                .manager()
-                .lock()
-                .await
-                .new_floating_pane(&name);
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&name) {
+                    Some(session) => session.with_tab(tab, |session| session.new_floating_pane()),
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
             match result {
                 Ok(_) => {
                     shared.notify_session(&name);
@@ -2160,7 +2281,12 @@ async fn handle_command(
         Command::ToggleZoom => {
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
-                manager.toggle_zoom(&name, None).map(|_| ())
+                match manager.session_mut(&name) {
+                    Some(session) => {
+                        session.with_tab(tab, |session| session.toggle_zoom(None).map(|_| ()))
+                    }
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
             };
             match result {
                 Ok(()) => {
@@ -2176,9 +2302,12 @@ async fn handle_command(
         Command::ResizePane { direction, cells } => {
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
-                manager
-                    .resize_pane(&name, None, direction, cells)
-                    .map(|_| ())
+                match manager.session_mut(&name) {
+                    Some(session) => session.with_tab(tab, |session| {
+                        session.resize_pane(None, direction, cells).map(|_| ())
+                    }),
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
             };
             match result {
                 Ok(()) => {
@@ -2194,7 +2323,12 @@ async fn handle_command(
         Command::SwapPane { direction } => {
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
-                manager.swap_pane(&name, None, direction).map(|_| ())
+                match manager.session_mut(&name) {
+                    Some(session) => session.with_tab(tab, |session| {
+                        session.swap_pane(None, direction).map(|_| ())
+                    }),
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
             };
             match result {
                 Ok(()) => {
@@ -2208,15 +2342,16 @@ async fn handle_command(
             }
         }
         Command::SelectTab(index) => {
-            let result = shared
-                .sessions
-                .manager()
-                .lock()
-                .await
-                .select_tab(&name, index);
+            let result = {
+                let mut manager = shared.sessions.manager().lock().await;
+                match manager.session_mut(&name) {
+                    Some(session) => session.activate_viewer_tab(index).map(|_| ()),
+                    None => Err(SessionError::NotFound(name.clone())),
+                }
+            };
             match result {
-                Ok(_) => {
-                    shared.notify_session(&name);
+                Ok(()) => {
+                    move_viewer_to_tab(shared, state, (index - 1) as usize);
                     AttachedAction::Continue
                 }
                 Err(error) => {
@@ -2228,10 +2363,10 @@ async fn handle_command(
         Command::NextTab | Command::PrevTab => {
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
-                match manager.session(&name) {
+                match manager.session_mut(&name) {
                     Some(session) => {
                         let count = session.tab_count() as u16;
-                        let active = session.active_tab_index() as u16 + 1;
+                        let active = tab as u16 + 1;
                         let target = match command {
                             Command::NextTab => {
                                 if active >= count {
@@ -2249,14 +2384,14 @@ async fn handle_command(
                             }
                             _ => active,
                         };
-                        manager.select_tab(&name, target).map(|_| ())
+                        session.activate_viewer_tab(target).map(|_| target)
                     }
                     None => Err(SessionError::NotFound(name.clone())),
                 }
             };
             match result {
-                Ok(()) => {
-                    shared.notify_session(&name);
+                Ok(target) => {
+                    move_viewer_to_tab(shared, state, (target - 1) as usize);
                     AttachedAction::Continue
                 }
                 Err(error) => {
@@ -2273,7 +2408,7 @@ async fn handle_command(
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&name) {
-                    Some(session) => match command {
+                    Some(session) => session.with_tab(tab, |session| match command {
                         Command::NextPane => session.next_pane().map(|_| ()),
                         Command::FocusPaneLeft => {
                             session.focus_pane_direction(FocusDirection::Left);
@@ -2292,7 +2427,7 @@ async fn handle_command(
                             Ok(())
                         }
                         _ => Ok(()),
-                    },
+                    }),
                     None => Err(SessionError::NotFound(name.clone())),
                 }
             };
@@ -2308,39 +2443,55 @@ async fn handle_command(
             }
         }
         Command::CloseTab => {
-            let result = {
+            let (result, closed) = {
                 let mut manager = shared.sessions.manager().lock().await;
-                match manager.session(&name) {
-                    Some(session) => {
-                        let index = session.active_tab_index() as u16 + 1;
-                        manager.close_tab(&name, index)
+                match manager.close_tab(&name, (tab + 1) as u16) {
+                    Ok(outcome) => {
+                        let closed = (outcome == CloseOutcome::TabClosed).then(|| {
+                            let count = manager
+                                .session(&name)
+                                .map_or(0, |session| session.tab_count());
+                            (tab, count)
+                        });
+                        (Ok(outcome), closed)
                     }
-                    None => Err(SessionError::NotFound(name.clone())),
+                    Err(error) => (Err(error), None),
                 }
             };
-            finish_close(state, shared, result).await
+            finish_close(state, shared, result, closed).await
         }
         Command::ClosePane => {
-            let result = {
+            let (result, closed) = {
                 let mut manager = shared.sessions.manager().lock().await;
-                match manager.session(&name) {
-                    Some(session) => {
-                        let pane_id = session.active_pane_id();
-                        manager.close_pane(&name, pane_id)
-                    }
+                let pane_id = match manager.session_mut(&name) {
+                    Some(session) => Ok(session.with_tab(tab, |session| session.active_pane_id())),
                     None => Err(SessionError::NotFound(name.clone())),
+                };
+                match pane_id.and_then(|pane_id| manager.close_pane(&name, pane_id)) {
+                    Ok(outcome) => {
+                        let closed = (outcome == CloseOutcome::TabClosed).then(|| {
+                            let count = manager
+                                .session(&name)
+                                .map_or(0, |session| session.tab_count());
+                            (tab, count)
+                        });
+                        (Ok(outcome), closed)
+                    }
+                    Err(error) => (Err(error), None),
                 }
             };
-            finish_close(state, shared, result).await
+            finish_close(state, shared, result, closed).await
         }
         Command::CopyMode => {
             let result = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&name) {
-                    Some(session) => match session.start_copy_mode(state.scroll_top) {
-                        Ok(copy) => Ok((copy, session.view_epoch())),
-                        Err(error) => Err(error),
-                    },
+                    Some(session) => session.with_tab(tab, |session| {
+                        match session.start_copy_mode(state.scroll_top) {
+                            Ok(copy) => Ok((copy, session.view_epoch())),
+                            Err(error) => Err(error),
+                        }
+                    }),
                     None => Err(SessionError::NotFound(name.clone())),
                 }
             };
@@ -2359,41 +2510,38 @@ async fn handle_command(
             }
         }
         Command::ScrollUp | Command::ScrollDown | Command::ScrollTop | Command::ScrollBottom => {
-            let result: Result<(), SessionError> = {
+            let result: Result<(u16, usize), SessionError> = {
                 let mut manager = shared.sessions.manager().lock().await;
                 match manager.session_mut(&name) {
-                    Some(session) => {
+                    Some(session) => session.with_tab(tab, |session| {
                         let pane = session.active_pane_mut();
                         let rows = pane.terminal().rows();
-                        let metrics = pane.terminal_mut().scroll_metrics();
-                        match metrics {
-                            Ok((scrollback_rows, _)) => {
-                                let step = i64::from((rows / 2).max(1));
-                                match command {
-                                    Command::ScrollUp => {
-                                        scroll_viewer_by(state, scrollback_rows, step);
-                                    }
-                                    Command::ScrollDown => {
-                                        scroll_viewer_by(state, scrollback_rows, -step);
-                                    }
-                                    Command::ScrollTop => {
-                                        scroll_viewer_to(state, scrollback_rows, 0);
-                                    }
-                                    Command::ScrollBottom => {
-                                        scroll_viewer_to(state, scrollback_rows, scrollback_rows);
-                                    }
-                                    _ => {}
-                                }
-                                Ok(())
-                            }
-                            Err(error) => Err(SessionError::Backend(error.to_string())),
-                        }
-                    }
+                        pane.terminal_mut()
+                            .scroll_metrics()
+                            .map(|(scrollback_rows, _)| (rows, scrollback_rows))
+                            .map_err(|error| SessionError::Backend(error.to_string()))
+                    }),
                     None => Err(SessionError::NotFound(name.clone())),
                 }
             };
             match result {
-                Ok(()) => {
+                Ok((rows, scrollback_rows)) => {
+                    let step = i64::from((rows / 2).max(1));
+                    match command {
+                        Command::ScrollUp => {
+                            scroll_viewer_by(state, scrollback_rows, step);
+                        }
+                        Command::ScrollDown => {
+                            scroll_viewer_by(state, scrollback_rows, -step);
+                        }
+                        Command::ScrollTop => {
+                            scroll_viewer_to(state, scrollback_rows, 0);
+                        }
+                        Command::ScrollBottom => {
+                            scroll_viewer_to(state, scrollback_rows, scrollback_rows);
+                        }
+                        _ => {}
+                    }
                     state.wake.wake();
                     AttachedAction::Continue
                 }
@@ -2411,9 +2559,16 @@ async fn handle_command_line(
     shared: &Shared,
     line: &str,
 ) -> AttachedAction {
+    let tab = viewer_tab(shared, state);
     let result = {
         let mut manager = shared.sessions.manager().lock().await;
-        manager.dispatch_command(&state.name, line)
+        let result = manager.dispatch_viewer_command(&state.name, line, tab);
+        if let Ok(reply) = &result
+            && let Some((removed, new_count)) = reply.closed_tab
+        {
+            shared.remap_viewer_tabs_after_tab_removed(&state.name, removed, new_count);
+        }
+        result
     };
     let reply = match result {
         Ok(reply) => reply,
@@ -2446,6 +2601,13 @@ async fn handle_command_line(
         shared.rename_attached(old, new).await;
         state.name = new.clone();
     }
+    if let Some(selected) = reply.selected_tab {
+        move_viewer_to_tab(shared, state, (selected - 1) as usize);
+    } else if reply.closed_tab.is_some() {
+        state.scroll_top = None;
+        state.copy_mode = None;
+        state.wake.wake();
+    }
     {
         let mut manager = shared.sessions.manager().lock().await;
         if let Some(session) = manager.session_mut(&state.name) {
@@ -2474,9 +2636,10 @@ async fn handle_command_line(
 }
 
 async fn finish_close(
-    state: &ClientState,
+    state: &mut ClientState,
     shared: &Shared,
     result: Result<CloseOutcome, SessionError>,
+    closed: Option<(usize, usize)>,
 ) -> AttachedAction {
     match result {
         Ok(CloseOutcome::SessionEnded) => {
@@ -2484,6 +2647,11 @@ async fn finish_close(
             AttachedAction::Close
         }
         Ok(_) => {
+            if let Some((removed, new_count)) = closed {
+                shared.remap_viewer_tabs_after_tab_removed(&state.name, removed, new_count);
+                state.scroll_top = None;
+                state.copy_mode = None;
+            }
             shared.notify_session(&state.name);
             AttachedAction::Continue
         }
@@ -2571,6 +2739,11 @@ async fn handle_control(
                 }
                 if let Some(name) = &outcome.ended_session {
                     shared.disconnect_session(name).await;
+                }
+                if let Some((removed, new_count)) = outcome.closed_tab
+                    && let Some(name) = &notify_name
+                {
+                    shared.remap_viewer_tabs_after_tab_removed(name, removed, new_count);
                 }
                 if outcome.ended_session.is_none()
                     && mutation
@@ -2823,6 +2996,7 @@ mod tests {
         writer: tokio::io::WriteHalf<Stream>,
         rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
         screen: Screen,
+        title: String,
         _task: tokio::task::JoinHandle<()>,
     }
 
@@ -2855,13 +3029,15 @@ mod tests {
                 other => panic!("unexpected hello reply: {other:?}"),
             }
             let mut screen = Screen::default();
+            let mut title = String::new();
             loop {
                 let message = recv(&mut stream).await.expect("initial view");
-                match message {
+                match &message {
                     Message::Full(_) | Message::Cells(_) => {
                         screen.apply(&message);
                         break;
                     }
+                    Message::WindowTitle { title: initial } => title = initial.clone(),
                     _ => {}
                 }
             }
@@ -2878,7 +3054,36 @@ mod tests {
                 writer: write_half,
                 rx,
                 screen,
+                title,
                 _task: task,
+            }
+        }
+
+        fn record(&mut self, message: &Message) {
+            if matches!(message, Message::Full(_) | Message::Cells(_)) {
+                self.screen.apply(message);
+            }
+            if let Message::WindowTitle { title } = message {
+                self.title = title.clone();
+            }
+        }
+
+        async fn wait_title(&mut self, expected: &str) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while self.title != expected {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for title '{expected}', got '{}'",
+                    self.title
+                );
+                let message = tokio::time::timeout(remaining, self.rx.recv())
+                    .await
+                    .expect("title timeout");
+                let Some(message) = message else {
+                    panic!("connection closed while waiting for title '{expected}'");
+                };
+                self.record(&message);
             }
         }
 
@@ -2917,9 +3122,13 @@ mod tests {
         }
 
         async fn recv(&mut self) -> Option<Message> {
-            tokio::time::timeout(Duration::from_secs(15), self.rx.recv())
+            let message = tokio::time::timeout(Duration::from_secs(15), self.rx.recv())
                 .await
-                .expect("recv timeout")
+                .expect("recv timeout");
+            if let Some(message) = &message {
+                self.record(message);
+            }
+            message
         }
 
         async fn recv_until<F: Fn(&Message) -> bool>(&mut self, predicate: F) -> Message {
@@ -3799,6 +4008,35 @@ mod tests {
         }
     }
 
+    async fn wait_screen(viewer: &mut ViewerClient, predicate: impl Fn(&str) -> bool) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let text = viewer.screen.text();
+            if predicate(&text) {
+                return text;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for screen state; current:\n{}",
+                viewer.screen.text()
+            );
+            let message = match tokio::time::timeout(remaining, viewer.rx.recv()).await {
+                Ok(Some(message)) => message,
+                Ok(None) => panic!("connection closed waiting for screen state"),
+                Err(_) => panic!(
+                    "timed out waiting for screen update; current:\n{}",
+                    viewer.screen.text()
+                ),
+            };
+            viewer.record(&message);
+            let text = viewer.screen.text();
+            if predicate(&text) {
+                return text;
+            }
+        }
+    }
+
     async fn wait_view_contains(viewer: &mut ViewerClient, needle: &str) -> String {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -3890,6 +4128,203 @@ mod tests {
             3,
             ControlAction::SessionKill {
                 name: "shared".to_string(),
+            },
+        )
+        .await;
+        drop((a, b));
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_viewers_keep_independent_active_tabs() {
+        let endpoint = unique_endpoint("viewer-tabs");
+        let (handle, _shared) = start_server(&endpoint, default_config()).await;
+
+        let mut a = ViewerClient::connect(&endpoint, "tabs", 40, 8, false).await;
+        let mut b = ViewerClient::connect(&endpoint, "tabs", 40, 8, false).await;
+
+        a.send(Message::CommandLine {
+            line: "rename-tab first".to_string(),
+        })
+        .await;
+        a.wait_title("first").await;
+        b.wait_title("first").await;
+
+        // B creates and enters a second tab; A stays on tab 1.
+        b.send(Message::Command(Command::NewTab)).await;
+        b.send(Message::CommandLine {
+            line: "rename-tab second".to_string(),
+        })
+        .await;
+        b.wait_title("second").await;
+        let _ = a.recv_view().await;
+        assert_eq!(a.title, "first", "A followed B's new tab");
+
+        a.send(Message::Input {
+            bytes: b"echo tab-one-marker\r".to_vec(),
+        })
+        .await;
+        let view_a = wait_screen(&mut a, |text| text.contains("tab-one-marker")).await;
+        assert!(!view_a.contains("tab-two-marker"), "{view_a}");
+        assert_eq!(a.title, "first");
+        b.send(Message::Input {
+            bytes: b"echo tab-two-marker\r".to_vec(),
+        })
+        .await;
+        let view_b = wait_screen(&mut b, |text| text.contains("tab-two-marker")).await;
+        assert!(!view_b.contains("tab-one-marker"), "{view_b}");
+        assert_eq!(b.title, "second");
+
+        // Command-line select-tab changes only the requesting viewer.
+        a.send(Message::CommandLine {
+            line: "select-tab 2".to_string(),
+        })
+        .await;
+        a.wait_title("second").await;
+        let view_a = wait_screen(&mut a, |text| text.contains("tab-two-marker")).await;
+        assert!(!view_a.contains("tab-one-marker"), "{view_a}");
+        b.send(Message::CommandLine {
+            line: "select-tab 1".to_string(),
+        })
+        .await;
+        b.wait_title("first").await;
+        let view_b = wait_screen(&mut b, |text| text.contains("tab-one-marker")).await;
+        assert!(!view_b.contains("tab-two-marker"), "{view_b}");
+        assert_eq!(a.title, "second", "B's tab switch moved A");
+        assert!(a.screen.text().contains("tab-two-marker"));
+
+        // Next/PrevTab use the sender's tab, not the session default.
+        b.send(Message::Command(Command::NextTab)).await;
+        b.wait_title("second").await;
+        a.send(Message::Command(Command::PrevTab)).await;
+        a.wait_title("first").await;
+        let view_a = wait_screen(&mut a, |text| text.contains("tab-one-marker")).await;
+        assert!(!view_a.contains("tab-two-marker"), "{view_a}");
+        assert_eq!(b.title, "second", "A's tab switch moved B");
+
+        // A creates a third tab; closing tab 1 shifts both viewers' indices but keeps
+        // each viewer on its own surviving tab.
+        a.send(Message::Command(Command::NewTab)).await;
+        a.send(Message::CommandLine {
+            line: "rename-tab third".to_string(),
+        })
+        .await;
+        a.wait_title("third").await;
+        a.send(Message::Input {
+            bytes: b"echo tab-three-marker\r".to_vec(),
+        })
+        .await;
+        let view_a = wait_screen(&mut a, |text| text.contains("tab-three-marker")).await;
+        assert!(!view_a.contains("tab-two-marker"), "{view_a}");
+
+        let mut control = open_control(&endpoint).await;
+        control_ok(
+            &mut control,
+            1,
+            ControlAction::TabClose {
+                session: "tabs".to_string(),
+                index: 1,
+            },
+        )
+        .await;
+        let view_b = wait_screen(&mut b, |text| {
+            text.contains("tab-two-marker")
+                && text.contains("1:second")
+                && !text.contains("1:first")
+        })
+        .await;
+        assert!(!view_b.contains("tab-three-marker"), "{view_b}");
+        assert_eq!(b.title, "second");
+        let view_a = wait_screen(&mut a, |text| {
+            text.contains("tab-three-marker") && text.contains("2:third")
+        })
+        .await;
+        assert!(!view_a.contains("tab-two-marker"), "{view_a}");
+        assert_eq!(a.title, "third");
+
+        control_ok(
+            &mut control,
+            2,
+            ControlAction::SessionKill {
+                name: "tabs".to_string(),
+            },
+        )
+        .await;
+        drop((a, b));
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_viewer_tab_row_click_changes_only_clicking_viewer() {
+        let mut config = default_config();
+        config.tabs.format = Some("I#{index} ".to_string());
+        config.tabs.current_format = Some("C#{index} ".to_string());
+        let endpoint = unique_endpoint("viewer-tab-click");
+        let (handle, _shared) = start_server(&endpoint, config).await;
+
+        let mut a = ViewerClient::connect(&endpoint, "clicktabs", 30, 6, false).await;
+        let mut b = ViewerClient::connect(&endpoint, "clicktabs", 30, 6, false).await;
+
+        a.send(Message::CommandLine {
+            line: "rename-tab first".to_string(),
+        })
+        .await;
+        a.wait_title("first").await;
+        b.wait_title("first").await;
+
+        b.send(Message::Command(Command::NewTab)).await;
+        b.send(Message::CommandLine {
+            line: "rename-tab second".to_string(),
+        })
+        .await;
+        b.wait_title("second").await;
+        let _ = wait_screen(&mut a, |text| text.contains("C1 I2")).await;
+
+        a.send(Message::Command(Command::NewTab)).await;
+        a.send(Message::CommandLine {
+            line: "rename-tab third".to_string(),
+        })
+        .await;
+        a.wait_title("third").await;
+        let _ = wait_screen(&mut a, |text| text.contains("I1 I2 C3")).await;
+        let _ = wait_screen(&mut b, |text| text.contains("I1 C2 I3")).await;
+
+        // B clicks tab 1; A stays on its own tab 3.
+        b.send(Message::FocusPane { row: 0, col: 0 }).await;
+        let view_b = wait_screen(&mut b, |text| text.contains("C1 I2 I3")).await;
+        assert!(view_b.contains("C1 I2 I3"), "{view_b}");
+        assert_eq!(b.title, "first");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for message in a.drain() {
+            a.record(&message);
+        }
+        assert_eq!(a.title, "third");
+        assert!(a.screen.text().contains("I1 I2 C3"), "{}", a.screen.text());
+
+        // A clicks tab 2; B stays on its own tab 1.
+        a.send(Message::FocusPane { row: 0, col: 3 }).await;
+        let view_a = wait_screen(&mut a, |text| text.contains("I1 C2 I3")).await;
+        assert!(view_a.contains("I1 C2 I3"), "{view_a}");
+        assert_eq!(a.title, "second");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for message in b.drain() {
+            b.record(&message);
+        }
+        assert_eq!(b.title, "first");
+        assert!(b.screen.text().contains("C1 I2 I3"), "{}", b.screen.text());
+
+        let mut control = open_control(&endpoint).await;
+        control_ok(
+            &mut control,
+            1,
+            ControlAction::SessionKill {
+                name: "clicktabs".to_string(),
             },
         )
         .await;
@@ -4978,6 +5413,72 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon exits")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn server_failed_pane_command_notifies_without_closing_viewer() {
+        let endpoint = unique_endpoint("command-notice");
+        let (handle, shared) = start_server(&endpoint, default_config()).await;
+        let mut viewer = ViewerClient::connect(&endpoint, "tiny", 2, 3, false).await;
+
+        viewer.send(Message::Command(Command::NewPane)).await;
+        let result = viewer
+            .recv_until(|m| matches!(m, Message::CommandResult { .. }))
+            .await;
+        let Message::CommandResult {
+            ok,
+            message,
+            detach,
+        } = result
+        else {
+            panic!("expected CommandResult");
+        };
+        assert!(!ok);
+        assert_eq!(message, "no room for a new pane");
+        assert!(!detach);
+
+        viewer
+            .send(Message::CommandLine {
+                line: "rename-tab tiny".to_string(),
+            })
+            .await;
+        let result = viewer
+            .recv_until(|m| matches!(m, Message::CommandResult { .. }))
+            .await;
+        let Message::CommandResult { ok, .. } = result else {
+            panic!("expected CommandResult");
+        };
+        assert!(
+            ok,
+            "viewer must stay attached after a rejected pane command"
+        );
+        assert_eq!(
+            shared
+                .sessions
+                .manager()
+                .lock()
+                .await
+                .session("tiny")
+                .expect("session")
+                .tabs()[0]
+                .title(),
+            "tiny"
+        );
+
+        let mut control_stream = open_control(&endpoint).await;
+        control_ok(
+            &mut control_stream,
+            1,
+            ControlAction::SessionKill {
+                name: "tiny".to_string(),
+            },
+        )
+        .await;
+        drop(viewer);
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("daemon exits")

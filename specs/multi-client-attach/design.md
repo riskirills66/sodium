@@ -42,25 +42,27 @@ because attach never rejects a live session (R1).
 | `Session.attached: bool` | becomes viewer count; `is_attached()` is `count > 0` (R1, R9, R20) |
 | `Manager::attach(name, cols, rows)` | creates the session when absent (R22) or increments the viewer count; still warns nothing; resizes existing session to the attaching viewer's size (new viewer is most recently active, R4/R5) |
 | `Manager::detach(name)` | decrements the viewer count, saturating at zero (R8, R9) |
-| `Session.view_epoch: u64` | bumped by operations that change the viewed view: select tab/pane, focus change, zoom, new/close tab or pane, layout/resize (R16) |
+| `Session.view_epoch: u64` | bumped by shared view changes (control tab select, pane focus/select, zoom, new/close tab or pane, layout/resize); a viewer's own tab switch resets only that viewer (R16) |
 | `Session.graphics_removes` | becomes a sequenced log `(seq, GraphicsRemove)` with `graphics_removes_since(seq)` and `prune_graphics_removes(below_seq)` (R18) |
-| `Shared.attached` | `HashMap<String, Vec<Viewer>>` keyed by session; `Viewer { id, wake, size: Mutex<ViewerSize>, activity: u64, removes_seq: AtomicU64 }`; per-session activity counter starts at attach (R4, R5, R6, R7) |
+| `Shared.attached` | `HashMap<String, Vec<Viewer>>` keyed by session; `Viewer { id, wake, size: Mutex<ViewerSize>, tab: AtomicUsize, activity: u64, removes_seq: AtomicU64 }`; per-session activity counter starts at attach (R4, R5, R6, R7, R2) |
 | `Shared::register_attached` / `unregister_attached` / `notify_session` / `disconnect_session` / `rename_attached` | operate on every viewer of the session (R1, R8, R9, R10, R11, R12) |
-| `ClientState` | adds `viewer_id`, `size: ViewerSize { cols, rows, cell_metrics, viewport }`, `scroll_top: Option<usize>`, `view_epoch: u64`, `image_sent: HashSet<u32>`, `removes_seq: u64` (R4, R5, R13, R18) |
-| `compose_for_client(session, kitty, scroll_top, removes_seq)` | composes at the viewer's scroll offset and returns that viewer's new removals and sequence (R13, R18) |
+| `ClientState` | adds `viewer_id`, `size: ViewerSize { cols, rows, cell_metrics, viewport }`, `scroll_top: Option<usize>`, `view_epoch: u64`, `image_sent: HashSet<u32>`, `removes_seq: u64`; the active tab lives in the shared viewer registry so tab closures remap every viewer (R2, R4, R5, R13, R18) |
+| `compose_for_client(session, tab, kitty, scroll_top, removes_seq)` | composes the viewer's active `tab` at its scroll offset and returns that viewer's new removals and sequence (R2, R13, R18) |
 
 Errors keep the existing envelope: `Message::Error { code, message }`; `session '<name>' is already
 attached` is no longer produced by any code path (R1).
 
 ## Events / realtime
 
-- **Viewer registry** — attach registers a viewer entry and marks it most recently active; every
-  composition is still per connection (`ClientState::build_messages`), so frames stay coalesced per
-  viewer as today and every viewer renders the same session state — tabs, active tab, layout,
-  focused pane, terminals (R2). Input from any viewer is applied once to the shared session and
-  the wake-up repaints every viewer (R3). `notify_session` wakes every viewer of the session;
-  `disconnect_session` sends `Error { code: 7, message: "session ended" }` to every viewer and
-  removes them (R10).
+- **Viewer registry** — attach registers a viewer entry with the session default tab as its
+  active tab and marks it most recently active; every composition is per connection
+  (`ClientState::build_messages`) and per viewer tab, so tabs, per-tab layout/focus and terminals
+  are shared while each viewer renders its own active tab, tab highlight, status row and window
+  title (R2). `Input`/`Key`/paste/mouse/commands from a viewer target its active tab; shared
+  changes wake every viewer, and a viewer's own tab switch wakes only that viewer. Closing a tab
+  remaps every viewer's index (removed tab clamps, later tabs shift) before notifying (R2, R3).
+  `notify_session` wakes every viewer of the session; `disconnect_session` sends
+  `Error { code: 7, message: "session ended" }` to every viewer and removes them (R10).
 - **Size ownership (R4–R7)** — each viewer stores its last reported `ViewerSize` (from `Hello` and
   `Resize`). `activity` is bumped by attach, `Input`, `Key`, `Paste`, `PastePaths`, `Mouse`,
   `FocusPane`, `Command`, `CommandLine` (R5). `Resize` only updates that viewer's `ViewerSize`; if
@@ -87,8 +89,10 @@ attached` is no longer produced by any code path (R1).
   restores the bottom (the `capture_text` pattern), so other panes and the shared terminal are
   untouched. Keys/paste/mouse input from a viewer reset only the sender's `scroll_top` to `None`
   (R15); the server no longer calls `scroll_to_bottom` on the shared terminal for input. Each
-  client records the session's `view_epoch`; when it differs (tab/focus/zoom/layout change, R16) or
-  the grid dimensions changed (resize, R16), its `scroll_top` resets to `None`.
+  client records the session's `view_epoch`; when it differs (shared focus/zoom/layout/tab close
+  change, R16) or the grid dimensions changed (resize, R16), its `scroll_top` resets to `None`.
+  Changing a viewer's own active tab clears that viewer's `scroll_top` and copy mode without
+  changing other viewers' scroll views.
 - **Tabs position (R19)** — `TabsPosition` stays session-global (the status row is inside the grid,
   so per-viewer positions would give viewers different pane geometry and PTY sizes). Last reporter
   wins and every viewer is woken to redraw.
@@ -160,7 +164,8 @@ default background.
 | sizing policy (R4–R7) | latest active viewer; activity = attach/keys/paste/mouse/command; resize updates size only (R5) | smallest / largest / config key | user chose tmux's modern default; resize alone must not steal the grid while another viewer types |
 | owner leaves (R7) | most recently active remaining viewer becomes owner | keep last size / smallest | matches tmux `latest`; deterministic |
 | scroll view (R13–R17) | per viewer, absolute top line (pinned to content), shared terminal always at bottom | shared scroll offset | user chose tmux copy-mode-like behaviour; new output must not drag a reader |
-| scroll reset (R16) | reset all viewers on view change and grid resize | keep offset | avoids offset landing on a different tab/pane or a reflowed buffer |
+| scroll reset (R16) | reset all viewers on shared view change and grid resize; sender only on its own tab switch | keep offset | avoids offset landing on a different tab/pane or a reflowed buffer |
+| active tab (R2) | per viewer (stored in `Shared.attached`), session default for new viewers/control | shared active tab | user TODO: one viewer changing tabs must not move another; shared tabs/panes stay one session |
 | tabs row position (R19) | session-global, last reporter wins | per viewer | status row is inside the composed grid; per-viewer position would change pane geometry and PTY sizes |
 | graphics (R18) | per-viewer image-sent set + sequenced removal log | global sent set / broadcast | current single-slot drain would starve the second viewer |
 | wire compatibility (R21) | bump `PROTOCOL_VERSION` 9 → 10, remove `SESSION_BUSY` | keep v9 | client rendering contract changes with the daemon; old daemons must reject v10 clients |

@@ -2,7 +2,7 @@
 
 use sodium_proto::{PaneResizeDirection, PaneSwapDirection};
 
-use crate::session::{CloseOutcome, FocusDirection, SessionError, SessionManager};
+use crate::session::{CloseOutcome, FocusDirection, Session, SessionError, SessionManager};
 
 /// Result of one command line executed against the focused session/tab.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -12,6 +12,10 @@ pub struct CommandReply {
     pub ended_session: Option<String>,
     pub detach: bool,
     pub reload_config: bool,
+    /// Tab the requesting viewer should switch to, 1-based.
+    pub selected_tab: Option<u16>,
+    /// `(removed_zero_based_tab, remaining_tab_count)` after a tab was closed.
+    pub closed_tab: Option<(usize, usize)>,
 }
 
 impl CommandReply {
@@ -94,6 +98,53 @@ pub fn dispatch(
     session: &str,
     line: &str,
 ) -> Result<CommandReply, String> {
+    dispatch_inner(manager, session, line, None)
+}
+
+/// Execute one command line for an attached viewer on its active zero-based tab.
+pub fn dispatch_for_viewer(
+    manager: &mut SessionManager,
+    session: &str,
+    line: &str,
+    viewer_tab: usize,
+) -> Result<CommandReply, String> {
+    dispatch_inner(manager, session, line, Some(viewer_tab))
+}
+
+fn resolved_tab(
+    manager: &SessionManager,
+    session: &str,
+    viewer_tab: Option<usize>,
+) -> Result<usize, String> {
+    let session = manager
+        .session(session)
+        .ok_or_else(|| SessionError::NotFound(session.to_string()))
+        .map_err(map_error)?;
+    Ok(match viewer_tab {
+        Some(tab) => tab.min(session.tab_count().saturating_sub(1)),
+        None => session.active_tab_index(),
+    })
+}
+
+fn in_tab<T>(
+    manager: &mut SessionManager,
+    session: &str,
+    tab: usize,
+    f: impl FnOnce(&mut Session) -> Result<T, SessionError>,
+) -> Result<T, String> {
+    let session = manager
+        .session_mut(session)
+        .ok_or_else(|| SessionError::NotFound(session.to_string()))
+        .map_err(map_error)?;
+    session.with_tab(tab, f).map_err(map_error)
+}
+
+fn dispatch_inner(
+    manager: &mut SessionManager,
+    session: &str,
+    line: &str,
+    viewer_tab: Option<usize>,
+) -> Result<CommandReply, String> {
     let Some((name, rest)) = split_command(line) else {
         return Err("empty command".to_string());
     };
@@ -119,6 +170,12 @@ pub fn dispatch(
                 return Err("usage: rename-tab [index] <title>".to_string());
             }
             let (index, title) = parse_tab_title_args(title)?;
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let index = match (index, viewer_tab) {
+                (Some(index), _) => Some(index),
+                (None, Some(_)) => Some((tab + 1) as u16),
+                (None, None) => None,
+            };
             let tab = manager
                 .rename_tab(session, index, &title)
                 .map_err(map_error)?;
@@ -131,23 +188,29 @@ pub fn dispatch(
                 return Err(format!("usage: {name}"));
             }
             let info = manager.new_tab(session).map_err(map_error)?;
-            Ok(CommandReply::message(format!(
+            let mut reply = CommandReply::message(format!(
                 "created tab {} (pane {})",
                 info.tab_index, info.pane_id
-            )))
+            ));
+            if viewer_tab.is_some() {
+                reply.selected_tab = Some(info.tab_index);
+            }
+            Ok(reply)
         }
         "new-pane" | "split-window" => {
             if !args.is_empty() {
                 return Err(format!("usage: {name}"));
             }
-            let pane = manager.new_pane(session).map_err(map_error)?;
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let pane = in_tab(manager, session, tab, |session| session.new_pane())?;
             Ok(CommandReply::message(format!("created pane {pane}")))
         }
         "new-floating-pane" => {
             if !args.is_empty() {
                 return Err(format!("usage: {name}"));
             }
-            let pane = manager.new_floating_pane(session).map_err(map_error)?;
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let pane = in_tab(manager, session, tab, |session| session.new_floating_pane())?;
             Ok(CommandReply::message(format!(
                 "created floating pane {pane}"
             )))
@@ -156,21 +219,21 @@ pub fn dispatch(
             if !args.is_empty() {
                 return Err(format!("usage: {name}"));
             }
-            toggle_zoom_reply(manager, session)
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            toggle_zoom_reply(manager, session, tab)
         }
         "resize-pane" => {
             if args.len() == 1 && args[0] == "-Z" {
-                return toggle_zoom_reply(manager, session);
+                let tab = resolved_tab(manager, session, viewer_tab)?;
+                return toggle_zoom_reply(manager, session, tab);
             }
             let (direction, cells) = parse_resize_pane_args(&args)?;
-            let pane = manager
-                .session(session)
-                .ok_or_else(|| SessionError::NotFound(session.to_string()))
-                .map_err(map_error)?
-                .active_pane_id();
-            let changed = manager
-                .resize_pane(session, None, direction, cells)
-                .map_err(map_error)?;
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let (pane, changed) = in_tab(manager, session, tab, |session| {
+                let pane = session.active_pane_id();
+                let changed = session.resize_pane(None, direction, cells)?;
+                Ok((pane, changed))
+            })?;
             Ok(CommandReply::message(if changed {
                 format!("resized pane {pane}")
             } else {
@@ -186,14 +249,12 @@ pub fn dispatch(
                 "-D" => PaneSwapDirection::Down,
                 _ => return Err("usage: swap-pane -U|-D".to_string()),
             };
-            let pane = manager
-                .session(session)
-                .ok_or_else(|| SessionError::NotFound(session.to_string()))
-                .map_err(map_error)?
-                .active_pane_id();
-            let changed = manager
-                .swap_pane(session, None, direction)
-                .map_err(map_error)?;
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let (pane, changed) = in_tab(manager, session, tab, |session| {
+                let pane = session.active_pane_id();
+                let changed = session.swap_pane(None, direction)?;
+                Ok((pane, changed))
+            })?;
             Ok(CommandReply::message(if changed {
                 format!("swapped pane {pane}")
             } else {
@@ -204,17 +265,18 @@ pub fn dispatch(
             if !args.is_empty() {
                 return Err(format!("usage: {name}"));
             }
-            let index = manager
-                .session(session)
-                .ok_or_else(|| SessionError::NotFound(session.to_string()))
-                .map_err(map_error)?
-                .active_tab_index() as u16
-                + 1;
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let index = (tab + 1) as u16;
             let outcome = manager.close_tab(session, index).map_err(map_error)?;
             let ended = (outcome == CloseOutcome::SessionEnded).then(|| session.to_string());
+            let closed_tab = (outcome == CloseOutcome::TabClosed).then(|| {
+                let count = manager.session(session).map_or(0, |s| s.tab_count());
+                (tab, count)
+            });
             Ok(CommandReply {
                 message: format!("closed tab {index}"),
                 ended_session: ended,
+                closed_tab,
                 ..CommandReply::default()
             })
         }
@@ -222,16 +284,23 @@ pub fn dispatch(
             if !args.is_empty() {
                 return Err(format!("usage: {name}"));
             }
-            let pane = manager
-                .session(session)
-                .ok_or_else(|| SessionError::NotFound(session.to_string()))
-                .map_err(map_error)?
-                .active_pane_id();
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let pane = in_tab(
+                manager,
+                session,
+                tab,
+                |session| Ok(session.active_pane_id()),
+            )?;
             let outcome = manager.close_pane(session, pane).map_err(map_error)?;
             let ended = (outcome == CloseOutcome::SessionEnded).then(|| session.to_string());
+            let closed_tab = (outcome == CloseOutcome::TabClosed).then(|| {
+                let count = manager.session(session).map_or(0, |s| s.tab_count());
+                (tab, count)
+            });
             Ok(CommandReply {
                 message: format!("closed pane {pane}"),
                 ended_session: ended,
+                closed_tab,
                 ..CommandReply::default()
             })
         }
@@ -242,23 +311,33 @@ pub fn dispatch(
             let index = args[0]
                 .parse::<u16>()
                 .map_err(|_| format!("invalid tab index '{}'", args[0]))?;
-            manager.select_tab(session, index).map_err(map_error)?;
-            Ok(CommandReply::message(format!("selected tab {index}")))
+            if viewer_tab.is_some() {
+                let session = manager
+                    .session_mut(session)
+                    .ok_or_else(|| SessionError::NotFound(session.to_string()))
+                    .map_err(map_error)?;
+                session.activate_viewer_tab(index).map_err(map_error)?;
+                Ok(CommandReply {
+                    message: format!("selected tab {index}"),
+                    selected_tab: Some(index),
+                    ..CommandReply::default()
+                })
+            } else {
+                manager.select_tab(session, index).map_err(map_error)?;
+                Ok(CommandReply::message(format!("selected tab {index}")))
+            }
         }
         "next-tab" | "prev-tab" => {
             if !args.is_empty() {
                 return Err(format!("usage: {name}"));
             }
-            let (count, active) = manager
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let count = manager
                 .session(session)
                 .ok_or_else(|| SessionError::NotFound(session.to_string()))
-                .map_err(map_error)
-                .map(|session| {
-                    (
-                        session.tab_count() as u16,
-                        session.active_tab_index() as u16 + 1,
-                    )
-                })?;
+                .map_err(map_error)?
+                .tab_count() as u16;
+            let active = tab as u16 + 1;
             let target = if name == "next-tab" {
                 if active >= count { 1 } else { active + 1 }
             } else if active <= 1 {
@@ -266,19 +345,28 @@ pub fn dispatch(
             } else {
                 active - 1
             };
-            manager.select_tab(session, target).map_err(map_error)?;
-            Ok(CommandReply::message(format!("selected tab {target}")))
+            if viewer_tab.is_some() {
+                let session = manager
+                    .session_mut(session)
+                    .ok_or_else(|| SessionError::NotFound(session.to_string()))
+                    .map_err(map_error)?;
+                session.activate_viewer_tab(target).map_err(map_error)?;
+                Ok(CommandReply {
+                    message: format!("selected tab {target}"),
+                    selected_tab: Some(target),
+                    ..CommandReply::default()
+                })
+            } else {
+                manager.select_tab(session, target).map_err(map_error)?;
+                Ok(CommandReply::message(format!("selected tab {target}")))
+            }
         }
         "next-pane" => {
             if !args.is_empty() {
                 return Err("usage: next-pane".to_string());
             }
-            let pane = manager
-                .session_mut(session)
-                .ok_or_else(|| SessionError::NotFound(session.to_string()))
-                .map_err(map_error)?
-                .next_pane()
-                .map_err(map_error)?;
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let pane = in_tab(manager, session, tab, |session| session.next_pane())?;
             Ok(CommandReply::message(format!("focused pane {pane}")))
         }
         "select-pane" => {
@@ -288,8 +376,12 @@ pub fn dispatch(
             let pane = args[0]
                 .parse::<u32>()
                 .map_err(|_| format!("invalid pane id '{}'", args[0]))?;
-            manager.select_pane(session, pane).map_err(map_error)?;
-            Ok(CommandReply::message(format!("selected pane {pane}")))
+            let (tab, pane) = manager.select_pane(session, pane).map_err(map_error)?;
+            let mut reply = CommandReply::message(format!("selected pane {pane}"));
+            if viewer_tab.is_some() {
+                reply.selected_tab = Some(tab);
+            }
+            Ok(reply)
         }
         "focus-left" | "focus-right" | "focus-up" | "focus-down" => {
             if !args.is_empty() {
@@ -301,11 +393,10 @@ pub fn dispatch(
                 "focus-up" => FocusDirection::Up,
                 _ => FocusDirection::Down,
             };
-            let moved = manager
-                .session_mut(session)
-                .ok_or_else(|| SessionError::NotFound(session.to_string()))
-                .map_err(map_error)?
-                .focus_pane_direction(direction);
+            let tab = resolved_tab(manager, session, viewer_tab)?;
+            let moved = in_tab(manager, session, tab, |session| {
+                Ok(session.focus_pane_direction(direction))
+            })?;
             Ok(CommandReply::message(match moved {
                 Some(pane) => format!("focused pane {pane}"),
                 None => "no pane in that direction".to_string(),
@@ -339,24 +430,30 @@ pub fn dispatch(
             if !engine.lua_has_command(name) {
                 return Err(format!("unknown command '{name}'"));
             }
+            let tab = resolved_tab(manager, session, viewer_tab)?;
             let ctx = manager
                 .session(session)
                 .ok_or_else(|| SessionError::NotFound(session.to_string()))
                 .map_err(map_error)
-                .map(|session| session.status_context())?;
+                .map(|session| session.status_context_for(tab))?;
             let output = engine.lua_command(name, &args, &ctx)?.unwrap_or_default();
             Ok(CommandReply::message(output))
         }
     }
 }
 
-fn toggle_zoom_reply(manager: &mut SessionManager, session: &str) -> Result<CommandReply, String> {
-    let pane = manager
-        .session(session)
-        .ok_or_else(|| SessionError::NotFound(session.to_string()))
-        .map_err(map_error)?
-        .active_pane_id();
-    let zoomed = manager.toggle_zoom(session, None).map_err(map_error)?;
+fn toggle_zoom_reply(
+    manager: &mut SessionManager,
+    session: &str,
+    tab: usize,
+) -> Result<CommandReply, String> {
+    let pane = in_tab(
+        manager,
+        session,
+        tab,
+        |session| Ok(session.active_pane_id()),
+    )?;
+    let zoomed = in_tab(manager, session, tab, |session| session.toggle_zoom(None))?;
     Ok(CommandReply::message(if zoomed {
         format!("zoomed pane {pane}")
     } else {
