@@ -315,6 +315,46 @@ pub fn default_config_path() -> Option<PathBuf> {
     config_path_with(platform, |key| std::env::var(key).ok())
 }
 
+/// The path a config read opens. Windows admin sessions are elevated, and Windows refuses to let
+/// an elevated token traverse reparse points created by a non-elevated process
+/// (`ERROR_UNTRUSTED_MOUNT_POINT`, os error 448); resolving the link targets yields a readable path.
+fn config_read_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if std::fs::metadata(path).is_err_and(|error| error.raw_os_error() == Some(448)) {
+        return std::borrow::Cow::Owned(resolve_reparse_points(path));
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Replace every junction/symlink along `path` with its target.
+#[cfg(windows)]
+fn resolve_reparse_points(path: &Path) -> PathBuf {
+    const NT_PREFIX: &str = r"\??\";
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        resolved.push(component);
+        let Ok(mut target) = std::fs::read_link(&resolved) else {
+            continue;
+        };
+        if let Some(stripped) = target
+            .to_str()
+            .and_then(|text| text.strip_prefix(NT_PREFIX))
+            .map(str::to_owned)
+        {
+            target = PathBuf::from(stripped);
+        }
+        resolved = if target.is_absolute() {
+            target
+        } else {
+            match resolved.parent().map(Path::to_path_buf) {
+                Some(parent) => parent.join(&target),
+                None => target,
+            }
+        };
+    }
+    resolved
+}
+
 impl Config {
     /// Load the process's config file, using defaults when it does not exist.
     pub fn load() -> Result<Self, ConfigError> {
@@ -326,6 +366,8 @@ impl Config {
 
     /// Load a specific config file, using defaults when it does not exist.
     pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
+        let resolved = config_read_path(path);
+        let path = resolved.as_ref();
         match std::fs::metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
@@ -1525,5 +1567,32 @@ mod tests {
             )
         );
         assert_eq!(config_path_with(Platform::Windows, vars(&[])), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn config_path_resolves_reparse_point_target() {
+        let root =
+            std::env::temp_dir().join(format!("sodium-reparse-{}-{}", std::process::id(), line!()));
+        let target = root.join("target");
+        let link = root.join("link");
+        std::fs::create_dir_all(&target).expect("target dir");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+        assert_eq!(
+            resolve_reparse_points(&link.join("config.toml")),
+            target.join("config.toml")
+        );
+        assert_eq!(
+            resolve_reparse_points(&target.join("config.toml")),
+            target.join("config.toml")
+        );
+        std::fs::remove_dir(&link).expect("remove junction");
+        std::fs::remove_dir_all(&root).expect("remove root");
     }
 }
